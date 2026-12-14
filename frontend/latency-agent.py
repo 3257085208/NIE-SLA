@@ -3,6 +3,7 @@
 
 import concurrent.futures
 import hashlib
+import ipaddress
 import json
 import os
 import queue
@@ -10,6 +11,7 @@ import socket
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -21,7 +23,73 @@ def env_compat(primary, legacy, default=None):
     return value
 
 
-API_BASE = env_compat("NIE_SLA_LATENCY_API_BASE", "NSTATUS_LATENCY_API_BASE").rstrip("/")
+def env_flag(primary, legacy, default=False):
+    value = os.environ.get(primary, os.environ.get(legacy))
+    if value is None:
+        return default
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def validate_api_base(value, allow_insecure_http=False):
+    """Validate and normalize the control-plane API base.
+
+    Production nodes must use HTTPS. HTTP is accepted only with the explicit
+    local test switch and only for loopback hosts, so the switch can never
+    downgrade a real deployment or a LAN/remote API endpoint.
+    """
+    base = str(value or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("NIE_SLA_LATENCY_API_BASE or NSTATUS_LATENCY_API_BASE is required")
+    if any(character.isspace() or ord(character) < 32 for character in base):
+        raise ValueError("Latency Agent API base must not contain whitespace or control characters")
+    if "?" in base or "#" in base:
+        raise ValueError("Latency Agent API base must not contain a query or fragment")
+    try:
+        parsed = urllib.parse.urlsplit(base)
+        _ = parsed.port
+        hostname = (parsed.hostname or "").lower()
+    except ValueError as error:
+        raise ValueError("Latency Agent API base is invalid: " + str(error))
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not hostname:
+        raise ValueError("Latency Agent API base must be an http(s) URL with a host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Latency Agent API base must not contain credentials")
+    if scheme == "https":
+        return base
+    local = hostname in ("localhost", "127.0.0.1", "::1") or hostname.endswith(".localhost")
+    if allow_insecure_http and local:
+        return base
+    if allow_insecure_http:
+        raise ValueError("Latency Agent API base may use HTTP only for loopback local tests")
+    raise ValueError(
+        "Latency Agent API base must use HTTPS; set NIE_SLA_LATENCY_ALLOW_INSECURE_HTTP=1 only for loopback local tests"
+    )
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects, so credentials cannot be replayed cross-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            "Latency Agent redirects are not allowed",
+            headers,
+            fp,
+        )
+
+
+NO_REDIRECT_OPENER = urllib.request.build_opener(NoRedirectHandler())
+ALLOW_INSECURE_HTTP = env_flag(
+    "NIE_SLA_LATENCY_ALLOW_INSECURE_HTTP",
+    "NSTATUS_LATENCY_ALLOW_INSECURE_HTTP",
+    False,
+)
+API_BASE = validate_api_base(
+    env_compat("NIE_SLA_LATENCY_API_BASE", "NSTATUS_LATENCY_API_BASE"),
+    ALLOW_INSECURE_HTTP,
+)
 TOKEN = env_compat("NIE_SLA_LATENCY_TOKEN", "NSTATUS_LATENCY_TOKEN")
 NODE_ID = env_compat("NIE_SLA_LATENCY_NODE_ID", "NSTATUS_LATENCY_NODE_ID")
 INTERVAL = max(30, min(600, int(env_compat("NIE_SLA_LATENCY_INTERVAL_SEC", "NSTATUS_LATENCY_INTERVAL_SEC", "60"))))
@@ -47,8 +115,22 @@ def api(path, payload=None):
         },
         method="GET" if payload is None else "POST",
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    # The opener rejects redirects instead of replaying Bearer credentials to
+    # a different (or downgraded) destination. Normal 2xx API calls are unchanged.
+    with NO_REDIRECT_OPENER.open(request, timeout=30) as response:
         return json.load(response)
+
+
+def is_public_unicast_ip(value):
+    try:
+        address = ipaddress.ip_address(str(value).split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        mapped = address.ipv4_mapped
+        if mapped is not None:
+            address = mapped
+    return address.is_global
 
 
 def resolve_target(host, port, result_queue):
@@ -56,6 +138,11 @@ def resolve_target(host, port, result_queue):
         addresses = []
         seen = set()
         for family, socktype, proto, _, sockaddr in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            # Control-plane supplied hosts may only reach global unicast
+            # addresses. The filtered IP literals below are what probe()
+            # connects to; no hostname is passed to socket.connect().
+            if not sockaddr or not is_public_unicast_ip(sockaddr[0]):
+                continue
             key = (family, socktype, proto, sockaddr)
             if key in seen:
                 continue
@@ -64,7 +151,7 @@ def resolve_target(host, port, result_queue):
             if len(addresses) >= MAX_RESOLVED_ADDRESSES:
                 break
         result_queue.put((addresses, None))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, IndexError) as error:
         result_queue.put(([], error))
 
 
@@ -100,7 +187,7 @@ def probe(target):
         if resolve_error is not None:
             raise resolve_error
         if not addresses:
-            raise OSError("no TCP address resolved")
+            raise OSError("no public TCP address resolved")
 
         connected = queue.Queue()
         for address in addresses:
@@ -155,7 +242,7 @@ def update_if_needed():
         headers={"Accept": "text/x-python, text/plain", "User-Agent": USER_AGENT},
         method="GET",
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with NO_REDIRECT_OPENER.open(request, timeout=30) as response:
         final_url = response.geturl()
         if urllib.parse.urlparse(final_url).scheme != "https":
             raise RuntimeError("Latency agent update redirected away from HTTPS")

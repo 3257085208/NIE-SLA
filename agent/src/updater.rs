@@ -79,14 +79,16 @@ pub(super) enum UpdateRole {
 
 // A self-hosted instance is normally the update source for its own agents, but
 // the instance itself is updated by its deployment pipeline. When that pipeline
-// stalls, every node it manages used to freeze at the instance's version; the
-// official release channel is the same upstream the deployment pipeline pulls
-// from, so nodes now follow it when the instance has nothing newer.
-const DEFAULT_OFFICIAL_UPDATE_BASE: &str = "https://status.example.com";
-
-fn official_update_base() -> Option<String> {
-    let disabled = std::env::var("NIE_SLA_OFFICIAL_UPDATE")
-        .or_else(|_| std::env::var("NSTATUS_OFFICIAL_UPDATE"))
+// stalls, every node it manages can freeze at the instance's version; operators
+// may explicitly point the Agent at an HTTPS official release channel with
+// NIE_SLA_OFFICIAL_UPDATE_BASE. There is intentionally no built-in or
+// placeholder official endpoint: the fallback stays disabled unless the local
+// operator configures it, so default Agents never contact an unverified domain.
+fn resolve_official_update_base(
+    disabled: Option<&str>,
+    configured: Option<&str>,
+) -> Option<String> {
+    let disabled = disabled
         .map(|value| {
             matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -97,11 +99,21 @@ fn official_update_base() -> Option<String> {
     if disabled {
         return None;
     }
-    let base = std::env::var("NIE_SLA_OFFICIAL_UPDATE_BASE")
+    let base = configured?.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    base.starts_with("https://").then(|| base.to_string())
+}
+
+fn official_update_base() -> Option<String> {
+    let disabled = std::env::var("NIE_SLA_OFFICIAL_UPDATE")
+        .or_else(|_| std::env::var("NSTATUS_OFFICIAL_UPDATE"))
+        .ok();
+    let configured = std::env::var("NIE_SLA_OFFICIAL_UPDATE_BASE")
         .or_else(|_| std::env::var("NSTATUS_OFFICIAL_UPDATE_BASE"))
-        .unwrap_or_else(|_| DEFAULT_OFFICIAL_UPDATE_BASE.to_string());
-    let base = base.trim().trim_end_matches('/').to_string();
-    base.starts_with("https://").then_some(base)
+        .ok();
+    resolve_official_update_base(disabled.as_deref(), configured.as_deref())
 }
 
 fn official_fallback_needed(instance_latest: &str, current: &str) -> bool {
@@ -110,11 +122,25 @@ fn official_fallback_needed(instance_latest: &str, current: &str) -> bool {
     matches!(is_newer_version(instance_latest, current), Ok(false))
 }
 
-fn official_fallback_policy(policy: &UpdatePolicy, http: &HttpClient) -> Option<UpdatePolicy> {
-    if !policy.auto_update || !official_fallback_needed(&policy.latest_version, AGENT_VERSION) {
+fn official_fallback_base_for(
+    auto_update: bool,
+    instance_latest: &str,
+    current: &str,
+    configured_base: Option<String>,
+) -> Option<String> {
+    if !auto_update || !official_fallback_needed(instance_latest, current) {
         return None;
     }
-    let base = official_update_base()?;
+    configured_base
+}
+
+fn official_fallback_policy(policy: &UpdatePolicy, http: &HttpClient) -> Option<UpdatePolicy> {
+    let base = official_fallback_base_for(
+        policy.auto_update,
+        &policy.latest_version,
+        AGENT_VERSION,
+        official_update_base(),
+    )?;
     let manifest_text = match http.get_public(&format!("{}/update-manifest.json", base)) {
         Ok(text) => text,
         Err(error) => {
@@ -801,6 +827,102 @@ mod tests {
         assert!(!official_fallback_needed("v1.1.90", "1.1.89"));
         assert!(!official_fallback_needed("", "1.1.89"));
         assert!(!official_fallback_needed("not-a-version", "1.1.89"));
+    }
+
+    #[test]
+    fn official_fallback_is_disabled_by_default_for_current_and_outdated_instances() {
+        let current = env!("CARGO_PKG_VERSION");
+        let current_v = format!("v{}", current);
+        let default_base = resolve_official_update_base(None, None);
+        assert_eq!(
+            default_base, None,
+            "no placeholder official endpoint by default"
+        );
+        assert!(official_fallback_needed(&current_v, current));
+        assert!(official_fallback_needed(current, current));
+        assert!(official_fallback_needed("v1.1.84", current));
+        assert_eq!(
+            official_fallback_base_for(true, &current_v, current, default_base.clone()),
+            None
+        );
+        assert_eq!(
+            official_fallback_base_for(true, current, current, default_base.clone()),
+            None
+        );
+        assert_eq!(
+            official_fallback_base_for(true, "v1.1.84", current, default_base),
+            None
+        );
+    }
+
+    #[test]
+    fn official_fallback_uses_an_explicit_https_source_only() {
+        let current = env!("CARGO_PKG_VERSION");
+        let current_v = format!("v{}", current);
+        let explicit = resolve_official_update_base(None, Some(" https://updates.example.test/ "));
+        assert_eq!(explicit.as_deref(), Some("https://updates.example.test"));
+        assert_eq!(
+            official_fallback_base_for(true, &current_v, current, explicit.clone()).as_deref(),
+            Some("https://updates.example.test")
+        );
+        assert_eq!(
+            official_fallback_base_for(true, "v1.1.84", current, explicit.clone()).as_deref(),
+            Some("https://updates.example.test")
+        );
+        assert_eq!(
+            official_fallback_base_for(false, &current_v, current, explicit.clone()),
+            None
+        );
+        assert_eq!(
+            official_fallback_base_for(true, "v9.9.9", current, explicit),
+            None
+        );
+        assert_eq!(
+            resolve_official_update_base(Some("0"), Some("https://updates.example.test")),
+            None
+        );
+        assert_eq!(
+            resolve_official_update_base(None, Some("http://updates.example.test")),
+            None
+        );
+        assert_eq!(resolve_official_update_base(None, Some("   ")), None);
+    }
+
+    #[test]
+    fn official_update_base_reads_only_explicit_environment_configuration() {
+        let keys = [
+            "NIE_SLA_OFFICIAL_UPDATE",
+            "NSTATUS_OFFICIAL_UPDATE",
+            "NIE_SLA_OFFICIAL_UPDATE_BASE",
+            "NSTATUS_OFFICIAL_UPDATE_BASE",
+        ];
+        let saved: Vec<_> = keys.iter().map(|key| std::env::var(key).ok()).collect();
+        for key in keys {
+            std::env::remove_var(key);
+        }
+        assert_eq!(official_update_base(), None);
+        std::env::set_var(
+            "NIE_SLA_OFFICIAL_UPDATE_BASE",
+            "https://updates.example.test/",
+        );
+        assert_eq!(
+            official_update_base().as_deref(),
+            Some("https://updates.example.test")
+        );
+        std::env::set_var("NIE_SLA_OFFICIAL_UPDATE", "off");
+        assert_eq!(official_update_base(), None);
+        std::env::set_var("NIE_SLA_OFFICIAL_UPDATE", "1");
+        std::env::set_var(
+            "NIE_SLA_OFFICIAL_UPDATE_BASE",
+            "http://updates.example.test",
+        );
+        assert_eq!(official_update_base(), None);
+        for (key, value) in keys.iter().zip(saved) {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
     }
 
     #[test]

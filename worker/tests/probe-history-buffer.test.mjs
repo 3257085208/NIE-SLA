@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { ProbeHistoryBuffer } from '../src/probe-history-buffer.js';
-import { dayFromSec, nowSec } from '../src/utils.js';
+import { dayFromSec, dayStartSec, nowSec } from '../src/utils.js';
 
 const now = nowSec();
 const currentDay = dayFromSec(now, { TIMEZONE_OFFSET_MINUTES: '480' });
@@ -119,6 +119,59 @@ const drainResult = await drainHub.flushCompletedDays(currentDay);
 assert.equal(drainResult.replayed, 2, 'maintenance must replay hub dead letters from every target');
 assert.equal(drainResult.dead_letters_pending, false, 'a fully drained backlog must report no pending dead letters');
 assert.equal((await drainStorage.list({ prefix: 'dl:' })).size, 0, 'replayed hub dead letters must be removed');
+
+// A day that was already persisted as a hot row before rollover must be merged
+// with late buffered points after rollover, not overwritten by the new points.
+// Both the hot row and the archive retain the complete deduplicated day, and a
+// successful archive refresh resets confirmation metadata.
+const mergeStorage = memoryStorage();
+const mergeArchive = memoryR2();
+const mergeEnv = { ...env, ARCHIVE: mergeArchive, PROBE_HISTORY_R2_PREFIX: 'probe-history-merge-test' };
+const mergeBuffer = new ProbeHistoryBuffer({ storage: mergeStorage }, mergeEnv);
+const prevStart = dayStartSec(previousDay, env);
+const staleArchivedAt = nowSec() - 7200;
+await mergeStorage.put(`day:${previousDay}`, {
+  schema: 'nie-sla-probe-history-day-v1',
+  target_id: 'vps-merge',
+  day: previousDay,
+  points: [
+    { checked_at: prevStart + 60, ok: 1, latency_ms: 10, total: 1, ok_count: 1 },
+    { checked_at: prevStart + 120, ok: 1, latency_ms: 11, total: 1, ok_count: 1 },
+  ],
+  archived_at: staleArchivedAt,
+  confirm_fails: 6,
+});
+await mergeBuffer.append({
+  target_id: 'vps-merge',
+  writes: [
+    { day: previousDay, point: { checked_at: prevStart + 120, ok: 1, latency_ms: 22, total: 1, ok_count: 1 } },
+    { day: previousDay, point: { checked_at: prevStart + 180, ok: 1, latency_ms: 30, total: 1, ok_count: 1 } },
+  ],
+});
+const mergeBefore = nowSec();
+await mergeBuffer.flushMemDays();
+const expectedMerged = [[prevStart + 60, 10], [prevStart + 120, 22], [prevStart + 180, 30]];
+assert.equal(mergeBuffer.memDays.size, 0, 'flushed cross-day points must leave the memory queue');
+assert.equal(mergeArchive.puts, 1, 'the completed day is archived once');
+const mergeArchiveKey = `probe-history-merge-test/vps-merge/${previousDay}.json`;
+const archivedDay = JSON.parse(mergeArchive.objects.get(mergeArchiveKey));
+assert.equal(archivedDay.target_id, 'vps-merge');
+assert.equal(archivedDay.day, previousDay);
+assert.deepEqual(archivedDay.points.map(point => [point.checked_at, point.last_latency_ms]), expectedMerged,
+  'archive must contain existing hot points merged with late buffered points');
+const mergedRow = await mergeStorage.get(`day:${previousDay}`);
+assert.deepEqual(mergedRow.points.map(point => [point.checked_at, point.last_latency_ms]), expectedMerged,
+  'flushMemDays must merge the existing storage row instead of replacing its points');
+assert.equal(mergedRow.target_id, 'vps-merge');
+assert.equal(mergedRow.day, previousDay);
+assert.ok(mergedRow.archived_at > staleArchivedAt && mergedRow.archived_at >= mergeBefore && mergedRow.archived_at <= nowSec(),
+  'a cross-day archive write must stamp a fresh archived_at');
+assert.equal(mergedRow.confirm_fails, 0, 'a successful cross-day archive must reset confirm_fails');
+const mergedHistory = await mergeBuffer.read({
+  fromDay: previousDay, toDay: previousDay, since: prevStart, until: prevStart + 86_399,
+});
+assert.deepEqual(mergedHistory.points.map(point => [point.checked_at, point.latency_ms]), expectedMerged,
+  'read-back must expose the full merged day');
 
 console.log('probe history buffer tests passed');
 

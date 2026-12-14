@@ -82,6 +82,14 @@ export class TelemetryBuffer {
     this.migratedAgents = new Set();
   }
 
+  // memReportsBytes must always be the sum of the estimates for the reports
+  // currently held in memory. Recompute it whenever the queue is replaced,
+  // filtered, drained or requeued instead of carrying over stale byte counts.
+  recountMemReportsBytes() {
+    this.memReportsBytes = this.memReports.reduce((total, report) => total + estimateReportBytes(report), 0);
+    return this.memReportsBytes;
+  }
+
   // One shared DO serves every Agent's WSS reports; bound each agent's message
   // rate so one misbehaving node cannot exhaust the instance.
   allowAgentMessage(agentId) {
@@ -129,6 +137,7 @@ export class TelemetryBuffer {
       this.memLastSeen.delete(agentId);
       this.latestPersistAt.delete(agentId);
       this.memReports = this.memReports.filter((report) => sanitizeAgentId(String(report?.agent_id || '')) !== agentId);
+      this.recountMemReportsBytes();
       await this.state.storage.delete(latestStateKey(agentId));
       await this.state.storage.delete(lastSeenKey(agentId));
       for (const socket of this.state.getWebSockets?.(`agent:${agentId}`) || []) {
@@ -250,7 +259,7 @@ export class TelemetryBuffer {
         net: result?.net || null,
       };
       this.memReports.push(report);
-      this.memReportsBytes += estimateReportBytes(report);
+      this.recountMemReportsBytes();
       let droppedReports = 0;
       while (
         this.memReports.length > MAX_MEM_REPORTS
@@ -311,6 +320,7 @@ export class TelemetryBuffer {
   async drainPendingReports() {
     if (!this.memReports.length) return 0;
     const reports = this.memReports.splice(0, this.memReports.length);
+    this.recountMemReportsBytes();
     reports.sort((a, b) => a.ts - b.ts);
     const groups = new Map();
     for (const report of reports) {
@@ -404,6 +414,7 @@ export class TelemetryBuffer {
       if (this.memReports.length > MAX_MEM_REPORTS) {
         this.memReports = this.memReports.slice(this.memReports.length - MAX_MEM_REPORTS);
       }
+      this.recountMemReportsBytes();
       const existing = await this.state.storage.getAlarm();
       const retryAt = Date.now() + 60_000;
       if (existing == null || existing > retryAt) await this.state.storage.setAlarm(retryAt);

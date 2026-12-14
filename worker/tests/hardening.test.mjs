@@ -118,7 +118,8 @@ assert.match(routesSource, /totp\/disable[\s\S]{0,220}disableTOTP\(request, env\
 assert.match(settingsSource, /encryptSecretValue\(String\(secret_key\)/, 'Turnstile secrets must be stored encrypted');
 assert.match(settingsSource, /migrateTurnstileEncryption/, 'legacy Turnstile secrets must be migratable');
 assert.match(routesSource, /getTurnstileSecret\(env\)/, 'Turnstile verification must read the decrypted secret');
-assert.match(staticAssetsSource, /ADMIN_PATH_CACHE_SEC/, 'admin path resolution must use a cache to absorb anonymous scans');
+assert.match(staticAssetsSource, /getAdminPath\(env\)/, 'admin path resolution must use the shared cache so path changes take effect immediately');
+assert.doesNotMatch(staticAssetsSource, /let adminPathCache/, 'static assets must not keep a second admin-path cache that misses invalidations');
 assert.match(utilsSource, /proxy request failed\|cannot connect to the specified address/, 'public probe errors must explain unreachable targets');
 assert.match(themesSource, /new Unzip\(/, 'theme ZIP extraction must stream instead of trusting header sizes');
 assert.match(themesSource, /totalBytes > EXPANDED_MAX_BYTES/, 'streaming theme extraction must cap real decompressed bytes');

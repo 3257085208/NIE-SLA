@@ -238,7 +238,7 @@ const retryBuffer = new TelemetryBuffer({ storage: retryStorage }, testEnv({
   },
 }));
 const retryNow = nowSec();
-retryBuffer.memReports = [{
+const retryReport = {
   agent_id: 'vps-retry',
   ts: retryNow,
   prev_report_at: new Date((retryNow - 10) * 1000).toISOString(),
@@ -246,12 +246,150 @@ retryBuffer.memReports = [{
   pings: [],
   net: null,
   state: null,
-}];
+};
+retryBuffer.memReports = [retryReport];
+retryBuffer.memReportsBytes = sumReportBytes(retryBuffer);
 assert.equal(await retryBuffer.drainPendingReports(), 0, 'secondary availability failure must retain the report');
 assert.equal(retryBuffer.memReports.length, 1, 'failed secondary persistence must requeue the report');
+assert.equal(retryBuffer.memReports[0], retryReport, 'requeue must keep the failed report object and its retry state');
+assert.ok(retryBuffer.memReports[0].__drainState, 'failed requeue must retain drain bookkeeping');
+assert.equal(retryBuffer.memReportsBytes, sumReportBytes(retryBuffer), 'failed requeue must recount the retained reports');
+assert.equal(retryBuffer.memReportsBytes, 1024);
 assert.equal(await retryBuffer.drainPendingReports(), 1, 'the requeued report must drain after D1 recovers');
 assert.equal(retryBuffer.memReports.length, 0);
+assert.equal(retryBuffer.memReportsBytes, 0, 'a successful retry must release the requeued report bytes');
 assert.equal(availabilityBatchAttempts, 2);
+
+// A drained round must release its byte estimate. Otherwise reports queued in
+// the next round are evicted against stale historical usage even though the
+// live queue is almost empty.
+const nextRoundStorage = memoryStorage();
+const nextRoundBuffer = new TelemetryBuffer(
+  { storage: nextRoundStorage, acceptWebSocket() {}, getWebSockets() { return []; } },
+  testEnv({ DB: mockD1(), AGENT_WS_BURST_LIMIT: '100' }),
+);
+const nextRoundSocket = await openAgentSocket(nextRoundBuffer, 'vps-next-round');
+const firstRoundReport = {
+  agent_id: 'vps-next-round',
+  lifecycle_epoch: 999,
+  ts: nowSec(),
+  prev_report_at: null,
+  updated_at: null,
+  state: null,
+  // 1024 + 349_513 * 96 === MAX_MEM_REPORTS_BYTES - 160.
+  points: new Array(349_513),
+  pings: [],
+  proxy_checks: [],
+  net: null,
+};
+nextRoundBuffer.memReports = [firstRoundReport];
+nextRoundBuffer.memReportsBytes = sumReportBytes(nextRoundBuffer);
+assert.ok(nextRoundBuffer.memReportsBytes > 32 * 1024 * 1024 - 1024
+  && nextRoundBuffer.memReportsBytes < 32 * 1024 * 1024, 'first round must sit just below the memory cap');
+assert.equal(await nextRoundBuffer.drainPendingReports(), 1, 'the superseded first-round report is consumed by drain');
+assert.equal(nextRoundBuffer.memReports.length, 0);
+assert.equal(nextRoundBuffer.memReportsBytes, 0, 'drain must clear the consumed round from the byte count');
+for (let index = 0; index < 2; index += 1) {
+  await sendAgentMetrics(nextRoundBuffer, nextRoundSocket, {
+    agent_id: 'vps-next-round',
+    metrics: {
+      cpu_percent: index,
+      memory: { used_mb: 1, total_mb: 2 },
+      disk: { used_gb: 1, total_gb: 2 },
+      net: { rx_bytes: index + 1, tx_bytes: index + 1 },
+    },
+  });
+}
+assert.equal(nextRoundBuffer.memReports.length, 2, 'a fresh round after drain must not be shift-evicted by historical byte usage');
+assert.equal(nextRoundBuffer.memReportsBytes, sumReportBytes(nextRoundBuffer), 'fresh-round byte usage must only cover the fresh reports');
+
+// Requeueing after a partial drain must count only the reports that failed,
+// not the successful report whose allocation was already released.
+const partialStorage = memoryStorage();
+const partialNow = nowSec();
+const partialBuffer = new TelemetryBuffer({ storage: partialStorage }, testEnv({
+  DB: {
+    prepare() {
+      return {
+        bind() { return this; },
+        async all() { return { results: [{ id: 'vps-partial-fail' }] }; },
+      };
+    },
+    async batch() { throw new Error('temporary D1 outage'); },
+  },
+}));
+const reportOk = {
+  agent_id: 'vps-partial-ok', ts: partialNow, points: [], pings: [], proxy_checks: [], net: null, state: null,
+};
+const reportFail = {
+  agent_id: 'vps-partial-fail',
+  ts: partialNow + 1,
+  prev_report_at: new Date((partialNow - 10) * 1000).toISOString(),
+  points: [],
+  pings: [],
+  proxy_checks: [],
+  net: null,
+  state: null,
+};
+partialBuffer.memReports = [reportOk, reportFail];
+partialBuffer.memReportsBytes = sumReportBytes(partialBuffer);
+assert.equal(await partialBuffer.drainPendingReports(), 1, 'only the healthy report drains in a partial failure');
+assert.equal(partialBuffer.memReports.length, 1);
+assert.equal(partialBuffer.memReports[0], reportFail, 'only the failed report stays queued');
+assert.ok(partialBuffer.memReports[0].__drainState, 'the failed report keeps its retry bookkeeping');
+assert.equal(partialBuffer.memReportsBytes, sumReportBytes(partialBuffer), 'requeued byte count must exclude successfully drained reports');
+assert.equal(partialBuffer.memReportsBytes, 1024);
+
+// Failure requeue still truncates to the newest MAX_MEM_REPORTS entries; the
+// byte count must follow the sliced array rather than the pre-truncation total.
+const overflowStorage = memoryStorage();
+const overflowBuffer = new TelemetryBuffer({ storage: overflowStorage }, testEnv({
+  DB: {
+    prepare() {
+      return {
+        bind() { return this; },
+        async all() { return { results: [{ id: 'vps-overflow' }] }; },
+      };
+    },
+    async batch() { throw new Error('temporary D1 outage'); },
+  },
+}));
+const overflowAt = nowSec();
+overflowBuffer.memReports = Array.from({ length: 5001 }, (_, marker) => ({
+  agent_id: 'vps-overflow',
+  ts: overflowAt + marker,
+  prev_report_at: new Date((overflowAt - 10) * 1000).toISOString(),
+  points: [],
+  pings: [],
+  proxy_checks: [],
+  net: null,
+  state: null,
+  marker,
+}));
+overflowBuffer.memReportsBytes = sumReportBytes(overflowBuffer);
+assert.equal(await overflowBuffer.drainPendingReports(), 0, 'all overflow reports fail and requeue');
+assert.equal(overflowBuffer.memReports.length, 5000, 'failure requeue keeps the newest 5000 reports');
+assert.equal(overflowBuffer.memReports[0].marker, 1, 'the oldest failed report is truncated');
+assert.equal(overflowBuffer.memReports.at(-1).marker, 5000);
+assert.equal(overflowBuffer.memReportsBytes, 5000 * 1024, 'byte count follows the truncated failure queue');
+assert.equal(overflowBuffer.memReportsBytes, sumReportBytes(overflowBuffer));
+
+// Filtering queued reports for a deleted Agent must also release their bytes.
+const deleteBytesStorage = memoryStorage();
+const deleteBytesBuffer = new TelemetryBuffer({ storage: deleteBytesStorage }, testEnv());
+const deleteReport = { agent_id: 'vps-delete-bytes', points: new Array(200), pings: [], proxy_checks: [] };
+const keptReportOne = { agent_id: 'vps-keep-bytes', points: new Array(3), pings: new Array(5), proxy_checks: new Array(2) };
+const keptReportTwo = { agent_id: 'vps-keep-bytes', points: [], pings: new Array(7), proxy_checks: [] };
+deleteBytesBuffer.memReports = [deleteReport, keptReportOne, keptReportTwo];
+deleteBytesBuffer.memReportsBytes = sumReportBytes(deleteBytesBuffer);
+const deleteBytesResponse = await deleteBytesBuffer.fetch(new Request('https://nie-sla.internal/latest?agent_id=vps-delete-bytes', {
+  method: 'DELETE',
+  headers: { 'x-nie-sla-internal-secret': 'telemetry-test-secret' },
+}));
+assert.equal(deleteBytesResponse.ok, true);
+assert.deepEqual(deleteBytesBuffer.memReports, [keptReportOne, keptReportTwo], 'DELETE filters only the removed Agent reports');
+assert.equal(deleteBytesBuffer.memReportsBytes, estimatedReportBytes(keptReportOne) + estimatedReportBytes(keptReportTwo));
+assert.equal(deleteBytesBuffer.memReportsBytes, sumReportBytes(deleteBytesBuffer), 'DELETE must resync bytes to the retained reports');
 
 const futureUpdated = new Date((nowSec() + 3600) * 1000).toISOString();
 await wssStorage.put('latest:state:vps-b', { agent_id: 'vps-b', updated_at: futureUpdated, cpu_percent: 99 });
@@ -506,6 +644,17 @@ console.log('durable telemetry buffer tests passed');
 
 function testEnv(extra = {}) {
   return { INTERNAL_CRON_SECRET: 'telemetry-test-secret', ...extra };
+}
+
+function estimatedReportBytes(report) {
+  const points = report?.points?.length || 0;
+  const pings = report?.pings?.length || 0;
+  const proxyChecks = report?.proxy_checks?.length || 0;
+  return 1024 + points * 96 + pings * 48 + proxyChecks * 96;
+}
+
+function sumReportBytes(buffer) {
+  return buffer.memReports.reduce((total, report) => total + estimatedReportBytes(report), 0);
 }
 
 async function append(buffer, body) {

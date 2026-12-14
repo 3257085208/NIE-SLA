@@ -31,6 +31,10 @@ function hubDeadLetterKey(targetId, day) {
   return `${HUB_DEAD_LETTER_PREFIX}${sanitizeId(targetId)}|${String(day).slice(0, 10)}`;
 }
 
+function archiveAttemptKey(targetId, day) {
+  return `${sanitizeId(targetId)}|${String(day).slice(0, 10)}`;
+}
+
 function parseHubKey(key) {
   const raw = String(key);
   const body = raw.startsWith(HUB_DAY_PREFIX)
@@ -354,6 +358,7 @@ export class ProbeHistoryBuffer {
       const day = this.isHub ? parsed?.day : String(key).slice(DAY_PREFIX.length);
       const targetId = sanitizeId((this.isHub ? parsed?.targetId : value?.target_id) || '');
       if (!isDay(day) || day >= currentDay) continue;
+      const attemptKey = archiveAttemptKey(targetId, day);
       const points = Array.isArray(value?.points) ? value.points : [];
       const archivedAt = Number(value?.archived_at || 0);
       if (archivedAt && nowSec() - archivedAt < ARCHIVE_CONFIRM_WINDOW_SEC) {
@@ -364,8 +369,8 @@ export class ProbeHistoryBuffer {
         if (archivedAt) {
           if (!spendArchiveBudget()) continue;
           if (await this.archiveDayPersisted(targetId, day)) {
+            this.archiveAttempts.delete(attemptKey);
             if (nowSec() - dayStartSec(day, this.env) >= ARCHIVE_READ_RETENTION_SEC) {
-              this.archiveAttempts.delete(day);
               await this.state.storage.delete(key);
               flushed += 1;
             } else {
@@ -378,36 +383,38 @@ export class ProbeHistoryBuffer {
             const saved = await this.writeDeadLetterDay(targetId, day, points);
             if (saved) {
               console.error(`probe day ${day} archive never persisted; moved to dead-letter after ${confirmFails} confirm failures`);
-              this.archiveAttempts.delete(day);
+              this.archiveAttempts.delete(attemptKey);
               await this.state.storage.delete(key);
             } else {
-              this.archiveAttempts.set(day, MAX_ARCHIVE_DAY_ATTEMPTS);
+              this.archiveAttempts.set(attemptKey, MAX_ARCHIVE_DAY_ATTEMPTS);
             }
             continue;
           }
           await this.mergeArchiveDay(targetId, day, points);
           await this.state.storage.put(key, { ...value, archived_at: nowSec(), confirm_fails: confirmFails });
+          this.archiveAttempts.delete(attemptKey);
           confirmPending = true;
           continue;
         }
         if (!spendArchiveBudget()) continue;
         await this.mergeArchiveDay(targetId, day, points);
         await this.state.storage.put(key, { ...value, archived_at: nowSec(), confirm_fails: 0 });
+        this.archiveAttempts.delete(attemptKey);
         confirmPending = true;
       } catch (error) {
-        const attempts = Number(this.archiveAttempts.get(day) || 0) + 1;
+        const attempts = Number(this.archiveAttempts.get(attemptKey) || 0) + 1;
         if (attempts >= MAX_ARCHIVE_DAY_ATTEMPTS) {
           const saved = await this.writeDeadLetterDay(targetId, day, points);
           if (saved) {
             console.error(`probe day ${day} moved to durable dead-letter storage after ${attempts} archive attempts`);
-            this.archiveAttempts.delete(day);
+            this.archiveAttempts.delete(attemptKey);
             await this.state.storage.delete(key);
           } else {
             console.error(`probe day ${day} remains queued after ${attempts} archive attempts:`, String(error?.message || error));
-            this.archiveAttempts.set(day, attempts);
+            this.archiveAttempts.set(attemptKey, attempts);
           }
         } else {
-          this.archiveAttempts.set(day, attempts);
+          this.archiveAttempts.set(attemptKey, attempts);
           confirmPending = true;
         }
       }
@@ -478,15 +485,14 @@ export class ProbeHistoryBuffer {
       if (!isDay(day)) continue;
       const storageKey = this.isHub ? hubDayKey(targetId, day) : `${DAY_PREFIX}${day}`;
       try {
+        const existing = await this.state.storage.get(storageKey);
+        const merged = mergeDay(existing, targetId, day, points, this.env);
         if (day < currentDay && this.env.ARCHIVE) {
-          await this.mergeArchiveDay(targetId, day, points);
-          const existing = await this.state.storage.get(storageKey);
-          await this.state.storage.put(storageKey, { ...(existing || {}), target_id: targetId, day, points, archived_at: nowSec(), confirm_fails: 0 });
+          await this.mergeArchiveDay(targetId, day, merged.points);
+          await this.state.storage.put(storageKey, { ...(existing || {}), ...merged, archived_at: nowSec(), confirm_fails: 0 });
           this.memDayAttempts.delete(memKey);
           continue;
         }
-        const existing = await this.state.storage.get(storageKey);
-        const merged = mergeDay(existing, targetId, day, points, this.env);
         await this.state.storage.put(storageKey, merged);
         this.memDayAttempts.delete(memKey);
       } catch (error) {

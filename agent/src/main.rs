@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -371,6 +371,8 @@ enum HttpProbeError {
     Transport,
     /// Response received but the status did not match the expected codes.
     UnexpectedStatus(String),
+    /// Target or redirect was rejected by the outbound probe address policy.
+    Blocked(String),
 }
 
 #[derive(Clone, Debug)]
@@ -2268,8 +2270,15 @@ impl HttpClient {
             Err(err) if should_try_other_ip_family(&err) => self.probe_ipv6.get(url).call(),
             result => result,
         };
-        // Transport failures keep their historical silent-failure shape.
-        let value = response.map_err(|_| HttpProbeError::Transport)?;
+        // Transport failures keep their historical silent-failure shape. A
+        // policy denial is surfaced so operators can see why a target is
+        // skipped and how to opt in to private probes on this host.
+        let value = response.map_err(|err| match err {
+            ureq::Error::Io(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                HttpProbeError::Blocked(error.to_string())
+            }
+            _ => HttpProbeError::Transport,
+        })?;
         let status = value.status().as_u16();
         if http_status_matches(status, expected) {
             Ok(started.elapsed().as_millis())
@@ -2341,15 +2350,74 @@ fn resolve_public_redirect(current: &str, location: &str) -> Result<String> {
     validate_public_download_url(&format!("https://{}{}", authority, path))
 }
 
-fn is_restricted_hostname(host: &str) -> bool {
-    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+pub(crate) fn is_restricted_hostname(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
     normalized == "localhost"
         || normalized.ends_with(".localhost")
         || normalized.ends_with(".local")
         || normalized == "metadata.google.internal"
 }
 
-fn is_restricted_ip(ip: IpAddr) -> bool {
+/// Local opt-in for operators who intentionally monitor private, loopback or
+/// link-local infrastructure. This is read from the Agent host environment
+/// only; the control plane cannot enable it.
+pub(crate) const ALLOW_PRIVATE_PING_ENV: &str = "NIE_SLA_ALLOW_PRIVATE_PING";
+
+pub(crate) fn allow_private_ping_enabled() -> bool {
+    matches!(
+        env_compat(ALLOW_PRIVATE_PING_ENV, "NSTATUS_ALLOW_PRIVATE_PING", "",)
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub(crate) fn private_target_block_message(target: &str) -> String {
+    format!(
+        "blocked non-public probe target {}: only global unicast addresses are allowed by default; set {}=1 on this Agent host to explicitly allow private, loopback or link-local probes",
+        target, ALLOW_PRIVATE_PING_ENV
+    )
+}
+
+/// Resolve a control-plane supplied host and reject it unless every resolved
+/// address is global unicast (or the local private-probe opt-in is enabled).
+/// The default-deny check covers special-purpose IPv4 and IPv6 ranges as well
+/// as IPv4-mapped, NAT64 and 6to4 addresses that embed a restricted IPv4.
+pub(crate) fn validate_probe_host(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> std::result::Result<Vec<SocketAddr>, String> {
+    let trimmed = host.trim();
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if host.is_empty() {
+        return Err("probe target host is empty".to_string());
+    }
+    if !allow_private && is_restricted_hostname(host) {
+        return Err(private_target_block_message(host));
+    }
+    let addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("could not resolve probe target {}: {}", host, error))?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() {
+        return Err(format!("probe target {} resolved to no addresses", host));
+    }
+    if !allow_private
+        && addresses
+            .iter()
+            .any(|address| is_restricted_ip(address.ip()))
+    {
+        return Err(private_target_block_message(host));
+    }
+    Ok(addresses)
+}
+
+pub(crate) fn is_restricted_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(value) => {
             let octets = value.octets();
@@ -2363,8 +2431,8 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
                 || octets[0] >= 240
                 || (octets[0] == 100 && (64..=127).contains(&octets[1]))
                 || (octets[0] == 169 && octets[1] == 254)
-                || (octets[0] == 192 && octets[1] == 0)
-                || (octets[0] == 192 && octets[1] == 2)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
                 || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
                 || (octets[0] == 198 && (18..=19).contains(&octets[1]))
                 || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
@@ -2372,15 +2440,62 @@ fn is_restricted_ip(ip: IpAddr) -> bool {
         }
         IpAddr::V6(value) => {
             let segments = value.segments();
-            value.is_loopback()
+            if value.is_loopback()
                 || value.is_unspecified()
                 || value.is_multicast()
                 || value.is_unique_local()
                 || value.is_unicast_link_local()
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || value
-                    .to_ipv4()
-                    .is_some_and(|mapped| is_restricted_ip(IpAddr::V4(mapped)))
+                || (segments[0] & 0xffc0) == 0xfec0
+            {
+                return true;
+            }
+            if let Some(mapped) = value.to_ipv4_mapped() {
+                return is_restricted_ip(IpAddr::V4(mapped));
+            }
+            if let Some(compatible) = value.to_ipv4() {
+                return is_restricted_ip(IpAddr::V4(compatible));
+            }
+            // 6to4 (2002::/16) embeds the IPv4 endpoint in the next 32 bits.
+            if segments[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (segments[1] >> 8) as u8,
+                    segments[1] as u8,
+                    (segments[2] >> 8) as u8,
+                    segments[2] as u8,
+                );
+                return is_restricted_ip(IpAddr::V4(embedded));
+            }
+            // NAT64 well-known prefix (64:ff9b::/96) embeds IPv4 in the last
+            // 32 bits; local-use NAT64 (64:ff9b:1::/48) is not globally routed.
+            if segments[0] == 0x0064 && segments[1] == 0xff9b {
+                if segments[2] == 0x0001 {
+                    return true;
+                }
+                if segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0 {
+                    let embedded = Ipv4Addr::new(
+                        (segments[6] >> 8) as u8,
+                        segments[6] as u8,
+                        (segments[7] >> 8) as u8,
+                        segments[7] as u8,
+                    );
+                    return is_restricted_ip(IpAddr::V4(embedded));
+                }
+            }
+            // 100::/64 discard-only, Teredo, benchmarking, ORCHID, documentation,
+            // 6bone and the remaining ::/8 special-purpose forms.
+            segments[0] == 0
+                || (segments[0] == 0x0100
+                    && segments[1] == 0
+                    && segments[2] == 0
+                    && segments[3] == 0)
+                || (segments[0] == 0x2001
+                    && (segments[1] == 0x0000
+                        || (segments[1] == 0x0002 && segments[2] == 0)
+                        || ((segments[1] & 0xfff0) == 0x0010)
+                        || ((segments[1] & 0xfff0) == 0x0020)
+                        || segments[1] == 0x0db8))
+                || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
+                || segments[0] == 0x3ffe
         }
     }
 }
@@ -2461,16 +2576,96 @@ fn public_download_addresses(
         .collect())
 }
 
+/// Resolver used by HTTP(S) ping probes. Every DNS answer is validated before
+/// a socket is opened (including redirect hops, which ureq resolves through
+/// this resolver again), and the connector receives only the validated
+/// addresses so it cannot perform a second lookup for a rebinding domain.
+/// The Agent's environment proxy is deliberately disabled for probes: probes
+/// are direct measurements and a proxy would bypass both the address check
+/// and the target's real latency/status semantics.
+#[derive(Debug)]
+struct ProbeTargetResolver {
+    allow_private: bool,
+}
+
+impl Resolver for ProbeTargetResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &UreqConfig,
+        _timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        let host = uri
+            .host()
+            .ok_or(ureq::Error::HostNotFound)?
+            .trim_matches(['[', ']']);
+        if host.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        let port = uri.port_u16().unwrap_or_else(|| {
+            if uri.scheme_str() == Some("http") {
+                80
+            } else {
+                443
+            }
+        });
+        if !self.allow_private && is_restricted_hostname(host) {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                private_target_block_message(host),
+            )));
+        }
+        let addresses = (host, port)
+            .to_socket_addrs()
+            .map_err(|_| ureq::Error::HostNotFound)?
+            .collect::<Vec<_>>();
+        if addresses.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        if !self.allow_private
+            && addresses
+                .iter()
+                .any(|address| is_restricted_ip(address.ip()))
+        {
+            return Err(ureq::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                private_target_block_message(&format!("{}:{}", host, port)),
+            )));
+        }
+        let mut resolved = self.empty();
+        for address in config.ip_family().keep_wanted(addresses.into_iter()) {
+            if resolved.len() >= 16 {
+                break;
+            }
+            resolved.push(address);
+        }
+        if resolved.is_empty() {
+            Err(ureq::Error::HostNotFound)
+        } else {
+            Ok(resolved)
+        }
+    }
+}
+
 fn build_probe_http_agent(ip_family: IpFamily) -> ureq::Agent {
+    build_probe_http_agent_with_policy(ip_family, allow_private_ping_enabled())
+}
+
+fn build_probe_http_agent_with_policy(ip_family: IpFamily, allow_private: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .user_agent(format!("NIE-SLA-Agent/{}", AGENT_VERSION))
         .ip_family(ip_family)
+        .proxy(None)
         .timeout_connect(Some(TCP_PING_TIMEOUT))
         .timeout_send_request(Some(TCP_PING_TIMEOUT))
         .timeout_recv_response(Some(TCP_PING_TIMEOUT))
         .timeout_recv_body(Some(TCP_PING_TIMEOUT))
         .build();
-    ureq::Agent::new_with_config(config)
+    ureq::Agent::with_parts(
+        config,
+        DefaultConnector::default(),
+        ProbeTargetResolver { allow_private },
+    )
 }
 
 fn should_try_other_ip_family(err: &ureq::Error) -> bool {
@@ -2698,10 +2893,14 @@ fn ping_target(target: &PingTarget, http: &HttpClient) -> PingResult {
     // Agent-side HTTP status mismatches carry the observed status code so an
     // operator can see "unexpected HTTP 404 (expected 200)" in the Agent log.
     let (latency_ms, error) = match target.protocol {
-        PingProtocol::Tcp => (tcp_ping_target(&target.target), None),
+        PingProtocol::Tcp => match tcp_ping_target(&target.target) {
+            Ok(latency) => (latency, None),
+            Err(error) => (None, Some(error)),
+        },
         PingProtocol::Http => match http.probe(&target.target, &target.expected_status) {
             Ok(latency) => (Some(latency), None),
             Err(HttpProbeError::UnexpectedStatus(error)) => (None, Some(error)),
+            Err(HttpProbeError::Blocked(error)) => (None, Some(error)),
             Err(HttpProbeError::Transport) => (None, None),
         },
     };
@@ -2799,42 +2998,61 @@ fn ping_protocol(value: Option<&str>, target: &str) -> Option<PingProtocol> {
     }
 }
 
-fn tcp_ping_target(target: &str) -> Option<u128> {
+fn tcp_ping_target(target: &str) -> std::result::Result<Option<u128>, String> {
     let authority = strip_ascii_case_prefix(target, "tcp://").unwrap_or(target);
-    let addresses = resolve_socket_addresses(authority);
-    ping_resolved_addresses(&addresses, TCP_PING_TIMEOUT, |address, timeout| {
-        let started = Instant::now();
-        TcpStream::connect_timeout(&address, timeout)
-            .ok()
-            .map(|_| started.elapsed().as_millis())
-    })
+    let addresses = resolve_socket_addresses_with_policy(authority, allow_private_ping_enabled())?;
+    // Dial only the already validated socket addresses; no hostname is passed
+    // to the connector, so a second DNS lookup cannot swap in a private IP.
+    Ok(ping_resolved_addresses(
+        &addresses,
+        TCP_PING_TIMEOUT,
+        |address, timeout| {
+            let started = Instant::now();
+            TcpStream::connect_timeout(&address, timeout)
+                .ok()
+                .map(|_| started.elapsed().as_millis())
+        },
+    ))
 }
 
-fn resolve_socket_addresses(authority: &str) -> Vec<SocketAddr> {
+fn resolve_socket_addresses_with_policy(
+    authority: &str,
+    allow_private: bool,
+) -> std::result::Result<Vec<SocketAddr>, String> {
     // The system resolver can block for seconds or minutes; resolve on a helper
     // thread with a bounded wait so one slow lookup cannot stall the whole ping
     // batch.
     let authority = authority.to_string();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let result = authority
-            .to_socket_addrs()
-            .map(|resolved| {
+        let result = match authority.to_socket_addrs() {
+            Ok(resolved) => {
                 let mut unique = Vec::new();
+                let mut blocked = false;
                 for address in resolved {
-                    if !unique.contains(&address) {
-                        unique.push(address);
-                    }
-                    if unique.len() >= MAX_PING_RESOLVED_ADDRESSES {
+                    // Inspect every DNS answer, including ones beyond the
+                    // per-probe connection cap, before any socket is dialed.
+                    if !allow_private && is_restricted_ip(address.ip()) {
+                        blocked = true;
                         break;
                     }
+                    if unique.len() < MAX_PING_RESOLVED_ADDRESSES && !unique.contains(&address) {
+                        unique.push(address);
+                    }
                 }
-                unique
-            })
-            .unwrap_or_default();
+                if blocked {
+                    Err(private_target_block_message(&authority))
+                } else {
+                    Ok(unique)
+                }
+            }
+            // Resolution failures keep the historical silent-failure shape.
+            Err(_) => Ok(Vec::new()),
+        };
         let _ = tx.send(result);
     });
-    rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or(Ok(Vec::new()))
 }
 
 fn strip_ascii_case_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
@@ -3144,6 +3362,215 @@ mod tests {
         }
         assert!(validate_public_download_url("https://127.0.0.1/").is_err());
         assert!(validate_public_download_url("https://[::1]/").is_err());
+    }
+
+    #[test]
+    fn probe_address_policy_blocks_non_global_ipv4_and_ipv6_ranges() {
+        for value in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "203.0.113.9",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "2001::1",
+            "2001:2::1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::1",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "3fff::1",
+        ] {
+            assert!(
+                is_restricted_ip(value.parse().unwrap()),
+                "{} must be blocked",
+                value
+            );
+        }
+        for value in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "192.0.1.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "64:ff9b::808:808",
+            "2002:808:808::",
+        ] {
+            assert!(
+                !is_restricted_ip(value.parse().unwrap()),
+                "{} must stay reachable",
+                value
+            );
+        }
+    }
+
+    #[test]
+    fn probe_target_resolver_blocks_non_public_targets_unless_explicitly_allowed() {
+        let config = ureq::Agent::config_builder().build();
+        let timeout = NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::from_secs(30),
+            reason: ureq::Timeout::Resolve,
+        };
+        let resolver = ProbeTargetResolver {
+            allow_private: false,
+        };
+        for url in [
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost/",
+            "http://metadata.google.internal/",
+            "https://10.0.0.1/",
+        ] {
+            let uri: Uri = url.parse().unwrap();
+            let error = resolver.resolve(&uri, &config, timeout).unwrap_err();
+            match error {
+                ureq::Error::Io(error) => assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "unexpected error for {}",
+                    url
+                ),
+                other => panic!("unexpected error variant for {}: {}", url, other),
+            }
+        }
+
+        let public_v4: Uri = "http://1.1.1.1/health".parse().unwrap();
+        let resolved = resolver.resolve(&public_v4, &config, timeout).unwrap();
+        assert_eq!(resolved[0], "1.1.1.1:80".parse::<SocketAddr>().unwrap());
+        let public_v6: Uri = "https://[2606:4700:4700::1111]/".parse().unwrap();
+        let resolved = resolver.resolve(&public_v6, &config, timeout).unwrap();
+        assert_eq!(
+            resolved[0],
+            "[2606:4700:4700::1111]:443".parse::<SocketAddr>().unwrap()
+        );
+
+        let opt_in = ProbeTargetResolver {
+            allow_private: true,
+        };
+        let local: Uri = "http://127.0.0.1:8080/health".parse().unwrap();
+        let resolved = opt_in.resolve(&local, &config, timeout).unwrap();
+        assert_eq!(resolved[0], "127.0.0.1:8080".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn http_probe_agent_refuses_private_targets_before_connect_and_honors_opt_in() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{}/health", port);
+        let blocked_agent = build_probe_http_agent_with_policy(IpFamily::Ipv4Only, false);
+        let error = blocked_agent.get(&url).call().unwrap_err();
+        match &error {
+            ureq::Error::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("unexpected probe error: {}", other),
+        }
+        assert!(
+            error.to_string().contains("NIE_SLA_ALLOW_PRIVATE_PING=1"),
+            "policy error must explain the local opt-in: {}",
+            error
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a blocked probe must not open a socket"
+        );
+        drop(listener);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{}/health", port);
+        let server = thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 512];
+            let _ = stream.read(&mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let opted_in_agent = build_probe_http_agent_with_policy(IpFamily::Ipv4Only, true);
+        let response = opted_in_agent.get(&url).call().unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn probe_host_validation_blocks_private_names_and_keeps_public_targets() {
+        assert!(validate_probe_host("localhost", 80, false).is_err());
+        assert!(validate_probe_host("metadata.google.internal", 80, false).is_err());
+        assert!(validate_probe_host("127.0.0.1", 80, false).is_err());
+        assert!(validate_probe_host("169.254.169.254", 80, false).is_err());
+        assert!(validate_probe_host("[::1]", 80, false).is_err());
+        assert!(validate_probe_host("::ffff:127.0.0.1", 80, false).is_err());
+
+        assert_eq!(
+            validate_probe_host("1.1.1.1", 443, false).unwrap(),
+            vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            validate_probe_host("[2606:4700:4700::1111]", 443, false).unwrap(),
+            vec!["[2606:4700:4700::1111]:443".parse::<SocketAddr>().unwrap()]
+        );
+
+        assert_eq!(
+            validate_probe_host("127.0.0.1", 8080, true).unwrap(),
+            vec!["127.0.0.1:8080".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn tcp_ping_validates_resolved_addresses_before_dialing() {
+        for authority in [
+            "127.0.0.1:80",
+            "10.0.0.1:80",
+            "169.254.169.254:80",
+            "[::1]:80",
+            "[::ffff:127.0.0.1]:80",
+        ] {
+            let error = resolve_socket_addresses_with_policy(authority, false).unwrap_err();
+            assert!(
+                error.contains("NIE_SLA_ALLOW_PRIVATE_PING=1"),
+                "unexpected error for {}: {}",
+                authority,
+                error
+            );
+        }
+        assert_eq!(
+            resolve_socket_addresses_with_policy("1.1.1.1:443", false).unwrap(),
+            vec!["1.1.1.1:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve_socket_addresses_with_policy("[2606:4700:4700::1111]:443", false).unwrap(),
+            vec!["[2606:4700:4700::1111]:443".parse::<SocketAddr>().unwrap()]
+        );
+        assert_eq!(
+            resolve_socket_addresses_with_policy("127.0.0.1:80", true).unwrap(),
+            vec!["127.0.0.1:80".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]
@@ -3779,6 +4206,12 @@ fn print_help() {
     println!("  --task-runner-only  Run the privileged fixed-action Manager service");
     println!(
         "Environment: NIE_SLA_API_BASE, NIE_SLA_AGENT_TOKEN, NIE_SLA_AGENT_ID, NIE_SLA_AGENT_LABEL, NIE_SLA_PING_TARGET_REFRESH_SEC, NIE_SLA_WS_ENABLED, NIE_SLA_WS_ENCODING=json|protobuf (legacy NSTATUS_* aliases remain supported)"
+    );
+    println!(
+        "  NIE_SLA_ALLOW_PRIVATE_PING=1  Allow TCP/HTTP ping and proxy-check targets to resolve to private, loopback, link-local or reserved addresses (disabled by default; public-only otherwise)"
+    );
+    println!(
+        "  NIE_SLA_OFFICIAL_UPDATE_BASE=https://host  Explicitly enable the official Agent update fallback source (disabled by default)"
     );
 }
 

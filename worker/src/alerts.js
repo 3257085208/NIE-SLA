@@ -1,4 +1,4 @@
-import { clamp, nowSec, parseBoolean, sanitizeAgentId, isPrivateHost, bytesToBase64, base64ToBytes, TARGET_RUNTIME_COLUMNS } from './utils.js';
+import { clamp, nowSec, parseBoolean, sanitizeAgentId, isPrivateHost, assertPublicHttpUrl, bytesToBase64, base64ToBytes, TARGET_RUNTIME_COLUMNS } from './utils.js';
 import { summarizeTrafficWithPending, trafficSettingsFromTarget } from './traffic.js';
 import { ApiError, safeJson } from './auth.js';
 import { readR2State } from './storage.js';
@@ -816,10 +816,14 @@ async function sendEmail(env, settings, text, title = 'NIE-SLA 报警', alertCou
 }
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = SEND_TIMEOUT_MS) {
+  // Alert destinations are administrator-supplied and may carry credentials in
+  // headers or query strings. Never send them to a private address or follow a
+  // redirect that could forward those credentials to another origin.
+  assertPublicHttpUrl(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    return await fetch(url, { ...options, redirect: 'manual', signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
@@ -841,8 +845,8 @@ async function responseSnippet(response) {
 
 function isHttpUrl(value) {
   try {
-    const url = new URL(String(value || '').trim());
-    return url.protocol === 'https:' || url.protocol === 'http:';
+    assertPublicHttpUrl(value);
+    return true;
   } catch (_) {
     return false;
   }

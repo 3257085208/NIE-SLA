@@ -1,4 +1,8 @@
+use std::future::Future;
+use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -341,6 +345,13 @@ pub(crate) fn run_proxy_checks(
     canary_host: &str,
     canary_port: u16,
 ) -> Vec<ProxyCheckResult> {
+    // Proxy adapters resolve their upstream through meow_common's resolver
+    // hook. Install a policy-aware resolver so every dial re-validates the
+    // addresses it is about to connect to and pins the connection to them
+    // (closing the DNS-rebinding window between validation and dialing).
+    meow_common::set_host_resolver(Arc::new(ProbeHostResolver {
+        allow_private: crate::allow_private_ping_enabled(),
+    }));
     let selected: Vec<_> = targets
         .iter()
         .filter(|target| target.enabled)
@@ -363,6 +374,157 @@ pub(crate) fn run_proxy_checks(
     }
     results.sort_by(|left, right| left.target_id.cmp(&right.target_id));
     results
+}
+
+fn validate_proxy_check_target(
+    target: &ProxyTarget,
+    canary_host: &str,
+    canary_port: u16,
+) -> Result<(), String> {
+    validate_proxy_check_target_with_policy(
+        target,
+        canary_host,
+        canary_port,
+        crate::allow_private_ping_enabled(),
+    )
+}
+
+fn validate_proxy_check_target_with_policy(
+    target: &ProxyTarget,
+    canary_host: &str,
+    canary_port: u16,
+    allow_private: bool,
+) -> Result<(), String> {
+    crate::validate_probe_host(&target.server, target.port, allow_private)
+        .map_err(|reason| format!("proxy server: {}", reason))?;
+    crate::validate_probe_host(canary_host, canary_port, allow_private)
+        .map_err(|reason| format!("proxy canary: {}", reason))?;
+    Ok(())
+}
+
+/// Picks the IP literal actually sent to the proxy for the canary request.
+/// For public targets the host is resolved and validated here, so the proxy
+/// receives a literal address that was checked rather than a hostname it
+/// could resolve again to a private address. TLS SNI and the HTTP Host header
+/// still use the original canary hostname. The local opt-in keeps passing the
+/// original hostname so internal proxies can resolve private names themselves.
+fn pinned_canary_destination(canary_host: &str, canary_port: u16) -> Result<String, ProbeError> {
+    pinned_canary_destination_with_policy(
+        canary_host,
+        canary_port,
+        crate::allow_private_ping_enabled(),
+    )
+}
+
+fn pinned_canary_destination_with_policy(
+    canary_host: &str,
+    canary_port: u16,
+    allow_private: bool,
+) -> Result<String, ProbeError> {
+    if allow_private {
+        return Ok(canary_host.to_string());
+    }
+    let addresses =
+        crate::validate_probe_host(canary_host, canary_port, false).map_err(|reason| {
+            eprintln!("proxy check canary rejected: {}", reason);
+            ProbeError {
+                stage: "config",
+                code: "invalid_config",
+            }
+        })?;
+    let chosen = addresses
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap_or(&addresses[0]);
+    Ok(chosen.ip().to_string())
+}
+
+fn blocked_proxy_dial_error(host: &str) -> io::Error {
+    let message = crate::private_target_block_message(host);
+    eprintln!("{}", message);
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+async fn resolve_probe_ips(host: &str, allow_private: bool) -> io::Result<Vec<IpAddr>> {
+    let trimmed = host.trim();
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if host.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "probe target host is empty",
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !allow_private && crate::is_restricted_ip(ip) {
+            return Err(blocked_proxy_dial_error(host));
+        }
+        return Ok(vec![ip]);
+    }
+    if !allow_private && crate::is_restricted_hostname(host) {
+        return Err(blocked_proxy_dial_error(host));
+    }
+    let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, 0)).await?.collect();
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("probe target {} resolved to no addresses", host),
+        ));
+    }
+    let ips: Vec<IpAddr> = addresses.into_iter().map(|address| address.ip()).collect();
+    if !allow_private && ips.iter().any(|ip| crate::is_restricted_ip(*ip)) {
+        return Err(blocked_proxy_dial_error(host));
+    }
+    Ok(ips)
+}
+
+/// Resolves every hostname dialed by the proxy adapters through the same
+/// default-deny policy as TCP/HTTP pings. meow_common hands the returned IPs
+/// straight to its connector, so the dial uses exactly the validated set and
+/// cannot be redirected by a second DNS lookup.
+struct ProbeHostResolver {
+    allow_private: bool,
+}
+
+impl meow_common::HostResolver for ProbeHostResolver {
+    fn resolve<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        host: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<IpAddr>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let allow_private = self.allow_private;
+        Box::pin(async move {
+            resolve_probe_ips(host, allow_private)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("probe target {} resolved to no addresses", host),
+                    )
+                })
+        })
+    }
+
+    fn resolve_all<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        host: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<IpAddr>>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let allow_private = self.allow_private;
+        Box::pin(async move { resolve_probe_ips(host, allow_private).await })
+    }
 }
 
 fn probe_proxy_target(
@@ -427,6 +589,13 @@ fn probe_proxy_target_inner(
         || canary_host.contains(['/', '\\', '\r', '\n'])
         || canary_port == 0
     {
+        return Err(ProbeError {
+            stage: "config",
+            code: "invalid_config",
+        });
+    }
+    if let Err(reason) = validate_proxy_check_target(target, canary_host, canary_port) {
+        eprintln!("proxy check target rejected for {}: {}", target.id, reason);
         return Err(ProbeError {
             stage: "config",
             code: "invalid_config",
@@ -727,8 +896,9 @@ async fn probe_adapter(
     canary_host: &str,
     canary_port: u16,
 ) -> Result<ProbeTiming, ProbeError> {
+    let destination_host = pinned_canary_destination(canary_host, canary_port)?;
     let handshake_started = Instant::now();
-    let metadata = canary_metadata(canary_host, canary_port);
+    let metadata = canary_metadata(&destination_host, canary_port);
     let mut connection = adapter
         .dial_tcp(&metadata)
         .await
@@ -1018,6 +1188,12 @@ where
 
 fn map_adapter_error(message: &str, stage: &'static str) -> ProbeError {
     let lower = message.to_ascii_lowercase();
+    if lower.contains("blocked non-public probe target") {
+        return ProbeError {
+            stage: "config",
+            code: "invalid_config",
+        };
+    }
     let code = if lower.contains("authentication")
         || lower.contains("auth")
         || lower.contains("credential")
@@ -1096,12 +1272,12 @@ mod tests {
             "id": "vmess",
             "name": "VMess",
             "protocol": "vmess",
-            "server": "127.0.0.1",
+            "server": "1.1.1.1",
             "port": 443,
             "transport": "tcp",
-            "sni": "127.0.0.1",
+            "sni": "1.1.1.1",
             "ws_path": "/",
-            "ws_host": "127.0.0.1",
+            "ws_host": "1.1.1.1",
             "timeout_ms": 1000,
             "enabled": true,
             "secret": {
@@ -1111,7 +1287,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let error = probe_proxy_target_inner(&target, "example.com", 80).unwrap_err();
+        let error = probe_proxy_target_inner(&target, "1.1.1.1", 80).unwrap_err();
         assert_eq!(error.code, "unsupported");
     }
 
@@ -1142,6 +1318,161 @@ mod tests {
 
         assert_eq!(target.vless_security, "reality");
         assert!(build_transport_chain(&target).is_ok());
+    }
+
+    fn proxy_target_with_server(server: &str) -> ProxyTarget {
+        ProxyTarget::from_json(&serde_json::json!({
+            "id": "socks",
+            "name": "SOCKS",
+            "protocol": "socks5",
+            "server": server,
+            "port": 1080,
+            "transport": "tcp",
+            "sni": "example.com",
+            "timeout_ms": 1000,
+            "enabled": true,
+            "secret": {}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn proxy_checks_block_private_servers_and_canaries_by_default() {
+        for server in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "metadata.google.internal",
+        ] {
+            let target = proxy_target_with_server(server);
+            let error = validate_proxy_check_target_with_policy(&target, "1.1.1.1", 443, false)
+                .unwrap_err();
+            assert!(
+                error.contains("NIE_SLA_ALLOW_PRIVATE_PING=1"),
+                "unexpected error for {}: {}",
+                server,
+                error
+            );
+            assert_eq!(
+                probe_proxy_target_inner(&target, "1.1.1.1", 443)
+                    .unwrap_err()
+                    .code,
+                "invalid_config"
+            );
+        }
+
+        let public_target = proxy_target_with_server("1.1.1.1");
+        for canary in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "localhost",
+            "::ffff:169.254.169.254",
+        ] {
+            assert!(
+                validate_proxy_check_target_with_policy(&public_target, canary, 443, false)
+                    .is_err(),
+                "canary {} must be rejected",
+                canary
+            );
+        }
+        assert!(
+            validate_proxy_check_target_with_policy(&public_target, "1.1.1.1", 443, false).is_ok()
+        );
+        let public_v6 = proxy_target_with_server("2606:4700:4700::1111");
+        assert!(validate_proxy_check_target_with_policy(
+            &public_v6,
+            "2606:4700:4700::1111",
+            443,
+            false
+        )
+        .is_ok());
+
+        // The explicit local opt-in keeps internal proxy monitoring usable.
+        let internal = proxy_target_with_server("127.0.0.1");
+        assert!(
+            validate_proxy_check_target_with_policy(&internal, "169.254.169.254", 80, true).is_ok()
+        );
+    }
+
+    #[test]
+    fn proxy_canary_pins_public_destination_and_keeps_private_host_only_on_opt_in() {
+        assert_eq!(
+            pinned_canary_destination_with_policy("1.1.1.1", 443, false).unwrap(),
+            "1.1.1.1"
+        );
+        assert_eq!(
+            pinned_canary_destination_with_policy("2606:4700:4700::1111", 443, false).unwrap(),
+            "2606:4700:4700::1111"
+        );
+        for host in ["127.0.0.1", "169.254.169.254", "::1", "localhost"] {
+            let error = pinned_canary_destination_with_policy(host, 443, false).unwrap_err();
+            assert_eq!(error.stage, "config");
+            assert_eq!(error.code, "invalid_config");
+            assert_eq!(
+                pinned_canary_destination_with_policy(host, 443, true).unwrap(),
+                host
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_dial_resolver_blocks_private_targets_and_keeps_public_literals() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let private = ProbeHostResolver {
+            allow_private: false,
+        };
+        for host in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+        ] {
+            let error = runtime
+                .block_on(
+                    <ProbeHostResolver as meow_common::HostResolver>::resolve_all(&private, host),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{}", host);
+        }
+        let public = runtime
+            .block_on(
+                <ProbeHostResolver as meow_common::HostResolver>::resolve_all(&private, "1.1.1.1"),
+            )
+            .unwrap();
+        assert_eq!(public, vec!["1.1.1.1".parse::<IpAddr>().unwrap()]);
+        let public_v6 = runtime
+            .block_on(
+                <ProbeHostResolver as meow_common::HostResolver>::resolve_all(
+                    &private,
+                    "2606:4700:4700::1111",
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            public_v6,
+            vec!["2606:4700:4700::1111".parse::<IpAddr>().unwrap()]
+        );
+
+        let opted_in = ProbeHostResolver {
+            allow_private: true,
+        };
+        let internal = runtime
+            .block_on(
+                <ProbeHostResolver as meow_common::HostResolver>::resolve_all(
+                    &opted_in,
+                    "127.0.0.1",
+                ),
+            )
+            .unwrap();
+        assert_eq!(internal, vec!["127.0.0.1".parse::<IpAddr>().unwrap()]);
     }
 
     #[test]

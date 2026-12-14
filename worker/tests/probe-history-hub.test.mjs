@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { ProbeHistoryBuffer, PROBE_HISTORY_HUB_INSTANCE } from '../src/probe-history-buffer.js';
-import { dayFromSec, nowSec } from '../src/utils.js';
+import { dayFromSec, dayStartSec, nowSec } from '../src/utils.js';
 
 const now = nowSec();
 const env = { INTERNAL_CRON_SECRET: 'hub-test-secret', TIMEZONE_OFFSET_MINUTES: '480', PROBE_HISTORY_R2_PREFIX: 'probe-history-hub-test' };
@@ -98,6 +98,120 @@ await migrationHub.append({
 });
 assert.equal(exportCalls, 1, 'a migrated target must not export again');
 
+// Late buffered points for a completed day must merge with the hot row that
+// each target already persisted, both in DO storage and in that target's R2
+// archive, and refresh the archive confirmation metadata.
+const mergeStorage = memoryStorage();
+const mergeArchive = memoryR2();
+const mergeHub = new ProbeHistoryBuffer(
+  { storage: mergeStorage, id: { name: PROBE_HISTORY_HUB_INSTANCE } },
+  { ...env, ARCHIVE: mergeArchive },
+);
+const prevStart = dayStartSec(previousDay, env);
+const staleArchivedAt = nowSec() - 7200;
+await mergeStorage.put(`d:vps-a|${previousDay}`, {
+  target_id: 'vps-a',
+  day: previousDay,
+  points: [{ checked_at: prevStart + 60, ok: 1, latency_ms: 11, total: 1, ok_count: 1 }],
+  archived_at: staleArchivedAt,
+  confirm_fails: 2,
+});
+await mergeStorage.put(`d:vps-b|${previousDay}`, {
+  target_id: 'vps-b',
+  day: previousDay,
+  points: [{ checked_at: prevStart + 75, ok: 1, latency_ms: 13, total: 1, ok_count: 1 }],
+  archived_at: staleArchivedAt,
+  confirm_fails: 5,
+});
+await mergeHub.append({
+  targets: [
+    { target_id: 'vps-a', writes: [{ day: previousDay, point: { checked_at: prevStart + 120, ok: 1, latency_ms: 22, total: 1, ok_count: 1 } }] },
+    { target_id: 'vps-b', writes: [{ day: previousDay, point: { checked_at: prevStart + 135, ok: 1, latency_ms: 33, total: 1, ok_count: 1 } }] },
+  ],
+});
+const mergeBefore = nowSec();
+await mergeHub.flushMemDays();
+assert.equal(mergeHub.memDays.size, 0, 'merged hub mem days must be released after flush');
+assert.equal(mergeArchive.puts, 2, 'each target archives once with its full merged day');
+for (const [target, expected] of [
+  ['vps-a', [[prevStart + 60, 11], [prevStart + 120, 22]]],
+  ['vps-b', [[prevStart + 75, 13], [prevStart + 135, 33]]],
+]) {
+  const row = await mergeStorage.get(`d:${target}|${previousDay}`);
+  assert.deepEqual(row.points.map(point => [point.checked_at, point.last_latency_ms]), expected,
+    `hub flush must merge existing storage points for ${target}`);
+  assert.ok(row.archived_at >= mergeBefore && row.archived_at <= nowSec(), `hub flush must stamp a fresh archived_at for ${target}`);
+  assert.equal(row.confirm_fails, 0, `hub flush must clear confirm_fails for ${target}`);
+  assert.equal(row.target_id, target);
+  assert.equal(row.day, previousDay);
+  const archived = JSON.parse(mergeArchive.objects.get(`probe-history-hub-test/${target}/${previousDay}.json`));
+  assert.equal(archived.target_id, target);
+  assert.equal(archived.day, previousDay);
+  assert.deepEqual(archived.points.map(point => [point.checked_at, point.last_latency_ms]), expected,
+    `hub archive must contain the complete merged day for ${target}`);
+}
+const mergedRead = await mergeHub.read({
+  targetId: 'vps-a', fromDay: previousDay, toDay: previousDay, since: prevStart, until: prevStart + 86_399,
+});
+assert.deepEqual(mergedRead.points.map(point => [point.checked_at, point.latency_ms]), [[prevStart + 60, 11], [prevStart + 120, 22]]);
+
+// Archive retry accounting is per target, not per day: failures, successful
+// writes and dead-letter cleanup for one target must never advance or erase
+// another target's state for the same day.
+const attemptStorage = memoryStorage();
+const attemptArchive = memoryR2();
+const attemptDay = previousDay;
+const attemptHub = new ProbeHistoryBuffer(
+  { storage: attemptStorage, id: { name: PROBE_HISTORY_HUB_INSTANCE } },
+  { ...env, ARCHIVE: attemptArchive },
+);
+await attemptStorage.put(`d:vps-a|${attemptDay}`, {
+  target_id: 'vps-a',
+  day: attemptDay,
+  points: [{ checked_at: prevStart + 200, ok: 1, latency_ms: 20, total: 1, ok_count: 1 }],
+});
+await attemptStorage.put(`d:vps-b|${attemptDay}`, {
+  target_id: 'vps-b',
+  day: attemptDay,
+  points: [{ checked_at: prevStart + 220, ok: 1, latency_ms: 21, total: 1, ok_count: 1 }],
+});
+const attemptKeyA = `vps-a|${attemptDay}`;
+const attemptKeyB = `vps-b|${attemptDay}`;
+attemptArchive.failTargets.add('vps-a');
+attemptArchive.failTargets.add('vps-b');
+const bothFailOnce = await attemptHub.flushCompletedDays(currentDay);
+assert.equal(bothFailOnce.confirm_pending, true);
+assert.equal(attemptHub.archiveAttempts.get(attemptKeyA), 1, 'the first failed archive attempt is tracked under target A + day');
+assert.equal(attemptHub.archiveAttempts.get(attemptKeyB), 1, 'target B gets its own first failed archive attempt');
+assert.equal(attemptHub.archiveAttempts.has(attemptDay), false, 'archive attempts must never be keyed by day alone');
+assert.ok(await attemptStorage.get(`d:vps-a|${attemptDay}`));
+assert.ok(await attemptStorage.get(`d:vps-b|${attemptDay}`));
+
+// A recovers and archives successfully; B still fails. A's success cleanup
+// must leave B's attempt count intact so B only reaches two failures.
+attemptArchive.failTargets.delete('vps-a');
+const secondRound = await attemptHub.flushCompletedDays(currentDay);
+assert.equal(secondRound.confirm_pending, true);
+assert.equal(attemptHub.archiveAttempts.has(attemptKeyA), false, 'a successful archive clears only its own attempt counter');
+assert.equal(attemptHub.archiveAttempts.get(attemptKeyB), 2, 'target A success must not erase target B failure count');
+assert.equal(attemptHub.archiveAttempts.size, 1);
+const rowA = await attemptStorage.get(`d:vps-a|${attemptDay}`);
+const rowB = await attemptStorage.get(`d:vps-b|${attemptDay}`);
+assert.ok(rowA?.archived_at, 'target A records its successful archive confirmation');
+assert.equal(rowA.confirm_fails, 0);
+assert.ok(rowB, 'target B remains hot after only two of its own failures');
+assert.ok(!rowB.archived_at, 'failed target B must not look archived');
+assert.equal(await attemptStorage.get(`dl:vps-b|${attemptDay}`), undefined, 'target B must not be dead-lettered early by target A failures');
+
+// B also recovers on its third own failure budget; success clears its key.
+attemptArchive.failTargets.clear();
+await attemptHub.flushCompletedDays(currentDay);
+const recoveredB = await attemptStorage.get(`d:vps-b|${attemptDay}`);
+assert.ok(recoveredB?.archived_at, 'recovered target B archives successfully');
+assert.equal(recoveredB.confirm_fails, 0);
+assert.equal(attemptHub.archiveAttempts.size, 0, 'successful archive attempts clear their full attempt keys');
+assert.equal((await attemptStorage.list({ prefix: 'dl:' })).size, 0, 'no dead letters are created when every target recovers in time');
+
 console.log('probe history hub tests passed');
 
 function memoryStorage() {
@@ -120,12 +234,16 @@ function memoryR2() {
   return {
     objects: new Map(),
     puts: 0,
+    failTargets: new Set(),
     async get(key) {
       const body = this.objects.get(key);
       return body == null ? null : { async json() { return JSON.parse(body); } };
     },
     async put(key, body) {
       this.puts += 1;
+      for (const target of this.failTargets) {
+        if (String(key).includes(`/${target}/`)) throw new Error('injected archive outage');
+      }
       this.objects.set(key, String(body));
     },
     async head(key) {

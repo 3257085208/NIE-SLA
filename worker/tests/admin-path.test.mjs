@@ -30,6 +30,10 @@ assert.equal(normalizeAdminPath(' console-7f3a/ '), '/console-7f3a');
 assert.equal(normalizeAdminPath('/api'), '/admin');
 assert.throws(() => normalizeAdminPath('/api', { strict: true }), /保留路径/);
 assert.throws(() => normalizeAdminPath('/ab', { strict: true }), /3-64/);
+for (const reserved of ['cftz', 'VERSION', 'js', 'themes', 'vendor', '404', 'favicon']) {
+  assert.equal(normalizeAdminPath('/' + reserved), '/admin', `${reserved} must be reserved`);
+  assert.throws(() => normalizeAdminPath('/' + reserved, { strict: true }), /保留路径/);
+}
 
 const DB = memoryDb();
 const env = {
@@ -41,7 +45,7 @@ const env = {
       if (pathname === '/admin.html') {
         return new Response(null, { status: 307, headers: { location: '/admin' } });
       }
-      if (pathname === '/console-7f3a' || pathname === '/console-7f3a/') {
+      if (pathname === '/from-env' || pathname === '/console-7f3a' || pathname === '/console-7f3a/') {
         return new Response('Not Found', { status: 404 });
       }
       return new Response(pathname, {
@@ -52,6 +56,9 @@ const env = {
 };
 
 assert.equal(await getAdminPath(env), '/from-env');
+const initialAdmin = await routeStaticAssets(new Request('https://status.example/from-env'), env);
+assert.equal(initialAdmin.status, 200, 'warm the static asset admin path cache');
+assert.equal(await initialAdmin.text(), '/admin');
 assert.equal(await setAdminPath(env, '/console-7f3a'), '/console-7f3a');
 assert.equal(await getAdminPath(env), '/console-7f3a');
 
@@ -61,6 +68,8 @@ assert.equal(await custom.text(), '/admin');
 assert.equal(custom.headers.get('location'), null, 'admin routing must not return the Static Assets canonical redirect');
 assert.equal(custom.headers.get('cache-control'), 'no-store');
 assert.equal(custom.headers.get('x-frame-options'), 'DENY');
+const oldImmediately = await routeStaticAssets(new Request('https://status.example/from-env'), env);
+assert.equal(oldImmediately.status, 404, 'the previous admin path must stop working immediately');
 
 const trailing = await routeStaticAssets(new Request('https://status.example/console-7f3a/'), env);
 assert.equal(trailing.status, 308);

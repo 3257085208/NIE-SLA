@@ -6,6 +6,8 @@ export const DEFAULT_ADMIN_PATH = '/admin';
 const ADMIN_PATH_KEY = 'admin_path';
 const RESERVED_SEGMENTS = new Set([
   'api', 'assets', 'bin', 'cdn-cgi', 'functions', 'index', 'tests',
+  'cftz', 'version', 'js', 'themes', 'vendor', 'favicon', '404',
+  'release-build-id',
 ]);
 
 export function normalizeAdminPath(value, { strict = false } = {}) {

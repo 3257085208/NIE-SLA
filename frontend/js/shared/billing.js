@@ -1,4 +1,4 @@
-import { pad } from './format.js?v=20261109-quota1';
+import { pad } from './format.js?v=20261215-security1';
 
 export function formatDateOnly(sec) {
   if (!sec) return '-';

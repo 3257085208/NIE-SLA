@@ -1,9 +1,10 @@
 import { ApiError, constantTimeEqual, safeJson } from './auth.js';
 import { nowSec, sha256Hex, bytesToBase64, base64ToBytes } from './utils.js';
-import { checkTOTP, createAdminSession, revokeAllAdminSessions, verifyActiveTOTP } from './totp.js';
+import { checkTOTP, createAdminSession, revokeAllAdminSessions, verifyActiveTOTPDetailed } from './totp.js';
 import { revokeUsageSummaryAccess } from './admin/usage-summary-access.js';
 import { getAdminPath } from './admin-path.js';
 import { clearRateLimitD1, rateLimitD1, rateLimitStatusD1 } from './ratelimit.js';
+import { requireTurnstile, turnstileTokenFromBody, turnstileTokenFromUrl } from './turnstile.js';
 
 const OAUTH_STATES_KEY = 'github_oauth_states';
 const OAUTH_TICKETS_KEY = 'github_oauth_tickets';
@@ -16,6 +17,8 @@ const ADMIN_CREDENTIALS_KEY = 'admin_credentials_v1';
 const PASSWORD_ALGORITHM = 'pbkdf2-sha256';
 const PASSWORD_FAILURE_LIMIT = 10;
 const PASSWORD_FAILURE_WINDOW_SEC = 15 * 60;
+const TOTP_TICKET_FAILURE_LIMIT = 5;
+const TOTP_TICKET_FAILURE_WINDOW_SEC = 300;
 
 
 // Free Workers plans get ~10 ms of CPU per request, so the default stays at
@@ -41,6 +44,9 @@ export async function adminAuthConfig(env) {
 export async function passwordLogin(request, env) {
   if (!env.DB) throw new ApiError(500, '登录需要 D1 数据库');
   const body = await safeJson(request, 8_192);
+  // Turnstile is a server-side precondition when the operator enabled it;
+  // a previous client-side /api/turnstile/verify result is never trusted.
+  await requireTurnstile(request, env, turnstileTokenFromBody(body));
   const username = String(body.username || '').trim();
   const password = String(body.password || '');
   const accountKey = await passwordFailureKey(username);
@@ -64,7 +70,14 @@ export async function passwordLogin(request, env) {
   if (totp.totp_enabled) {
     const code = String(body.totp || '').trim();
     if (!code) return { ok: true, totp_required: true };
-    if (!await verifyActiveTOTP(env, code)) throw new ApiError(401, 'TOTP 验证码无效');
+    // A correct password does not exempt the second factor from account-level
+    // brute-force throttling. The counter is separate from the password counter
+    // so failed passwords cannot lock out a valid TOTP login.
+    const totpResult = await verifyActiveTOTPDetailed(env, code, { failureKey: await totpFailureKey(credentials.username) });
+    if (!totpResult.ok) {
+      if (totpResult.reason === 'rate_limited') throw totpRateLimitError(totpResult.retryAfter);
+      throw new ApiError(401, totpResult.reason === 'replayed' ? 'TOTP 验证码无效或已使用' : 'TOTP 验证码无效');
+    }
   }
 
   await upgradePasswordHashIfNeeded(env, credentials, password);
@@ -109,8 +122,14 @@ export async function updateAdminAccount(request, env) {
   validateNewCredentials(username, password, confirmPassword);
 
   const totp = await checkTOTP(env);
-  if (totp.totp_enabled && !await verifyActiveTOTP(env, String(body.totp || '').trim())) {
-    throw new ApiError(401, '需要有效的 TOTP 验证码');
+  if (totp.totp_enabled) {
+    const code = String(body.totp || '').trim();
+    if (!/^\d{6}$/.test(code)) throw new ApiError(401, '需要有效的 TOTP 验证码');
+    const totpResult = await verifyActiveTOTPDetailed(env, code, { failureKey: await totpFailureKey(current.username) });
+    if (!totpResult.ok) {
+      if (totpResult.reason === 'rate_limited') throw totpRateLimitError(totpResult.retryAfter);
+      throw new ApiError(401, '需要有效的 TOTP 验证码');
+    }
   }
 
   const record = await createAdminCredentialRecord(username, password, { env });
@@ -130,8 +149,8 @@ export async function updateAdminAccount(request, env) {
     revokeUsageSummaryAccess(env),
   ]);
   await Promise.all([
-    writePending(env, OAUTH_STATES_KEY, []),
-    writePending(env, OAUTH_TICKETS_KEY, []),
+    deleteMeta(env, OAUTH_STATES_KEY),
+    deleteMeta(env, OAUTH_TICKETS_KEY),
   ]);
   return {
     ok: true,
@@ -165,14 +184,18 @@ export async function createAdminCredentialRecord(username, password, options = 
 export async function startGitHubOAuth(request, env) {
   assertGitHubEnabled(env);
   if (!env.DB) throw new ApiError(500, 'GitHub 登录需要 D1 数据库');
+  // The OAuth entry point is protected by the same one-time Turnstile check
+  // as password login; callback/complete remain reachable only through the
+  // state and ticket issued after this gate.
+  await requireTurnstile(request, env, turnstileTokenFromUrl(new URL(request.url)));
 
   const state = randomToken();
-  const now = nowSec();
-  const states = (await readPending(env, OAUTH_STATES_KEY))
-    .filter((entry) => Number(entry.expires_at || 0) > now)
-    .slice(-(MAX_PENDING_OAUTH - 1));
-  states.push({ token_hash: await sha256Hex(state), expires_at: now + OAUTH_STATE_TTL_SEC });
-  await writePending(env, OAUTH_STATES_KEY, states);
+  const stateHash = await sha256Hex(state);
+  await updatePending(env, OAUTH_STATES_KEY, (entries, now) => {
+    const next = entries.slice(-(MAX_PENDING_OAUTH - 1));
+    next.push({ token_hash: stateHash, expires_at: now + OAUTH_STATE_TTL_SEC });
+    return { entries: next };
+  });
 
   const authorizeUrl = new URL('https://github.com/login/oauth/authorize');
   authorizeUrl.searchParams.set('client_id', String(env.GITHUB_OAUTH_CLIENT_ID).trim());
@@ -213,16 +236,16 @@ export async function finishGitHubOAuth(request, env) {
     }
 
     const ticket = randomToken();
-    const now = nowSec();
-    const tickets = (await readPending(env, OAUTH_TICKETS_KEY))
-      .filter((entry) => Number(entry.expires_at || 0) > now)
-      .slice(-(MAX_PENDING_OAUTH - 1));
-    tickets.push({
-      token_hash: await sha256Hex(ticket),
-      expires_at: now + OAUTH_TICKET_TTL_SEC,
-      subject: login,
+    const ticketHash = await sha256Hex(ticket);
+    await updatePending(env, OAUTH_TICKETS_KEY, (entries, now) => {
+      const next = entries.slice(-(MAX_PENDING_OAUTH - 1));
+      next.push({
+        token_hash: ticketHash,
+        expires_at: now + OAUTH_TICKET_TTL_SEC,
+        subject: login,
+      });
+      return { entries: next };
     });
-    await writePending(env, OAUTH_TICKETS_KEY, tickets);
     const adminPath = await getAdminPath(env);
     return redirect(`${site}${adminPath}#github_ticket=${encodeURIComponent(ticket)}`, { 'set-cookie': clearOAuthCookie() });
   } catch (error) {
@@ -249,7 +272,23 @@ export async function completeGitHubOAuth(request, env) {
   if (totp.totp_enabled) {
     const code = String(body.totp || '').trim();
     if (!code) return { ok: true, totp_required: true };
-    if (!await verifyActiveTOTP(env, code)) throw new ApiError(401, 'TOTP 验证码无效');
+    // Failed TOTP guesses are counted per ticket (not only per source IP).
+    // Once the threshold is reached the ticket itself is revoked.
+    const totpResult = await verifyActiveTOTPDetailed(env, code, {
+      failureKey: `github-ticket-totp:${ticketHash}`,
+      failureLimit: TOTP_TICKET_FAILURE_LIMIT,
+      failureWindowSec: TOTP_TICKET_FAILURE_WINDOW_SEC,
+    });
+    if (!totpResult.ok) {
+      if (totpResult.limitReached || totpResult.reason === 'rate_limited') {
+        await consumePendingToken(env, OAUTH_TICKETS_KEY, ticket);
+      }
+      if (totpResult.reason === 'rate_limited') {
+        const seconds = Math.max(1, Math.ceil(Number(totpResult.retryAfter) || TOTP_TICKET_FAILURE_WINDOW_SEC));
+        throw new ApiError(429, 'TOTP 验证失败次数过多，请重新登录。', { 'retry-after': String(seconds) });
+      }
+      throw new ApiError(401, totpResult.reason === 'replayed' ? 'TOTP 验证码无效或已使用' : 'TOTP 验证码无效');
+    }
   }
 
   const consumed = await consumePendingToken(env, OAUTH_TICKETS_KEY, ticket);
@@ -394,6 +433,16 @@ async function passwordFailureKey(username) {
   return `login-account:${await sha256Hex(normalized)}`;
 }
 
+async function totpFailureKey(identifier) {
+  const normalized = (normalizeUsername(identifier) || String(identifier || '').trim()).toLowerCase();
+  return `login-totp:${await sha256Hex(normalized)}`;
+}
+
+function totpRateLimitError(retryAfter) {
+  const seconds = Math.max(1, Math.ceil(Number(retryAfter) || 15 * 60));
+  return new ApiError(429, 'TOTP 验证失败次数过多，请稍后重试。', { 'retry-after': String(seconds) });
+}
+
 function passwordRateLimitError(retryAfter) {
   const seconds = Math.max(1, Math.ceil(Number(retryAfter) || PASSWORD_FAILURE_WINDOW_SEC));
   return new ApiError(429, '登录失败次数过多，请稍后重试。', { 'retry-after': String(seconds) });
@@ -517,25 +566,58 @@ async function consumePendingToken(env, key, token) {
   return null;
 }
 
-async function readPending(env, key) {
-  const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first();
-  if (!row?.value) return [];
+function parsePending(raw) {
+  if (!raw) return [];
   try {
-    const parsed = JSON.parse(row.value);
+    const parsed = JSON.parse(String(raw));
     return Array.isArray(parsed) ? parsed.filter((entry) => entry && entry.token_hash) : [];
   } catch (_) {
     return [];
   }
 }
 
-async function writePending(env, key, entries) {
-  await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
-    .bind(key, JSON.stringify(entries.slice(-MAX_PENDING_OAUTH)), nowSec())
-    .run();
+async function readPending(env, key) {
+  const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first();
+  return parsePending(row?.value);
+}
+
+// Optimistic read-modify-write for the small pending-token lists. Every
+// mutation uses the raw stored value as its compare-and-swap precondition so
+// concurrent OAuth starts/callbacks cannot silently drop each other's entries.
+async function updatePending(env, key, mutate) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first();
+    const raw = row?.value == null ? null : String(row.value);
+    const now = nowSec();
+    const entries = parsePending(raw).filter((entry) => Number(entry.expires_at || 0) > now);
+    const outcome = mutate(entries, now);
+    const held = Array.isArray(outcome) ? outcome : outcome?.entries;
+    const nextEntries = (Array.isArray(held) ? held : []).filter((entry) => entry && entry.token_hash);
+    const next = JSON.stringify(nextEntries.slice(-MAX_PENDING_OAUTH));
+    const resultValue = Array.isArray(outcome) ? undefined : outcome?.result;
+    if (raw === null) {
+      const inserted = await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING')
+        .bind(key, next, now).run();
+      if (Number(inserted?.meta?.changes || 0) === 1) return resultValue;
+      const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first().catch(() => null);
+      if (String(check?.value || '') === next) return resultValue;
+      continue;
+    }
+    const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+      .bind(next, now, key, raw).run();
+    if (Number(updated?.meta?.changes || 0) === 1) return resultValue;
+    const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first().catch(() => null);
+    if (String(check?.value || '') === next) return resultValue;
+  }
+  throw new ApiError(503, '登录状态更新失败，请稍后重试');
 }
 
 async function setMeta(env, key, value) {
   await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
     .bind(key, String(value), nowSec())
     .run();
+}
+
+async function deleteMeta(env, key) {
+  await env.DB.prepare('DELETE FROM app_meta WHERE key = ?').bind(key).run();
 }

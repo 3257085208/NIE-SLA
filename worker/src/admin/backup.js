@@ -1,11 +1,14 @@
 import { ApiError, safeJson } from '../auth.js';
-import { bytesToBase64, base64ToBytes } from '../utils.js';
-import { exportAgentTokens, restoreAgentTokens } from '../agent-credentials.js';
+import { bytesToBase64, base64ToBytes, sanitizeAgentId } from '../utils.js';
+import { decryptScopedSecret, encryptScopedSecret, exportAgentTokens, restoreAgentTokens } from '../agent-credentials.js';
+import { decryptSecretValue, encryptSecretValue, ENCRYPTED_SECRET_PREFIX } from '../totp.js';
 import { writeR2Json } from '../storage.js';
 
 const BACKUP_SCHEMA = 'nie-sla-backup-v1';
 const D1_BATCH_SIZE = 50;
 const BACKUP_PBKDF2_ITERATIONS = 100_000;
+const RECOVERABLE_SECRET_MATERIAL_VERSION = 2;
+const NQ_IMAGE_TOKEN_CONTEXT = new TextEncoder().encode('NIE-SLA:nq-image-host-token:v1');
 const PORTABLE_TABLES = ['targets', 'ping_targets', 'latency_agents', 'proxy_targets'];
 const SENSITIVE_TABLES = ['agent_credentials', 'proxy_target_secrets'];
 const RUNTIME_TABLES = [
@@ -14,20 +17,49 @@ const RUNTIME_TABLES = [
   'agent_traffic_monthly', 'agent_traffic_daily', 'ping_history', 'agent_tasks',
   'agent_install_tickets',
 ];
-const SENSITIVE_META_KEYS = new Set([
-  'admin_credentials_v1',
+// Explicit allowlist: a new app_meta key is private until it is deliberately
+// classified as shareable configuration below. Runtime markers, leases, cached
+// derived data and credentials are intentionally absent.
+const PORTABLE_META_KEYS = new Set([
+  'admin_path',
+  'agent_ping_interval_sec',
+  'agent_report_interval',
+  'agent_retention_hours',
+  'agent_auto_update',
+  'agent_public_base',
+  'frontend_appearance',
+  'geoip_provider',
+  'geoip_custom_url',
+  'latency_cloudflare_color',
+  'turnstile_site_key',
+  'turnstile_enabled',
+  'cf_usage_account_tag',
+  'themes:registry:v1',
+  'themes:builtin-state:v1',
+  'extensions:registry:v1',
+]);
+const TOTP_ENCRYPTED_META_KEYS = new Set([
   'totp_secret',
   'totp_pending_secret',
-  'alert_telegram_bot_token',
-  'alert_resend_api_key',
   'cf_usage_api_token',
-  'nq_image_host_settings',
-  'nq_image_host_token',
   'turnstile_secret_key',
 ]);
-const OMIT_META_KEYS = new Set([
-  'totp_session_id', 'totp_session_expires', 'totp_sessions',
-  'github_oauth_states', 'github_oauth_tickets',
+const ALERT_ENCRYPTED_META_KEYS = new Set([
+  'alert_telegram_bot_token',
+  'alert_resend_api_key',
+  'alert_channel_secrets',
+]);
+const NQ_ENCRYPTED_META_KEYS = new Set(['nq_image_host_token']);
+const RAW_SENSITIVE_META_KEYS = new Set([
+  'admin_credentials_v1',
+  'alert_settings',
+  'nq_image_host_settings',
+]);
+const SENSITIVE_META_KEYS = new Set([
+  ...TOTP_ENCRYPTED_META_KEYS,
+  ...ALERT_ENCRYPTED_META_KEYS,
+  ...NQ_ENCRYPTED_META_KEYS,
+  ...RAW_SENSITIVE_META_KEYS,
 ]);
 
 export async function exportBackup(request, env) {
@@ -52,10 +84,14 @@ export async function exportBackup(request, env) {
     },
   };
   if (includeSecrets) {
-    const sensitive = { agent_tokens: await exportAgentTokens(env) };
-    sensitive.app_meta = metaRows.filter(row => SENSITIVE_META_KEYS.has(String(row.key || '')));
+    const sensitive = {
+      material_version: RECOVERABLE_SECRET_MATERIAL_VERSION,
+      agent_tokens: await exportAgentTokens(env),
+      proxy_target_secrets: await exportProxyTargetSecrets(env),
+      app_meta: await exportSensitiveMeta(metaRows, env),
+    };
     archive.sensitive = await encryptJson(sensitive, password);
-    archive.sensitive.compatibility = 'Agent Token 会在恢复时使用新部署的加密材料重新封装；旧格式受保护备份仍可能需要原加密材料。';
+    archive.sensitive.compatibility = '节点 Token、代理凭据及加密配置会在恢复时使用新部署的加密材料重新封装；旧格式受保护备份仍可能需要原加密材料。';
   }
   return { ok: true, backup: archive };
 }
@@ -76,6 +112,7 @@ export async function restoreBackup(request, env) {
   const mode = body?.mode === 'replace' ? 'replace' : 'merge';
   if (body?.confirm !== 'RESTORE') throw new ApiError(400, '恢复前必须明确确认 RESTORE');
   const sensitive = archive.sensitive ? await decryptJson(archive.sensitive, String(body?.password || '')) : null;
+  const recoverableSensitive = isRecoverableSensitive(sensitive);
   const before = await captureRestoreState(env);
   const snapshot = await createRestoreSnapshot(env, before);
   const restored = {};
@@ -92,9 +129,17 @@ export async function restoreBackup(request, env) {
     for (const table of PORTABLE_TABLES) restored[table] = await restoreRows(env, table, archive.portable?.[table]);
     restored.app_meta = await restoreRows(env, 'app_meta', (archive.portable?.app_meta || []).filter(row => isPortableMetaKey(row.key)));
     if (sensitive) {
-      for (const table of SENSITIVE_TABLES) restored[table] = await restoreRows(env, table, sensitive?.[table]);
+      for (const table of SENSITIVE_TABLES) {
+        const rows = recoverableSensitive && table === 'proxy_target_secrets'
+          ? await rewrapProxyTargetSecrets(env, sensitive?.proxy_target_secrets)
+          : sensitive?.[table];
+        restored[table] = await restoreRows(env, table, rows);
+      }
       restored.agent_tokens = await restoreAgentTokens(env, sensitive?.agent_tokens);
-      restored.sensitive_meta = await restoreRows(env, 'app_meta', (sensitive?.app_meta || []).filter(row => SENSITIVE_META_KEYS.has(String(row.key || ''))));
+      const metaRows = recoverableSensitive
+        ? await rewrapSensitiveMeta(env, sensitive?.app_meta)
+        : (sensitive?.app_meta || []).filter(row => SENSITIVE_META_KEYS.has(String(row?.key || '')));
+      restored.sensitive_meta = await restoreRows(env, 'app_meta', metaRows);
     }
     await rebuildCompatibilityTables(env);
     if (mode === 'replace') runtimeCleanup = await clearRuntimeState(env);
@@ -270,9 +315,258 @@ async function tableColumns(env, table) {
 
 function isPortableMetaKey(keyValue) {
   const key = String(keyValue || '');
-  if (!key || OMIT_META_KEYS.has(key) || SENSITIVE_META_KEYS.has(key) || key.startsWith('schema:')) return false;
-  if (key.startsWith('app_update_') || key.startsWith('agent_history_lock:') || key.startsWith('scheduled:')) return false;
-  return true;
+  if (PORTABLE_META_KEYS.has(key)) return true;
+  if (/^themes:config:[a-z][a-z0-9-]{2,48}$/.test(key)) return true;
+  if (key.startsWith('traffic_corr:')) {
+    const id = key.slice('traffic_corr:'.length);
+    return Boolean(id) && id.length <= 64 && sanitizeAgentId(id) === id;
+  }
+  return false;
+}
+
+function isRecoverableSensitive(sensitive) {
+  return Number(sensitive?.material_version) >= RECOVERABLE_SECRET_MATERIAL_VERSION;
+}
+
+function proxySecretScope(agentId, targetId) {
+  return `proxy:${sanitizeAgentId(agentId)}:${sanitizeAgentId(targetId)}`;
+}
+
+async function exportProxyTargetSecrets(env) {
+  const rows = await tableRows(env, 'proxy_target_secrets');
+  const exported = [];
+  for (const row of rows) {
+    const targetId = String(row?.target_id || '');
+    const agentId = String(row?.agent_id || '');
+    if (!targetId || !agentId) throw new Error('代理检测凭据缺少目标标识，无法导出');
+    let decrypted;
+    try {
+      decrypted = await decryptScopedSecret(String(row?.secret_ciphertext || ''), env, proxySecretScope(agentId, targetId));
+    } catch (error) {
+      throw new Error(`代理目标 ${targetId} 的凭据无法解密：${String(error?.message || error)}`);
+    }
+    exported.push({
+      target_id: row.target_id,
+      agent_id: row.agent_id,
+      secret_value: decrypted.value,
+      updated_at: row.updated_at ?? Math.floor(Date.now() / 1000),
+    });
+  }
+  return exported;
+}
+
+async function rewrapProxyTargetSecrets(env, rows) {
+  if (rows == null) return [];
+  if (!Array.isArray(rows)) throw new Error('代理检测凭据备份格式无效');
+  const prepared = [];
+  for (const row of rows.slice(0, 10_000)) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const targetId = String(row.target_id || '');
+    const agentId = String(row.agent_id || '');
+    if (!targetId || !agentId) throw new Error('代理检测凭据备份缺少目标标识');
+    if (typeof row.secret_value !== 'string') throw new Error(`代理目标 ${targetId} 的凭据材料无效`);
+    let ciphertext;
+    try {
+      ciphertext = await encryptScopedSecret(row.secret_value, env, proxySecretScope(agentId, targetId));
+    } catch (error) {
+      throw new Error(`代理目标 ${targetId} 的凭据无法重新加密：${String(error?.message || error)}`);
+    }
+    prepared.push({
+      target_id: row.target_id,
+      agent_id: row.agent_id,
+      secret_ciphertext: ciphertext,
+      updated_at: row.updated_at ?? Math.floor(Date.now() / 1000),
+    });
+  }
+  return prepared;
+}
+
+async function exportSensitiveMeta(rows, env) {
+  const exported = [];
+  for (const row of rows) {
+    const key = String(row?.key || '');
+    if (!SENSITIVE_META_KEYS.has(key)) continue;
+    let value = String(row?.value ?? '');
+    try {
+      value = await decryptMetaSecretForExport(key, value, env);
+    } catch (error) {
+      throw new Error(`敏感配置 ${key} 无法解密：${String(error?.message || error)}`);
+    }
+    exported.push({ key, value, updated_at: row.updated_at ?? Math.floor(Date.now() / 1000) });
+  }
+  return exported;
+}
+
+async function decryptMetaSecretForExport(key, value, env) {
+  if (TOTP_ENCRYPTED_META_KEYS.has(key)) {
+    const stored = value.trim();
+    if (!stored) return '';
+    if (stored.startsWith(ENCRYPTED_SECRET_PREFIX)) {
+      const decrypted = await decryptSecretValue(stored.slice(ENCRYPTED_SECRET_PREFIX.length), env);
+      return String(decrypted?.secret ?? '');
+    }
+    if (key === 'totp_secret' || key === 'totp_pending_secret') {
+      if (/^[A-Z2-7]{16,80}$/i.test(stored)) return stored.toUpperCase();
+      // Very old TOTP rows stored the raw iv+ciphertext envelope without a prefix.
+      return await decryptEnvelopeWithMaterials(stored, totpLegacyMaterials(env));
+    }
+    // turnstile_secret_key / cf_usage_api_token rows from older deployments were plaintext.
+    return stored;
+  }
+  if (ALERT_ENCRYPTED_META_KEYS.has(key)) {
+    const stored = value.trim();
+    if (!stored) return '';
+    if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) return stored;
+    return await decryptEnvelopeWithMaterials(stored.slice(ENCRYPTED_SECRET_PREFIX.length), alertBackupMaterials(env));
+  }
+  if (NQ_ENCRYPTED_META_KEYS.has(key)) {
+    const stored = value.trim();
+    if (!stored) return '';
+    if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) throw new Error('图床 Token 密文格式无效');
+    return await decryptEnvelopeWithMaterials(
+      stored.slice(ENCRYPTED_SECRET_PREFIX.length),
+      nqBackupMaterials(env),
+      NQ_IMAGE_TOKEN_CONTEXT,
+    );
+  }
+  return value;
+}
+
+async function rewrapSensitiveMeta(env, rows) {
+  if (rows == null) return [];
+  if (!Array.isArray(rows)) throw new Error('敏感配置备份格式无效');
+  const prepared = [];
+  for (const row of rows.slice(0, 10_000)) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const key = String(row.key || '');
+    if (!SENSITIVE_META_KEYS.has(key)) continue;
+    if (!Object.prototype.hasOwnProperty.call(row, 'value')) throw new Error(`敏感配置 ${key} 缺少备份内容`);
+    const plaintext = String(row.value ?? '');
+    let value;
+    try {
+      value = await encryptMetaSecretForRestore(key, plaintext, env);
+    } catch (error) {
+      throw new Error(`敏感配置 ${key} 无法重新加密：${String(error?.message || error)}`);
+    }
+    prepared.push({ key, value, updated_at: row.updated_at ?? Math.floor(Date.now() / 1000) });
+  }
+  return prepared;
+}
+
+async function encryptMetaSecretForRestore(key, plaintext, env) {
+  if (TOTP_ENCRYPTED_META_KEYS.has(key)) {
+    if (!plaintext.trim()) return '';
+    return await encryptSecretValue(plaintext, env);
+  }
+  if (ALERT_ENCRYPTED_META_KEYS.has(key)) {
+    if (!plaintext.trim()) return '';
+    const material = primaryAlertMaterial(env);
+    if (!material) throw new Error('缺少 ALERT_ENCRYPTION_KEY 或 TOTP_ENCRYPTION_KEY');
+    return await encryptEnvelopeWithMaterial(plaintext, material);
+  }
+  if (NQ_ENCRYPTED_META_KEYS.has(key)) {
+    if (!plaintext.trim()) return '';
+    const material = primaryNqMaterial(env);
+    if (!material) throw new Error('缺少 NQ_IMGBED_ENCRYPTION_KEY、ALERT_ENCRYPTION_KEY 或 TOTP_ENCRYPTION_KEY');
+    return await encryptEnvelopeWithMaterial(plaintext, material, NQ_IMAGE_TOKEN_CONTEXT);
+  }
+  return plaintext;
+}
+
+function uniqueMaterials(values) {
+  const out = [];
+  const seen = new Set();
+  for (const value of values) {
+    const material = String(value || '').trim();
+    if (!material || seen.has(material)) continue;
+    seen.add(material);
+    out.push(material);
+  }
+  return out;
+}
+
+function totpLegacyMaterials(env) {
+  return uniqueMaterials([
+    env?.TOTP_ENCRYPTION_KEY,
+    env?.PREVIOUS_ENCRYPTION_KEY,
+    env?.ADMIN_PASSWORD,
+    env?.ADMIN_TOKEN,
+  ]);
+}
+
+function primaryAlertMaterial(env) {
+  return String(env?.ALERT_ENCRYPTION_KEY || env?.TOTP_ENCRYPTION_KEY || '').trim();
+}
+
+function alertBackupMaterials(env) {
+  return uniqueMaterials([
+    primaryAlertMaterial(env),
+    env?.PREVIOUS_ENCRYPTION_KEY,
+    env?.ALERT_ENCRYPTION_KEY,
+    env?.TOTP_ENCRYPTION_KEY,
+    env?.ADMIN_PASSWORD,
+    env?.ADMIN_TOKEN,
+  ]);
+}
+
+function primaryNqMaterial(env) {
+  return String(env?.NQ_IMGBED_ENCRYPTION_KEY || env?.ALERT_ENCRYPTION_KEY || env?.TOTP_ENCRYPTION_KEY || '').trim();
+}
+
+function nqBackupMaterials(env) {
+  return uniqueMaterials([
+    primaryNqMaterial(env),
+    env?.PREVIOUS_ENCRYPTION_KEY,
+    env?.NQ_IMGBED_ENCRYPTION_KEY,
+    env?.ALERT_ENCRYPTION_KEY,
+    env?.TOTP_ENCRYPTION_KEY,
+    env?.ADMIN_PASSWORD,
+    env?.ADMIN_TOKEN,
+  ]);
+}
+
+async function encryptEnvelopeWithMaterial(plaintext, material, additionalData = null) {
+  if (!material) throw new Error('缺少加密材料');
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const algorithm = { name: 'AES-GCM', iv };
+  if (additionalData) algorithm.additionalData = additionalData;
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt(
+    algorithm,
+    await deriveSecretMaterialKey(material, ['encrypt']),
+    new TextEncoder().encode(plaintext),
+  ));
+  const combined = new Uint8Array(iv.length + encrypted.length);
+  combined.set(iv, 0);
+  combined.set(encrypted, iv.length);
+  return ENCRYPTED_SECRET_PREFIX + bytesToBase64(combined);
+}
+
+async function decryptEnvelopeWithMaterials(payload, materials, additionalData = null) {
+  let combined;
+  try {
+    combined = base64ToBytes(String(payload || ''));
+  } catch (_) {
+    throw new Error('加密配置密文格式无效');
+  }
+  if (combined.length <= 12) throw new Error('加密配置密文无效');
+  for (const material of materials) {
+    try {
+      const algorithm = { name: 'AES-GCM', iv: combined.slice(0, 12) };
+      if (additionalData) algorithm.additionalData = additionalData;
+      const decrypted = await crypto.subtle.decrypt(
+        algorithm,
+        await deriveSecretMaterialKey(material, ['decrypt']),
+        combined.slice(12),
+      );
+      return new TextDecoder().decode(decrypted);
+    } catch (_) {}
+  }
+  throw new Error('没有可用的解密加密材料');
+}
+
+async function deriveSecretMaterialKey(material, usages) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM', length: 256 }, false, usages);
 }
 
 async function encryptJson(value, password) {

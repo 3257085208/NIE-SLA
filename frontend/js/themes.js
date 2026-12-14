@@ -1,3 +1,5 @@
+import { themeCssDeclaration } from './shared/format.js?v=20261215-security1';
+
 let activeTheme = null;
 let latestStatus = null;
 let canvasRecord = null;
@@ -76,22 +78,14 @@ function injectThemeConfig(theme) {
   for (const s of settings) {
     const v = config[s.key];
     if (v === undefined || v === null || v === '') continue;
-    const varName = `--nie-sla-${s.key.replace(/_/g, '-')}`;
-    if (s.type === 'color' || s.type === 'text' || s.type === 'select' || s.type === 'image') {
-      lines.push(`${varName}: ${cssEscape(String(v))};`);
-    } else if (s.type === 'number' || s.type === 'boolean') {
-      lines.push(`${varName}: ${cssEscape(String(v))};`);
-    }
+    const declaration = themeCssDeclaration(s.key, s.type, v);
+    if (declaration) lines.push(declaration);
   }
   if (!lines.length) return;
   const style = document.createElement('style');
   style.dataset.nieSlaThemeConfig = theme.id;
   style.textContent = `:root{${lines.join('')}}`;
   document.head.appendChild(style);
-}
-
-function cssEscape(value) {
-  return String(value).replace(/[;}]/g, '').replace(/\n/g, ' ').slice(0, 600);
 }
 
 window.addEventListener('message', event => {

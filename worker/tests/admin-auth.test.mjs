@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { adminAuthConfig, completeGitHubOAuth, createAdminCredentialRecord, finishGitHubOAuth, getAdminAccount, passwordLogin, startGitHubOAuth, updateAdminAccount } from '../src/admin-auth.js';
-import { checkTOTP, disableTOTP, migrateTOTPEncryption, setupTOTP, validateAdminSession } from '../src/totp.js';
+import { checkTOTP, createAdminSession, disableTOTP, migrateTOTPEncryption, setupTOTP, validateAdminSession, verifyActiveTOTP, verifyActiveTOTPDetailed, verifyTOTP } from '../src/totp.js';
 
 function memoryDb() {
   const meta = new Map();
@@ -88,6 +89,24 @@ async function totpCodeFor(secret, at = Date.now()) {
   const offset = digest[digest.length - 1] & 0x0f;
   const binary = ((digest[offset] & 0x7f) << 24) | (digest[offset + 1] << 16) | (digest[offset + 2] << 8) | digest[offset + 3];
   return String(binary % 1_000_000).padStart(6, '0');
+}
+
+async function withClock(ms, task) {
+  const original = Date.now;
+  Date.now = () => ms;
+  try {
+    return await task();
+  } finally {
+    Date.now = original;
+  }
+}
+
+async function wrongCodeFor(secret, at) {
+  const valid = new Set(await Promise.all([-1, 0, 1].map((offset) => totpCodeFor(secret, at + offset * 30_000))));
+  for (const code of ['000000', '111111', '222222', '333333', '444444']) {
+    if (!valid.has(code)) return code;
+  }
+  throw new Error('unable to choose a wrong TOTP code');
 }
 
 async function encryptLegacySecret(secret, material) {
@@ -452,6 +471,373 @@ async function encryptLegacySecret(secret, material) {
   // Out-of-range or malformed overrides fall back to the 50k default.
   const fallback = await createAdminCredentialRecord('owner', 'Abcdef1!x', { iterations: 1 });
   assert.equal(fallback.iterations, 50_000);
+}
+
+
+// ---------------------------------------------------------------------------
+// TOTP replay protection, setup/disable flows, account throttling, OAuth tickets
+// ---------------------------------------------------------------------------
+const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
+
+{
+  // Enabling TOTP records the consumed time step; every entry point (enable,
+  // password login, disable) shares the same replay guard. A brand-new secret
+  // can still be enabled in the same time step after a legitimate disable.
+  const db = memoryDb();
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple', TOTP_ENCRYPTION_KEY: 'stable-test-key-with-at-least-32-characters' };
+  await withClock(FIXED_CLOCK, async () => {
+    const setup = await setupTOTP(env);
+    assert.equal(setup.status, 200);
+    const { secret } = await setup.json();
+    const code0 = await totpCodeFor(secret, FIXED_CLOCK);
+    const enabled = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code: code0 }), env);
+    assert.equal(enabled.status, 200);
+    const enabledBody = await enabled.json();
+    assert.equal(enabledBody.ok, true);
+    const setupSession = await validateAdminSession(env, enabledBody.session_id);
+    assert.equal(setupSession.valid, true);
+    assert.equal(setupSession.subject, 'owner', 'TOTP enable must bind the session to the real administrator username');
+    assert.equal(setupSession.provider, 'totp-setup');
+    assert.equal(db.meta.has('totp_pending_secret'), false);
+    assert.match(String(db.meta.get('totp_secret')), /^enc:v1:/);
+
+    // The same code cannot be replayed to enable again or to log in.
+    const replayEnable = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code: code0 }), env);
+    assert.equal(replayEnable.status, 401);
+    assert.equal(await verifyActiveTOTP(env, code0), false, 'verifyActiveTOTP must reject a replayed code');
+    await assert.rejects(
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: code0 }), env),
+      error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
+    );
+
+    const code1 = await totpCodeFor(secret, FIXED_CLOCK + 30_000);
+    await withClock(FIXED_CLOCK + 30_000, async () => {
+      const loggedIn = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: code1 }), env);
+      assert.equal(loggedIn.session_valid, true);
+      assert.equal(loggedIn.provider, 'password');
+      await assert.rejects(
+        passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: code1 }), env),
+        error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
+      );
+
+      // Disabling with a consumed code must not delete the secret.
+      const replayDisable = await disableTOTP(jsonRequest('https://status.example/api/totp/disable', { code: code1 }), env);
+      assert.equal(replayDisable.status, 401);
+      assert.equal(db.meta.has('totp_secret'), true, 'a replayed disable attempt must preserve the TOTP secret');
+    });
+    const code2 = await totpCodeFor(secret, FIXED_CLOCK + 60_000);
+    await withClock(FIXED_CLOCK + 60_000, async () => {
+      const disabled = await disableTOTP(jsonRequest('https://status.example/api/totp/disable', { code: code2 }), env);
+      assert.equal(disabled.status, 200);
+      assert.equal(db.meta.has('totp_secret'), false);
+
+      // Legitimate setup after disable: a new secret gets a fresh replay window.
+      const setup2 = await setupTOTP(env);
+      assert.equal(setup2.status, 200);
+      const { secret: secret2 } = await setup2.json();
+      assert.notEqual(secret2, secret);
+      const codeSameStepNewSecret = await totpCodeFor(secret2, FIXED_CLOCK + 60_000);
+      const enabled2 = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code: codeSameStepNewSecret }), env);
+      assert.equal(enabled2.status, 200, 'a new secret must not be blocked by the previous secret replay step');
+
+      const code3 = await totpCodeFor(secret2, FIXED_CLOCK + 90_000);
+      const explicit = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code: code3 }), env, { subject: 'explicit-owner' });
+      assert.equal(explicit.status, 200);
+      assert.equal((await validateAdminSession(env, (await explicit.json()).session_id)).subject, 'explicit-owner');
+    });
+  });
+}
+
+{
+  // Without an explicit session subject the DB administrator record wins over
+  // the generic fallback; the environment username is used only when absent.
+  const db = memoryDb();
+  db.meta.set('admin_credentials_v1', JSON.stringify({ username: 'db-owner' }));
+  const env = { DB: db, ADMIN_USERNAME: 'env-owner', TOTP_ENCRYPTION_KEY: 'stable-test-key-with-at-least-32-characters' };
+  await withClock(FIXED_CLOCK, async () => {
+    const setup = await setupTOTP(env);
+    const { secret } = await setup.json();
+    const code = await totpCodeFor(secret, FIXED_CLOCK);
+    const verified = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code }), env);
+    assert.equal(verified.status, 200);
+    const session = await validateAdminSession(env, (await verified.json()).session_id);
+    assert.equal(session.subject, 'db-owner');
+  });
+}
+
+{
+  // Correct password + wrong TOTP is throttled per account (10 / 15 min);
+  // a successful second-factor login clears that counter.
+  const db = memoryDb();
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const secret = 'JBSWY3DPEHPK3PXP';
+  db.meta.set('totp_secret', secret);
+  await withClock(FIXED_CLOCK, async () => {
+    const wrong = await wrongCodeFor(secret, FIXED_CLOCK);
+    await assert.rejects(
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: wrong }), env),
+      error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
+    );
+    assert.equal(db.rateLimits.filter((row) => /^login-totp:[a-f0-9]{64}$/.test(row.key)).length, 1);
+    assert.equal(db.rateLimits.filter((row) => /^login-account:/.test(row.key)).length, 0, 'a TOTP failure must not consume the password failure window');
+    const right = await totpCodeFor(secret, FIXED_CLOCK);
+    const loggedIn = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: right }), env);
+    assert.equal(loggedIn.session_valid, true);
+    assert.equal(db.rateLimits.filter((row) => /^login-totp:/.test(row.key)).length, 0, 'a valid TOTP login clears the TOTP failure window');
+  });
+
+  const throttleDb = memoryDb();
+  const throttleEnv = { DB: throttleDb, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  throttleDb.meta.set('totp_secret', secret);
+  const throttleAt = FIXED_CLOCK + 30_000;
+  await withClock(throttleAt, async () => {
+    const wrong = await wrongCodeFor(secret, throttleAt);
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await assert.rejects(
+        passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: wrong }), throttleEnv),
+        error => error?.status === 401,
+      );
+    }
+    assert.equal(throttleDb.rateLimits.filter((row) => /^login-totp:[a-f0-9]{64}$/.test(row.key)).length, 10);
+    assert.equal(throttleDb.rateLimits.filter((row) => /^login-account:/.test(row.key)).length, 0);
+    const right = await totpCodeFor(secret, throttleAt);
+    await assert.rejects(
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: right }), throttleEnv),
+      error => error?.status === 429 && Number(error?.headers?.['retry-after']) > 0,
+    );
+  });
+  await withClock(throttleAt + 15 * 60 * 1000 + 1000, async () => {
+    const right = await totpCodeFor(secret, Date.now());
+    const recovered = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: right }), throttleEnv);
+    assert.equal(recovered.session_valid, true, 'the TOTP throttle must recover after its window');
+    assert.equal(throttleDb.rateLimits.filter((row) => /^login-totp:/.test(row.key)).length, 0);
+  });
+}
+
+{
+  // Account updates are also a TOTP entry point: replayed and wrong codes are
+  // rejected through the same shared helper and fresh codes still work.
+  const db = memoryDb();
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Current!Pass1' };
+  db.meta.set('totp_secret', 'JBSWY3DPEHPK3PXP');
+  const secret = 'JBSWY3DPEHPK3PXP';
+  const updateBody = (totp) => ({
+    username: 'owner',
+    current_username: 'owner',
+    change_username: false,
+    current_password: 'Current!Pass1',
+    new_password: 'Next!Password2',
+    confirm_password: 'Next!Password2',
+    totp,
+  });
+  await withClock(FIXED_CLOCK, async () => {
+    const code0 = await totpCodeFor(secret, FIXED_CLOCK);
+    const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'Current!Pass1', totp: code0 }), env);
+    assert.equal(login.session_valid, true);
+    await assert.rejects(
+      updateAdminAccount(jsonRequest('https://status.example/api/auth/account', updateBody(code0)), env),
+      error => error?.status === 401 && /需要有效的 TOTP 验证码/.test(error.message),
+    );
+    const code1 = await totpCodeFor(secret, FIXED_CLOCK + 30_000);
+    const updated = await updateAdminAccount(jsonRequest('https://status.example/api/auth/account', updateBody(code1)), env);
+    assert.equal(updated.username, 'owner');
+    assert.equal(updated.logout_required, true);
+  });
+}
+
+{
+  // GitHub OAuth completion counts TOTP failures per ticket and revokes the
+  // ticket at the threshold, while valid codes still work on fresh tickets.
+  const db = memoryDb();
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: 'password',
+    GITHUB_OAUTH_CLIENT_ID: 'client-id',
+    GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
+    GITHUB_OAUTH_ALLOWED_USERS: 'owner',
+    PUBLIC_SITE_ORIGIN: 'https://status.example',
+  };
+  const secret = 'JBSWY3DPEHPK3PXP';
+  db.meta.set('totp_secret', secret);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/login/oauth/access_token')) return Response.json({ access_token: 'github-access-token' });
+    if (String(url) === 'https://api.github.com/user') return Response.json({ id: 123, login: 'owner' });
+    if (String(url).includes('/turnstile/v0/siteverify')) throw new Error('Turnstile is disabled in this test');
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  async function obtainTicket() {
+    const start = await startGitHubOAuth(new Request('https://status.example/api/auth/github/start'), env);
+    assert.equal(start.status, 302);
+    const state = new URL(start.headers.get('location')).searchParams.get('state');
+    const cookie = start.headers.get('set-cookie').split(';')[0];
+    const callback = await finishGitHubOAuth(new Request(
+      `https://status.example/api/auth/github/callback?code=code&state=${encodeURIComponent(state)}`,
+      { headers: { cookie } },
+    ), env);
+    assert.equal(callback.status, 302);
+    const redirectUrl = callback.headers.get('location');
+    assert.match(redirectUrl, /^https:\/\/status\.example\/admin#github_ticket=/);
+    return new URLSearchParams(redirectUrl.split('#')[1]).get('github_ticket');
+  }
+  try {
+    await withClock(FIXED_CLOCK, async () => {
+      const ticket = await obtainTicket();
+      const pending = await completeGitHubOAuth(jsonRequest('https://status.example/api/auth/github/complete', { ticket }), env);
+      assert.equal(pending.totp_required, true);
+      const wrong = await wrongCodeFor(secret, FIXED_CLOCK);
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        await assert.rejects(
+          completeGitHubOAuth(jsonRequest('https://status.example/api/auth/github/complete', { ticket, totp: wrong }), env),
+          error => error?.status === 401,
+        );
+      }
+      assert.equal(JSON.parse(db.meta.get('github_oauth_tickets') || '[]').length, 0, 'reaching the TOTP failure threshold must revoke the ticket');
+      const correctNext = await totpCodeFor(secret, FIXED_CLOCK + 30_000);
+      await assert.rejects(
+        completeGitHubOAuth(jsonRequest('https://status.example/api/auth/github/complete', { ticket, totp: correctNext }), env),
+        error => error?.status === 401 && /无效或已过期/.test(error.message),
+      );
+
+      const ticket2 = await obtainTicket();
+      const completed = await completeGitHubOAuth(jsonRequest('https://status.example/api/auth/github/complete', { ticket: ticket2, totp: correctNext }), env);
+      assert.equal(completed.provider, 'github');
+      assert.equal(completed.subject, 'owner');
+      assert.equal((await validateAdminSession(env, completed.session_id)).valid, true);
+
+      const ticket3 = await obtainTicket();
+      await assert.rejects(
+        completeGitHubOAuth(jsonRequest('https://status.example/api/auth/github/complete', { ticket: ticket3, totp: correctNext }), env),
+        error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
+      );
+      const nextCode = await totpCodeFor(secret, FIXED_CLOCK + 60_000);
+      await withClock(FIXED_CLOCK + 30_000, async () => {
+        const completed3 = await completeGitHubOAuth(jsonRequest('https://status.example/api/auth/github/complete', { ticket: ticket3, totp: nextCode }), env);
+        assert.equal(completed3.session_valid, true);
+      });
+    });
+    assert.equal((await adminAuthConfig(env)).github_enabled, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  // Concurrent session creation and OAuth starts use optimistic updates and
+  // must not silently drop each other's entries.
+  const env = {
+    DB: memoryDb(),
+    ADMIN_PASSWORD: 'password',
+    GITHUB_OAUTH_CLIENT_ID: 'client-id',
+    GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
+    GITHUB_OAUTH_ALLOWED_USERS: 'owner',
+  };
+  const [first, second] = await Promise.all([
+    createAdminSession(env, { provider: 'password', subject: 'owner' }),
+    createAdminSession(env, { provider: 'github', subject: 'owner' }),
+  ]);
+  assert.equal((await validateAdminSession(env, first.session_id)).valid, true);
+  assert.equal((await validateAdminSession(env, second.session_id)).valid, true);
+  const sessions = JSON.parse(env.DB.meta.get('totp_sessions'));
+  assert.equal(sessions.length, 2, 'concurrent logins must keep both sessions');
+  const [startA, startB] = await Promise.all([
+    startGitHubOAuth(new Request('https://status.example/api/auth/github/start'), env),
+    startGitHubOAuth(new Request('https://status.example/api/auth/github/start'), env),
+  ]);
+  const states = [startA, startB].map((response) => new URL(response.headers.get('location')).searchParams.get('state'));
+  assert.notEqual(states[0], states[1]);
+  const storedStates = JSON.parse(env.DB.meta.get('github_oauth_states') || '[]');
+  assert.equal(storedStates.length, 2, 'concurrent OAuth starts must keep both state entries');
+}
+
+{
+  // GitHub OAuth entry is gated by the same one-time Turnstile token when enabled.
+  const db = memoryDb();
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: 'password',
+    GITHUB_OAUTH_CLIENT_ID: 'client-id',
+    GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
+    GITHUB_OAUTH_ALLOWED_USERS: 'owner',
+    PUBLIC_SITE_ORIGIN: 'https://status.example',
+  };
+  db.meta.set('turnstile_enabled', '1');
+  db.meta.set('turnstile_site_key', 'site-key');
+  db.meta.set('turnstile_secret_key', 'turnstile-secret');
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), body: JSON.parse(String(init.body || '{}')) });
+    if (String(url).includes('/turnstile/v0/siteverify')) {
+      const token = JSON.parse(String(init.body || '{}')).response;
+      return Response.json({ success: token === 'turnstile-valid' });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  try {
+    await assert.rejects(
+      startGitHubOAuth(new Request('https://status.example/api/auth/github/start'), env),
+      error => error?.status === 400,
+    );
+    assert.equal(calls.length, 0, 'missing token must not call siteverify');
+    await assert.rejects(
+      startGitHubOAuth(new Request('https://status.example/api/auth/github/start?turnstile_token=bad-token'), env),
+      error => error?.status === 403,
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
+    assert.equal(calls[0].body.secret, 'turnstile-secret');
+    assert.equal(calls[0].body.response, 'bad-token');
+    const allowed = await startGitHubOAuth(new Request('https://status.example/api/auth/github/start?turnstile_token=turnstile-valid'), env);
+    assert.equal(allowed.status, 302);
+    assert.match(allowed.headers.get('location'), /^https:\/\/github\.com\/login\/oauth\/authorize\?/);
+    assert.equal(calls.length, 2, 'a valid token must call siteverify exactly once');
+    assert.equal(calls[1].body.response, 'turnstile-valid');
+    await assert.rejects(
+      startGitHubOAuth(new Request('https://status.example/api/auth/github/start?turnstile_token=turnstile-valid'), env),
+      error => error?.status === 403,
+    );
+    assert.equal(calls.length, 2, 'a replayed token must not call siteverify again');
+    assert.equal(JSON.parse(db.meta.get('github_oauth_states')).length, 1, 'rejected starts must not issue OAuth state');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+// Concurrent replay and session writes against a real SQLite-backed D1 shim.
+{
+  const database = new DatabaseSync(':memory:');
+  database.exec('CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+  const db = {
+    prepare(sql) {
+      let values = [];
+      return {
+        bind(...params) { values = params; return this; },
+        async run() { const result = database.prepare(sql).run(...values); return { success: true, meta: { changes: Number(result.changes || 0) } }; },
+        async first() { return database.prepare(sql).get(...values) || null; },
+        async all() { return { results: database.prepare(sql).all(...values) }; },
+      };
+    },
+  };
+  const env = { DB: db, ADMIN_PASSWORD: 'password', ADMIN_USERNAME: 'owner' };
+  env.DB.metaSet = (key, value) => {
+    database.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at').run(key, value, 1);
+  };
+  await withClock(FIXED_CLOCK, async () => {
+    const secret = 'JBSWY3DPEHPK3PXP';
+    env.DB.metaSet('totp_secret', secret);
+    const code = await totpCodeFor(secret, FIXED_CLOCK);
+    const results = await Promise.all([verifyActiveTOTP(env, code), verifyActiveTOTP(env, code)]);
+    assert.equal(results.filter(Boolean).length, 1, 'one TOTP code must only be accepted once under concurrency');
+    const [first, second] = await Promise.all([
+      createAdminSession(env, { provider: 'password', subject: 'owner' }),
+      createAdminSession(env, { provider: 'password', subject: 'owner' }),
+    ]);
+    assert.equal((await validateAdminSession(env, first.session_id)).valid, true);
+    assert.equal((await validateAdminSession(env, second.session_id)).valid, true);
+    const stored = JSON.parse(database.prepare('SELECT value FROM app_meta WHERE key = ?').get('totp_sessions').value);
+    assert.equal(stored.length, 2, 'concurrent sessions must both survive optimistic updates');
+  });
 }
 
 console.log('admin auth tests passed');

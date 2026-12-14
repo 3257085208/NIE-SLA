@@ -85,6 +85,7 @@ run_check "adaptive report and HTTP metrics tests" node --experimental-loader "$
 run_check "third-party theme package tests" node "$ROOT/worker/tests/themes.test.mjs"
 run_check "admin authentication tests" node "$ROOT/worker/tests/admin-auth.test.mjs"
 run_check "encryption key rotation tests" node "$ROOT/worker/tests/encryption-maintenance.test.mjs"
+run_check "backup allowlist and secret re-encryption tests" node "$ROOT/worker/tests/backup-secret-migration.test.mjs"
 run_check "custom admin path tests" node "$ROOT/worker/tests/admin-path.test.mjs"
 run_check "admin reset tests" node "$ROOT/worker/tests/reset-admin.test.mjs"
 run_check "application update tests" node "$ROOT/worker/tests/app-update.test.mjs"
@@ -131,6 +132,7 @@ run_check "Komari migration preview and import tests" node --experimental-loader
 run_check "NodeGet migration preview and import tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/migration-nodeget.test.mjs"
 run_check "email alert tests" node "$ROOT/worker/tests/alerts.test.mjs"
 run_check "alert channel tests" node "$ROOT/worker/tests/alerts-channels.test.mjs"
+run_check "deployment hardening diagnostics tests" node "$ROOT/worker/tests/deployment-warnings.test.mjs"
 run_check "alert delivery backoff tests" node "$ROOT/worker/tests/alerts-delivery-backoff.test.mjs"
 run_check "alert offline heartbeat tests" node "$ROOT/worker/tests/alerts-offline-heartbeat.test.mjs"
 run_check "admin reset tool" node --check "$ROOT/worker/scripts/reset-admin.mjs"
@@ -156,6 +158,7 @@ if [[ -f "$ROOT/scripts/export-public.mjs" ]]; then
 fi
 run_check "site-only usage model syntax" node --check "$ROOT/scripts/usage-model.mjs"
 run_check "site-only usage model tests" node "$ROOT/tests/usage-model.test.mjs"
+run_check "frontend CSS injection safety tests" node "$ROOT/tests/frontend-css-safety.test.mjs"
 run_shell "worker module bundle" "cd '$ROOT' && node --experimental-loader '$ROOT/worker/tests/cloudflare-sockets-loader.mjs' --input-type=module -e \"import('file://$ROOT/worker/src/index.js').then((m) => { const worker = m.default; if (!worker || typeof worker.fetch !== 'function' || typeof worker.scheduled !== 'function') { console.error('worker entry missing fetch/scheduled'); process.exit(1); } }).catch((error) => { console.error(error); process.exit(1); })\""
 run_shell "js undefined references" "cd '$ROOT' && set -f && FILES=\$(git ls-files -- worker/src worker/tests tests 2>/dev/null) && if [ -z \"\$FILES\" ]; then FILES=\"worker/src worker/tests tests\"; fi && $PACKAGE_EXEC eslint@10.6.0 -c tests/eslint.config.mjs --no-error-on-unmatched-pattern \$FILES"
 

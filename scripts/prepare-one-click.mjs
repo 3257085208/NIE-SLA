@@ -45,7 +45,10 @@ async function ensureInternalCronSecret() {
   }
   if (config?.vars?.INTERNAL_CRON_SECRET) return;
   const inCloudflareBuild = Boolean(process.env.WORKERS_CI || process.env.CF_PAGES || process.env.NIE_SLA_ONE_CLICK_INTERNAL_SECRET === '1');
-  if (!inCloudflareBuild) return;
+  if (!inCloudflareBuild) {
+    console.warn('one-click build: INTERNAL_CRON_SECRET is not configured; before manual deployment run "wrangler secret put INTERNAL_CRON_SECRET" so Durable Object fan-out and buffered history stay enabled.');
+    return;
+  }
   config.vars = { ...(config.vars || {}), INTERNAL_CRON_SECRET: randomBytes(24).toString('hex') };
   await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`);
   console.log('one-click build: injected INTERNAL_CRON_SECRET for internal Durable Object calls');

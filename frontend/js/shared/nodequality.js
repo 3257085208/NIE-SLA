@@ -1,4 +1,4 @@
-import { escapeHtml } from './html.js?v=20261109-quota1';
+import { escapeHtml } from './html.js?v=20261215-security1';
 export { escapeHtml };
 
 export function targetHasNodeQuality(target = {}) {

@@ -1,24 +1,24 @@
-import { agentInstallCommandFromPayload, agentRootlessInstallCommandFromPayload, latencyInstallCommandFromPayload, copyText } from "./install-command.js?v=20261109-quota1";
-import { createAdminClient } from "./admin/api.js?v=20261109-quota1";
-import { createOnboarding } from "./admin/onboarding.js?v=20261109-quota1";
-import { latestAgentTaskMaps, shouldOpenNodeQualityReport } from "./admin/task-history.js?v=20261109-quota1";
-import { nqOptionsHtml, readNqOptions } from "./admin/nq-options.js?v=20261109-quota1";
-import { dailyFleetSlaSeries, targetSlaPercentage } from "./shared/sla.js?v=20261109-quota1";
-import { bindNodeQualityModal, buildNqModalHtml, normalizeNqReportLink, renderUnlockServicesReportHtml, trimReportAdFooter } from "./shared/nodequality.js?v=20261109-quota1";
+import { agentInstallCommandFromPayload, agentRootlessInstallCommandFromPayload, latencyInstallCommandFromPayload, copyText } from "./install-command.js?v=20261215-security1";
+import { createAdminClient } from "./admin/api.js?v=20261215-security1";
+import { createOnboarding } from "./admin/onboarding.js?v=20261215-security1";
+import { latestAgentTaskMaps, shouldOpenNodeQualityReport } from "./admin/task-history.js?v=20261215-security1";
+import { nqOptionsHtml, readNqOptions } from "./admin/nq-options.js?v=20261215-security1";
+import { dailyFleetSlaSeries, targetSlaPercentage } from "./shared/sla.js?v=20261215-security1";
+import { bindNodeQualityModal, buildNqModalHtml, normalizeNqReportLink, renderUnlockServicesReportHtml, trimReportAdFooter } from "./shared/nodequality.js?v=20261215-security1";
 import {
   CURRENCIES,
   PROVIDERS,
-} from "./shared/target-catalogs.js?v=20261109-quota1";
+} from "./shared/target-catalogs.js?v=20261215-security1";
 import {
   groupByDimension,
   groupByMenuHtml,
   lineTypeOptionsHtml,
   normalizeGroupByMode,
   displayGroupName as sharedDisplayGroupName,
-} from "./shared/grouping.js?v=20261109-quota1";
-import { readMigratedStorage, writeStorage } from "./shared/storage.js?v=20261109-quota1";
-import { escapeAttr, escapeHtml } from "./shared/html.js?v=20261109-quota1";
-import { fmtBytes } from "./shared/format.js?v=20261109-quota1";
+} from "./shared/grouping.js?v=20261215-security1";
+import { readMigratedStorage, writeStorage } from "./shared/storage.js?v=20261215-security1";
+import { escapeAttr, escapeHtml } from "./shared/html.js?v=20261215-security1";
+import { fmtBytes } from "./shared/format.js?v=20261215-security1";
 
 const CONFIG = window.NIE_SLA_CONFIG || window.NSTATUS_CONFIG || {};
 const API = String(
@@ -334,6 +334,12 @@ const {
 const onboarding = createOnboarding({ apiPublic, nav, toast });
 let githubTicket = "";
 let appUpdateInfo = null;
+let turnstileEnabled = false;
+let turnstileWidgetId = null;
+let turnstileToken = "";
+let turnstileError = "";
+let turnstileScriptPromise = null;
+let turnstileInitPromise = null;
 // 外部 Latency 节点超过该时长未上报即在后台标注为离线（与 Worker 默认 stale 窗口一致）。
 const LATENCY_STALE_SEC = 900;
 let targets = [],
@@ -467,12 +473,113 @@ function formatDuration(s) {
     return Math.floor(s / 3600) + "小时" + Math.floor((s % 3600) / 60) + "分";
   return Math.floor(s / 86400) + "天" + Math.floor((s % 86400) / 3600) + "小时";
 }
+function loadTurnstileScript() {
+  if (window.turnstile?.render) return Promise.resolve(window.turnstile);
+  if (turnstileScriptPromise) return turnstileScriptPromise;
+  turnstileScriptPromise = new Promise((resolve, reject) => {
+    const existing = document.querySelector('script[data-nie-sla-turnstile]');
+    const script = existing || document.createElement("script");
+    let settled = false;
+    const fail = (message) => {
+      if (settled) return;
+      settled = true;
+      turnstileScriptPromise = null;
+      reject(new Error(message));
+    };
+    const done = () => {
+      if (settled) return;
+      if (window.turnstile?.render) {
+        settled = true;
+        resolve(window.turnstile);
+      } else {
+        fail("人机验证脚本未就绪");
+      }
+    };
+    script.addEventListener("load", done, { once: true });
+    script.addEventListener("error", () => fail("人机验证脚本加载失败"), { once: true });
+    if (!existing) {
+      script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      script.async = true;
+      script.defer = true;
+      script.dataset.nieSlaTurnstile = "1";
+      document.head.appendChild(script);
+    }
+    setTimeout(() => fail("人机验证脚本加载超时"), 10_000);
+    if (window.turnstile?.render) done();
+  });
+  return turnstileScriptPromise;
+}
+function setTurnstileHint(message, isError = false) {
+  const hint = byId("turnstileHint");
+  if (!hint) return;
+  hint.textContent = message;
+  hint.style.color = isError ? "#c0392b" : "";
+}
+function showTurnstileError(message) {
+  byId("loginErr").textContent = message;
+  byId("loginErr").style.display = "block";
+}
+async function initTurnstile() {
+  try {
+    const config = await apiPublic("/api/turnstile/config");
+    if (!config?.enabled || !config?.site_key) return;
+    turnstileEnabled = true;
+    byId("turnstileRow").style.display = "block";
+    setTurnstileHint("正在加载人机验证...");
+    const turnstile = await loadTurnstileScript();
+    const container = byId("turnstileWidget");
+    container.innerHTML = "";
+    turnstileWidgetId = turnstile.render(container, {
+      sitekey: String(config.site_key),
+      language: "zh-cn",
+      callback: (token) => {
+        turnstileToken = String(token || "");
+        turnstileError = "";
+        setTurnstileHint("人机验证已完成。");
+      },
+      "expired-callback": () => {
+        turnstileToken = "";
+        setTurnstileHint("人机验证已过期，请重新完成验证。", true);
+      },
+      "error-callback": () => {
+        turnstileToken = "";
+        setTurnstileHint("人机验证失败，请重试。", true);
+      },
+      "timeout-callback": () => {
+        turnstileToken = "";
+        setTurnstileHint("人机验证超时，请重试。", true);
+      },
+    });
+  } catch (error) {
+    turnstileError = String(error?.message || error);
+    setTurnstileHint(`人机验证不可用：${turnstileError}`, true);
+  }
+}
+function ensureTurnstileInit() {
+  if (!turnstileInitPromise) turnstileInitPromise = initTurnstile();
+  return turnstileInitPromise;
+}
+function resetTurnstile() {
+  turnstileToken = "";
+  if (!turnstileEnabled) return;
+  try {
+    if (turnstileWidgetId !== null && window.turnstile?.reset) window.turnstile.reset(turnstileWidgetId);
+    setTurnstileHint("完成人机验证后即可继续。");
+  } catch (_) {}
+}
+function checkTurnstileToken() {
+  if (!turnstileEnabled || turnstileToken) return true;
+  showTurnstileError(turnstileError ? `人机验证不可用：${turnstileError}` : "请先完成人机验证");
+  return false;
+}
 async function login() {
+  await ensureTurnstileInit();
   const code = byId("loginTotp").value.trim();
   if (byId("totpRow").style.display !== "none" && !/^\d{6}$/.test(code)) {
     toast("请输入 6 位验证码", "err");
     return;
   }
+  if (!githubTicket && !checkTurnstileToken()) return;
   byId("loginBtn").disabled = true;
   byId("loginErr").style.display = "none";
   byId("loginMsg").style.display = "block";
@@ -485,6 +592,7 @@ async function login() {
         })
       : await passwordLogin(code);
     if (d.totp_required) {
+      resetTurnstile();
       showTotpPrompt(undefined, githubTicket ? "github" : "password");
       return;
     }
@@ -495,8 +603,8 @@ async function login() {
     byId("loginTotp").value = "";
     showApp();
   } catch (e) {
-    byId("loginErr").textContent = e.message;
-    byId("loginErr").style.display = "block";
+    resetTurnstile();
+    showTurnstileError(e.message);
   } finally {
     byId("loginBtn").disabled = false;
   }
@@ -505,18 +613,22 @@ async function passwordLogin(totp) {
   const username = byId("loginUsername").value.trim();
   const password = byId("loginPassword").value;
   if (!username || !password) throw new Error("请输入账号和密码");
+  const payload = { username, password, totp };
+  if (turnstileEnabled && turnstileToken) payload.turnstile_token = turnstileToken;
   return apiAuth("/api/auth/login", {
     method: "POST",
-    body: JSON.stringify({ username, password, totp }),
+    body: JSON.stringify(payload),
   });
 }
 async function loadAuthConfig() {
+  const turnstileTask = ensureTurnstileInit();
   try {
     const config = await apiPublic("/api/auth/config");
     byId("githubLoginWrap").hidden = !config.github_enabled;
   } catch (_) {
     byId("githubLoginWrap").hidden = true;
   }
+  await turnstileTask;
 }
 async function completeGitHubRedirect() {
   const params = new URLSearchParams(location.hash.replace(/^#/, ""));
@@ -4195,7 +4307,15 @@ byId("loginPassword").onkeydown = (e) => {
 byId("loginTotp").onkeydown = (e) => {
   if (e.key === "Enter") login();
 };
-byId("githubLoginBtn").onclick = () => location.assign(`${API}/api/auth/github/start`);
+byId("githubLoginBtn").onclick = async () => {
+  await ensureTurnstileInit();
+  let url = `${API}/api/auth/github/start`;
+  if (turnstileEnabled) {
+    if (!checkTurnstileToken()) return;
+    url += `?turnstile_token=${encodeURIComponent(turnstileToken)}`;
+  }
+  location.assign(url);
+};
 byId("logoutBtn").onclick = () => {
   clearAuth();
   location.reload();

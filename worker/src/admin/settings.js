@@ -117,6 +117,7 @@ function appearanceOptionalText(raw, key, fallback, max = 160) {
 function appearanceUrl(value, fallback = '', allowEmpty = false) {
   const out = String(value ?? '').trim().slice(0, 500);
   if (!out) return allowEmpty ? '' : fallback;
+  if (/[\u0000-\u001f\u007f"'()\\<>]/.test(out)) return allowEmpty ? '' : fallback;
   return /^(?:https:\/\/|\/(?!\/)|\.\.?\/)/i.test(out) ? out : (allowEmpty ? '' : fallback);
 }
 

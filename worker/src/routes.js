@@ -13,11 +13,13 @@ import { isAgentApiPath } from './route-policy.js';
 import { developerApiPreflight, developerApiUrl, getDeveloperApiManifest, withDeveloperApiHeaders } from './developer-api.js';
 import { nodeQualityImageSource, publicNodeQualityReport } from './nodequality.js';
 import { adminAuthConfig, completeGitHubOAuth, finishGitHubOAuth, getAdminAccount, passwordLogin, startGitHubOAuth, updateAdminAccount } from './admin-auth.js';
+import { verifyTurnstileToken } from './turnstile.js';
 import { getAppUpdateInfo } from './app-update.js';
 import { deleteTheme, getPublicTheme, getThemeConfig, getThemeFile, listManagedThemes, updateTheme, updateThemeConfig, uploadTheme } from './themes.js';
 import { encryptionKeyStatus, migrateEncryptionMaterials } from './encryption-maintenance.js';
 import { createNodeQualityBrokerImages } from './nq-image-host.js';
 import { agentMetricsStreamInstance } from './telemetry-buffer.js';
+import { deploymentWarnings } from './deployment-warnings.js';
 
 function deny(retryAfter = null) {
   const headers = retryAfter == null ? null : { 'retry-after': String(Math.max(1, Math.ceil(Number(retryAfter) || 1))) };
@@ -213,7 +215,13 @@ async function dispatchStatic(env, url, request, ctx) {
   }
 
   if (path === '/' || path === '/api/health') {
-    return json({ ok: true, name: env.PUBLIC_SITE_NAME || 'NIE-SLA', version: VERSION, time: new Date().toISOString() }, 200, env);
+    return json({
+      ok: true,
+      name: env.PUBLIC_SITE_NAME || 'NIE-SLA',
+      version: VERSION,
+      time: new Date().toISOString(),
+      deployment_warnings: deploymentWarnings(env),
+    }, 200, env);
   }
 
 
@@ -395,7 +403,7 @@ async function dispatchStatic(env, url, request, ctx) {
 
 
   if (path === '/api/totp/setup' && m === 'POST') { await withAdmin(request, env); return setupTOTP(env); }
-  if (path === '/api/totp/verify' && m === 'POST') { await withAdmin(request, env); if (!await rateLimitD1(env, `totp-verify:${debugClientIp(request)}`, 10, 300)) return deny(300); return verifyTOTP(request, env); }
+  if (path === '/api/totp/verify' && m === 'POST') { const adminSession = await withAdmin(request, env); if (!await rateLimitD1(env, `totp-verify:${debugClientIp(request)}`, 10, 300)) return deny(300); return verifyTOTP(request, env, { subject: adminSession?.subject }); }
   if (path === '/api/totp/disable' && m === 'POST') { await withAdmin(request, env); if (!await rateLimitD1(env, `totp-disable:${debugClientIp(request)}`, 10, 300)) return deny(300); return disableTOTP(request, env); }
 
 
@@ -482,7 +490,15 @@ async function dispatchStatic(env, url, request, ctx) {
   if (path === '/api/agent/report-interval' && m === 'POST') { await withAdmin(request, env); const body = await safeJson(request); try { const value = await setAgentReportInterval(env, body?.interval_sec); return json({ ok: true, interval_sec: value }, 200, env, { 'cache-control': 'no-store' }); } catch (err) { return json({ ok: false, error: err.message }, 400, env); } }
   if (path === '/api/turnstile/config' && m === 'GET') { return json(await getTurnstileConfig(env), 200, env, { 'cache-control': 'no-store' }); }
   if (path === '/api/turnstile/config' && m === 'POST') { await withAdmin(request, env); const body = await safeJson(request); return json(await saveTurnstileConfig(env, body), 200, env, { 'cache-control': 'no-store' }); }
-  if (path === '/api/turnstile/verify' && m === 'POST') { if (!await rateLimitD1(env, `turnstile-verify:${debugClientIp(request)}`, 10, 300)) return deny(300); const body = await safeJson(request); const config = await getTurnstileConfig(env); if (!config.enabled || !body?.token) return json({ ok: false, error: 'Turnstile 未启用或缺少 token' }, 400, env); const verifyResponse = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ secret: await getTurnstileSecret(env), response: body.token, remoteip: debugClientIp(request) }) }); const verifyData = await verifyResponse.json().catch(() => ({})); if (!verifyData.success) return json({ ok: false, error: '人机验证失败' }, 403, env); return json({ ok: true }, 200, env, { 'cache-control': 'no-store' }); }
+  if (path === '/api/turnstile/verify' && m === 'POST') {
+    if (!await rateLimitD1(env, `turnstile-verify:${debugClientIp(request)}`, 10, 300)) return deny(300);
+    const body = await safeJson(request);
+    const config = await getTurnstileConfig(env);
+    if (!config.enabled || !body?.token) return json({ ok: false, error: 'Turnstile 未启用或缺少 token' }, 400, env);
+    const result = await verifyTurnstileToken(env, body.token, { secret: await getTurnstileSecret(env), remoteIp: debugClientIp(request) });
+    if (!result.ok) return json({ ok: false, error: result.reason === 'unavailable' ? '人机验证服务暂时不可用' : '人机验证失败' }, result.reason === 'unavailable' ? 503 : 403, env);
+    return json({ ok: true }, 200, env, { 'cache-control': 'no-store' });
+  }
   if (path === '/api/finance-summary' && m === 'GET') { await withAdmin(request, env); return json(await getFinanceSummary(env), 200, env, { 'cache-control': 'no-store' }); }
   if (path === '/api/traffic-corrections' && m === 'GET') { await withAdmin(request, env); return json({ ok: true, corrections: await listTrafficCorrections(env) }, 200, env, { 'cache-control': 'no-store' }); }
   if (path === '/api/traffic-corrections' && m === 'POST') { await withAdmin(request, env); const body = await safeJson(request); return json(await saveTrafficCorrection(env, body?.agent_id, body?.rx_gb ?? 0, body?.tx_gb ?? 0), 200, env, { 'cache-control': 'no-store' }); }

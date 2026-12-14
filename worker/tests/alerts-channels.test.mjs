@@ -272,4 +272,49 @@ test('webhook template and headers are validated', async () => {
   await assert.rejects(updateAlertSettings(jsonRequest({ webhook_headers: '["array"]' }), env), /Webhook Headers/);
 });
 
+test('alert webhooks reject private destinations and never follow redirects', async () => {
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return new Response('ok', { status: 200 });
+  };
+  try {
+    const env = baseEnv();
+    await updateAlertSettings(jsonRequest({
+      enabled: true,
+      telegram_enabled: false,
+      email_enabled: false,
+      webhook_enabled: true,
+      webhook_url: 'http://169.254.169.254/latest/meta-data/',
+      webhook_method: 'POST',
+    }), env);
+    const blocked = await sendTestAlert(jsonRequest({ channel: 'webhook' }), env);
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /缺少或无效的 Webhook 地址/);
+    assert.equal(calls, 0, 'private webhook targets must never be fetched');
+
+    const redirectEnv = baseEnv();
+    await updateAlertSettings(jsonRequest({
+      enabled: true,
+      telegram_enabled: false,
+      email_enabled: false,
+      webhook_enabled: true,
+      webhook_url: 'https://hooks.example.com/notify',
+      webhook_method: 'POST',
+      webhook_headers: '{"Authorization":"Bearer alert-secret"}',
+    }), redirectEnv);
+    globalThis.fetch = async (_url, options) => {
+      calls += 1;
+      assert.equal(options.redirect, 'manual');
+      return new Response('', { status: 302, headers: { location: 'https://attacker.example/collect' } });
+    };
+    const redirected = await sendTestAlert(jsonRequest({ channel: 'webhook' }), redirectEnv);
+    assert.equal(redirected.ok, false);
+    assert.match(redirected.error, /Webhook HTTP 302/);
+    assert.equal(calls, 1, 'redirects must be returned as failures instead of followed');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 console.log('alert channel tests passed');

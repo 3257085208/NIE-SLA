@@ -8,6 +8,8 @@ import { cleanupFinishedAgentTasks, createAgentTask, createAgentTasks, claimAgen
 import { getGeoIpSettings, submitAgentLocation, updateGeoIpSettings, validateCustomGeoIpUrl } from '../src/admin/agent-location.js';
 import { exportBackup, previewBackup, restoreBackup } from '../src/admin/backup.js';
 import { getOrCreateAgentToken, verifyAgentCredential } from '../src/agent-credentials.js';
+import { migrateNqImageHostEncryption } from '../src/nq-image-host.js';
+import { decryptSecretValue, ENCRYPTED_SECRET_PREFIX } from '../src/totp.js';
 import { normalizeAgentCapabilities } from '../src/metrics.js';
 
 globalThis.crypto ||= webcrypto;
@@ -495,10 +497,12 @@ assert.equal(rawLocation.location_source, 'ip_sb');
 assert.equal(sqlite.prepare(`SELECT country_code FROM nodes WHERE id = ?`).get('bitsflowcloud-lax-9929&cmin2').country_code, 'DE');
 
 const originalAgentToken = await getOrCreateAgentToken(env, 'agent', 'vps-a');
+const originalNqToken = 'nq-private-image-token-for-backup';
+const encryptedNqToken = await encryptNqTokenForTest(originalNqToken, env.TOTP_ENCRYPTION_KEY);
 sqlite.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?), (?, ?, ?)`)
   .run(
     'nq_image_host_settings', JSON.stringify({ endpoint: 'https://private-image-host.example/upload', upload_channel: 'cfr2', folder: 'legacy/path' }), now,
-    'nq_image_host_token', 'enc:v1:private-token-ciphertext', now,
+    'nq_image_host_token', encryptedNqToken, now,
   );
 sqlite.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)`)
   .run('cf_usage_api_token', 'cf-usage-secret-token', now);
@@ -520,7 +524,7 @@ bulkBackup.portable.targets = Array.from({ length: 120 }, (_, index) => ({
   sort_order: index,
 }));
 bulkBackup.portable.app_meta = Array.from({ length: 80 }, (_, index) => ({
-  key: `restore_bulk_setting_${index}`,
+  key: `themes:config:bulk-theme-${index}`,
   value: String(index),
   updated_at: now,
 }));
@@ -573,8 +577,21 @@ assert.equal(sqlite.prepare(`SELECT name FROM targets WHERE id = 'vps-a'`).get()
 assert.equal(sqlite.prepare(`SELECT COUNT(*) AS count FROM nodes WHERE id = 'vps-a'`).get().count, 1);
 assert.equal(sqlite.prepare(`SELECT COUNT(*) AS count FROM app_meta WHERE key LIKE 'nq_image_host_%'`).get().count, 2);
 assert.equal(restored.restored.agent_tokens, 1);
+assert.equal(restored.restored.sensitive_meta, 3);
 assert.equal(await getOrCreateAgentToken(restoredEnv, 'agent', 'vps-a'), originalAgentToken);
 assert.equal(await verifyAgentCredential(restoredEnv, 'agent', 'vps-a', originalAgentToken), true);
+{
+  const nqRow = sqlite.prepare(`SELECT value FROM app_meta WHERE key = 'nq_image_host_token'`).get();
+  assert.match(nqRow.value, /^enc:v1:/);
+  assert.notEqual(nqRow.value, encryptedNqToken, 'restored NQ ciphertext must be re-encrypted for the new deployment');
+  assert.deepEqual(await migrateNqImageHostEncryption(restoredEnv), { total: 1, migrated: 0 }, 'restored NQ token must decrypt under the new primary key');
+  const usageRow = sqlite.prepare(`SELECT value FROM app_meta WHERE key = 'cf_usage_api_token'`).get();
+  assert.match(usageRow.value, /^enc:v1:/, 'legacy plaintext Cloudflare usage token must be encrypted during protected restore');
+  assert.equal(usageRow.value.includes('cf-usage-secret-token'), false);
+  const decryptedUsage = await decryptSecretValue(usageRow.value.slice(ENCRYPTED_SECRET_PREFIX.length), restoredEnv);
+  assert.equal(decryptedUsage.secret, 'cf-usage-secret-token');
+  assert.equal(decryptedUsage.needsMigration, false);
+}
 assert.equal(restored.restore_snapshot.stored, true);
 assert.equal(env.ARCHIVE.objects.size, 1);
 const storedSnapshot = [...env.ARCHIVE.objects.values()][0];
@@ -662,6 +679,21 @@ function jsonRequest(value) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(value),
   });
+}
+
+async function encryptNqTokenForTest(token, material) {
+  const keyBytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const encrypted = new Uint8Array(await crypto.subtle.encrypt({
+    name: 'AES-GCM',
+    iv,
+    additionalData: new TextEncoder().encode('NIE-SLA:nq-image-host-token:v1'),
+  }, key, new TextEncoder().encode(token)));
+  const combined = new Uint8Array(iv.length + encrypted.length);
+  combined.set(iv, 0);
+  combined.set(encrypted, iv.length);
+  return ENCRYPTED_SECRET_PREFIX + Buffer.from(combined).toString('base64');
 }
 
 function d1(database, stats = null) {

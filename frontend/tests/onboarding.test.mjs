@@ -129,3 +129,21 @@ test('maybeAutoOpen opens for a fresh deployment without targets', async () => {
   assert.match(card.innerHTML, /欢迎使用 NIE-SLA/);
   onboarding.close();
 });
+
+test('self-check shows escaped deployment hardening warnings', async () => {
+  resetOnboarding();
+  const warning = 'INTERNAL_CRON_SECRET missing <script>alert(1)</script>';
+  const onboarding = makeOnboarding({
+    apiPublic: async (path) => path.startsWith('/api/health')
+      ? { ok: true, version: '1.1.120', deployment_warnings: [{ code: 'internal_cron_secret_missing', message: warning }] }
+      : { targets: [] },
+  });
+  onboarding.open('mode');
+  card.buttons.find((button) => button.dataset.ob === 'novice').click();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(card.innerHTML, /部署安全提示/);
+  assert.match(card.innerHTML, /INTERNAL_CRON_SECRET missing/);
+  assert.equal(card.innerHTML.includes('<script>alert(1)</script>'), false, 'deployment warnings must be HTML-escaped');
+  assert.match(card.innerHTML, /&lt;script&gt;/);
+});

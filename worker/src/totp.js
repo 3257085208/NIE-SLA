@@ -1,13 +1,17 @@
 import { json, safeJson, constantTimeEqual } from './auth.js';
 import { nowSec, sha256Hex, bytesToBase64, base64ToBytes } from './utils.js';
+import { clearRateLimitD1, rateLimitD1, rateLimitStatusD1 } from './ratelimit.js';
 
 const ACTIVE_SECRET_KEY = 'totp_secret';
 const PENDING_SECRET_KEY = 'totp_pending_secret';
 const SESSION_ID_KEY = 'totp_session_id';
 const SESSION_EXPIRES_KEY = 'totp_session_expires';
 const SESSIONS_KEY = 'totp_sessions';
+const REPLAY_STEP_KEY_PREFIX = 'totp_last_used_step:';
 const HASHED_SESSION_PREFIX = 'sha256:';
 const MAX_ADMIN_SESSIONS = 5;
+export const TOTP_FAILURE_LIMIT = 10;
+export const TOTP_FAILURE_WINDOW_SEC = 15 * 60;
 
 export async function setupTOTP(env) {
   if (!env.DB) return json({ ok: false, error: '需要 D1 数据库' }, 500, env);
@@ -22,7 +26,7 @@ export async function setupTOTP(env) {
   return json({ ok: true, secret, uri: totpUri(secret, env) }, 200, env);
 }
 
-export async function verifyTOTP(request, env) {
+export async function verifyTOTP(request, env, options = {}) {
   if (!env.DB) return json({ ok: false, error: '需要 D1 数据库' }, 500, env);
 
   const activeStored = await getMeta(env, ACTIVE_SECRET_KEY);
@@ -38,15 +42,18 @@ export async function verifyTOTP(request, env) {
   try {
     const stored = await readStoredSecret(storedSecret, env);
     const secret = stored.secret;
-    const valid = await verifyCode(secret, code);
-    if (!valid) return json({ ok: false, error: 'TOTP 验证码无效' }, 401, env);
+    const verified = await verifyCode(secret, code, env);
+    if (!verified.ok) {
+      return json({ ok: false, error: verified.reason === 'replayed' ? 'TOTP 验证码无效或已使用' : 'TOTP 验证码无效' }, 401, env);
+    }
 
     if (pendingStored || (stored.needsMigration && hasPrimaryEncryptionKey(env))) {
       await setMeta(env, ACTIVE_SECRET_KEY, await encryptSecret(secret, env));
       await deleteMeta(env, PENDING_SECRET_KEY);
     }
 
-    const session = await createAdminSession(env, { provider: 'totp-setup', subject: 'admin' });
+    const subject = await resolveAdminSubject(env, options.subject);
+    const session = await createAdminSession(env, { provider: 'totp-setup', subject });
     return json({ ok: true, totp_enabled: true, session_id: session.session_id, expires_at: session.expires_at }, 200, env);
   } catch (err) {
     console.error('verifyTOTP error:', String(err?.message || err));
@@ -71,8 +78,9 @@ export async function disableTOTP(request, env) {
   }
   try {
     const stored = await readStoredSecret(storedSecret, env);
-    if (!await verifyCode(stored.secret, code)) {
-      return json({ ok: false, error: 'TOTP 验证码无效' }, 401, env);
+    const verified = await verifyCode(stored.secret, code, env);
+    if (!verified.ok) {
+      return json({ ok: false, error: verified.reason === 'replayed' ? 'TOTP 验证码无效或已使用' : 'TOTP 验证码无效' }, 401, env);
     }
   } catch (err) {
     console.error('disableTOTP verify error:', String(err?.message || err));
@@ -105,21 +113,77 @@ export async function createAdminSession(env, { provider = 'password', subject =
   const expiresAt = nowSec() + 86400;
   const tokenHash = HASHED_SESSION_PREFIX + await sha256Hex(sessionId);
   const now = nowSec();
-  let sessions = await readSessions(env);
-  sessions = sessions.filter((s) => Number(s.expires_at || 0) > now);
-  sessions.push({
+  const entry = {
     token_hash: tokenHash,
     expires_at: expiresAt,
     created_at: now,
     provider: String(provider || 'password').slice(0, 32),
     subject: String(subject || 'admin').slice(0, 100),
-  });
-  while (sessions.length > MAX_ADMIN_SESSIONS) sessions.shift();
-  await setMeta(env, SESSIONS_KEY, JSON.stringify(sessions));
+  };
+  let saved = false;
+  // Optimistic compare-and-swap on the session list so concurrent logins do
+  // not overwrite each other's freshly issued sessions.
+  for (let attempt = 0; attempt < 8 && !saved; attempt += 1) {
+    const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(SESSIONS_KEY).first();
+    const raw = row?.value == null ? null : String(row.value);
+    let sessions;
+    if (raw === null) {
+      sessions = await readLegacySessions(env);
+    } else {
+      try {
+        const parsed = JSON.parse(raw);
+        sessions = Array.isArray(parsed) ? parsed.filter((s) => s && s.token_hash) : [];
+      } catch (_) {
+        sessions = [];
+      }
+    }
+    sessions = sessions.filter((s) => Number(s.expires_at || 0) > now);
+    sessions.push(entry);
+    while (sessions.length > MAX_ADMIN_SESSIONS) sessions.shift();
+    const next = JSON.stringify(sessions);
+    if (raw === null) {
+      const inserted = await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING')
+        .bind(SESSIONS_KEY, next, now).run();
+      if (Number(inserted?.meta?.changes || 0) === 1) {
+        saved = true;
+        break;
+      }
+      // Verify an ambiguous write (or a simple D1 test double that does not
+      // report changes for INSERT) actually persisted this exact session.
+      const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(SESSIONS_KEY).first().catch(() => null);
+      const stored = String(check?.value || '');
+      if (stored === next || stored.includes(tokenHash)) {
+        saved = true;
+        break;
+      }
+    } else {
+      const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+        .bind(next, now, SESSIONS_KEY, raw).run();
+      if (Number(updated?.meta?.changes || 0) === 1) {
+        saved = true;
+        break;
+      }
+      const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(SESSIONS_KEY).first().catch(() => null);
+      if (String(check?.value || '') === next) {
+        saved = true;
+        break;
+      }
+    }
+  }
+  if (!saved) throw new Error('创建管理会话失败，请重试');
 
   await setMeta(env, SESSION_ID_KEY, tokenHash);
   await setMeta(env, SESSION_EXPIRES_KEY, String(expiresAt));
   return { session_id: sessionId, expires_at: expiresAt };
+}
+
+async function readLegacySessions(env) {
+  const legacyId = await getMeta(env, SESSION_ID_KEY);
+  const legacyExp = Number(await getMeta(env, SESSION_EXPIRES_KEY) || 0);
+  if (legacyId && legacyExp > nowSec()) {
+    return [{ token_hash: legacyId, expires_at: legacyExp, created_at: legacyExp - 86400 }];
+  }
+  return [];
 }
 
 async function readSessions(env) {
@@ -130,12 +194,7 @@ async function readSessions(env) {
       if (Array.isArray(parsed)) return parsed.filter((s) => s && s.token_hash);
     } catch (_) {}
   }
-  const legacyId = await getMeta(env, SESSION_ID_KEY);
-  const legacyExp = Number(await getMeta(env, SESSION_EXPIRES_KEY) || 0);
-  if (legacyId && legacyExp > nowSec()) {
-    return [{ token_hash: legacyId, expires_at: legacyExp, created_at: legacyExp - 86400 }];
-  }
-  return [];
+  return readLegacySessions(env);
 }
 
 export async function validateAdminSession(env, sessionId) {
@@ -167,16 +226,55 @@ export async function revokeAllAdminSessions(env) {
   ]);
 }
 
-export async function verifyActiveTOTP(env, code) {
+export async function verifyActiveTOTP(env, code, options = {}) {
+  const result = await verifyActiveTOTPDetailed(env, code, options);
+  return Boolean(result.ok);
+}
+
+// Shared verification path for password login, GitHub OAuth completion and
+// account updates. Replay protection lives in verifyCode(); failure counting
+// is scoped by the caller's key (account or ticket).
+export async function verifyActiveTOTPDetailed(env, code, options = {}) {
   const normalized = String(code || '').trim();
-  if (!/^\d{6}$/.test(normalized) || !env.DB) return false;
-  const storedSecret = await getMeta(env, ACTIVE_SECRET_KEY);
-  if (!storedSecret) return false;
-  const stored = await readStoredSecret(storedSecret, env);
-  if (stored.needsMigration && hasPrimaryEncryptionKey(env)) {
-    await setMeta(env, ACTIVE_SECRET_KEY, await encryptSecret(stored.secret, env));
+  if (!/^\d{6}$/.test(normalized) || !env?.DB) return { ok: false, reason: 'invalid', limitReached: false };
+  const failureKey = String(options.failureKey || '').trim();
+  const failureLimit = Math.max(1, Math.floor(Number(options.failureLimit) || TOTP_FAILURE_LIMIT));
+  const failureWindowSec = Math.max(1, Math.floor(Number(options.failureWindowSec) || TOTP_FAILURE_WINDOW_SEC));
+  if (failureKey) {
+    const status = await rateLimitStatusD1(env, failureKey, failureLimit, failureWindowSec).catch(() => null);
+    if (status?.limited) {
+      return { ok: false, reason: 'rate_limited', retryAfter: status.retryAfter || failureWindowSec, limitReached: true };
+    }
   }
-  return verifyCode(stored.secret, normalized);
+  const storedSecret = await getMeta(env, ACTIVE_SECRET_KEY);
+  if (!storedSecret) return { ok: false, reason: 'disabled', limitReached: false };
+  let outcome;
+  try {
+    const stored = await readStoredSecret(storedSecret, env);
+    if (stored.needsMigration && hasPrimaryEncryptionKey(env)) {
+      await setMeta(env, ACTIVE_SECRET_KEY, await encryptSecret(stored.secret, env));
+    }
+    outcome = await verifyCode(stored.secret, normalized, env);
+  } catch (error) {
+    console.error('verifyActiveTOTP error:', String(error?.message || error));
+    return { ok: false, reason: 'invalid', limitReached: false };
+  }
+  if (outcome?.ok) {
+    if (failureKey) await clearRateLimitD1(env, failureKey).catch(() => {});
+    return { ok: true, reason: 'ok', limitReached: false, step: outcome.step };
+  }
+  const reason = outcome?.reason === 'replayed' ? 'replayed' : 'invalid';
+  if (!failureKey) return { ok: false, reason, limitReached: false };
+  const allowed = await rateLimitD1(env, failureKey, failureLimit, failureWindowSec);
+  if (allowed === false) {
+    const status = await rateLimitStatusD1(env, failureKey, failureLimit, failureWindowSec).catch(() => null);
+    return { ok: false, reason: 'rate_limited', retryAfter: status?.retryAfter || failureWindowSec, limitReached: true, lastFailure: reason };
+  }
+  const status = await rateLimitStatusD1(env, failureKey, failureLimit, failureWindowSec).catch(() => null);
+  if (status?.limited) {
+    return { ok: false, reason, limitReached: true, retryAfter: status.retryAfter || failureWindowSec, lastFailure: reason };
+  }
+  return { ok: false, reason, limitReached: false };
 }
 
 export async function migrateTOTPEncryption(env) {
@@ -295,12 +393,83 @@ function hasPrimaryEncryptionKey(env) {
   return Boolean(String(env.TOTP_ENCRYPTION_KEY || '').trim());
 }
 
-async function verifyCode(secret, code) {
-  const counter = Math.floor(Date.now() / 1000 / 30);
-  for (let offset = -1; offset <= 1; offset++) {
-    if (constantTimeEqual(await generateCode(secret, counter + offset), code)) return true;
+async function resolveAdminSubject(env, explicit) {
+  const requested = String(explicit || '').trim();
+  if (requested) return requested.slice(0, 100);
+  try {
+    const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind('admin_credentials_v1').first();
+    if (row?.value) {
+      const parsed = JSON.parse(row.value);
+      const username = String(parsed?.username || '').trim();
+      if (username) return username.slice(0, 100);
+    }
+  } catch (_) {}
+  return String(env?.ADMIN_USERNAME || 'admin').trim().slice(0, 100) || 'admin';
+}
+
+function parseRecordedStep(raw) {
+  if (raw == null) return -1;
+  const head = String(raw).split(':')[0].trim();
+  const value = Number.parseInt(head, 10);
+  return Number.isFinite(value) ? value : -1;
+}
+
+// Optimistic CAS claim of a TOTP time step for one secret. The stored value
+// is monotonic (never rewritten with an older step); a random suffix makes
+// the winner of a concurrent first insert distinguishable without trusting a
+// driver's meta.changes. The state is keyed by a hash of the secret so a new
+// secret (setup after disable/rotation) is not blocked by the old one's step.
+async function claimTOTPStep(env, secret, step) {
+  const fingerprint = await sha256Hex(String(secret || '').trim().toUpperCase());
+  const key = `${REPLAY_STEP_KEY_PREFIX}${fingerprint}`;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first();
+    const raw = row?.value == null ? null : String(row.value);
+    if (parseRecordedStep(raw) >= step) return false;
+    const nonce = crypto.randomUUID().replace(/-/g, '');
+    const nextValue = `${step}:${nonce}`;
+    const now = nowSec();
+    if (raw === null) {
+      const inserted = await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING')
+        .bind(key, nextValue, now).run();
+      if (Number(inserted?.meta?.changes || 0) === 1) return true;
+      const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first().catch(() => null);
+      if (String(check?.value || '') === nextValue) return true;
+      continue;
+    }
+    const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+      .bind(nextValue, now, key, raw).run();
+    if (Number(updated?.meta?.changes || 0) === 1) return true;
+    const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first().catch(() => null);
+    if (String(check?.value || '') === nextValue) return true;
   }
   return false;
+}
+
+// A code is only consumed after its HMAC matches; the matched time step is
+// then atomically recorded. With a +/-1 window a replayed code maps to the
+// same step and is rejected. If the server clock moves backwards the recorded
+// step remains ahead, so verification fails closed (rejects) until the clock
+// catches up rather than accepting previously consumed steps again.
+async function verifyCode(secret, code, env) {
+  const normalized = String(code || '').trim();
+  if (!/^\d{6}$/.test(normalized)) return { ok: false, reason: 'invalid' };
+  if (!env?.DB) return { ok: false, reason: 'invalid' };
+  const counter = Math.floor(Date.now() / 1000 / 30);
+  let matchedStep = null;
+  for (const offset of [0, -1, 1]) {
+    if (constantTimeEqual(await generateCode(secret, counter + offset), normalized)) {
+      matchedStep = counter + offset;
+      break;
+    }
+  }
+  if (matchedStep === null) return { ok: false, reason: 'invalid' };
+  const claimed = await claimTOTPStep(env, secret, matchedStep).catch((error) => {
+    console.error('TOTP replay guard failed:', String(error?.message || error));
+    return false;
+  });
+  if (!claimed) return { ok: false, reason: 'replayed' };
+  return { ok: true, reason: 'ok', step: matchedStep };
 }
 
 async function generateCode(secret, counter) {

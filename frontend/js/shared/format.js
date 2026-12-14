@@ -163,3 +163,42 @@ export function formatLocationLabel(countryName, city, fallback = '') {
   }
   return country || cityName || String(fallback || '').trim();
 }
+
+// Encode values placed into generated CSS so a user-controlled URL or theme
+// label cannot terminate a quoted url(), declaration, or rule.
+export function encodeCssImageUrl(value) {
+  const raw = String(value ?? '').trim().slice(0, 600);
+  if (!raw) return '';
+  return raw.replace(/[\u0000-\u0020\u007f"'()\\<>]/g, (ch) => {
+    const cp = ch.codePointAt(0);
+    return '%' + cp.toString(16).toUpperCase().padStart(2, '0');
+  });
+}
+
+export function cssImageUrl(value) {
+  const encoded = encodeCssImageUrl(value);
+  return encoded ? `url("${encoded}")` : '';
+}
+
+export function sanitizeThemeCssValue(value) {
+  return String(value ?? '')
+    .replace(/[\u0000\r\n\f]/g, ' ')
+    .replace(/[;{}]/g, '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/'/g, "\\'")
+    .slice(0, 600);
+}
+
+export function themeCssDeclaration(key, type, value) {
+  const rawKey = String(key ?? '');
+  if (!/^[A-Za-z0-9_-]+$/.test(rawKey)) return '';
+  const varName = `--nie-sla-${rawKey.replace(/_/g, '-')}`;
+  if (type === 'image') {
+    const image = cssImageUrl(value);
+    return image ? `${varName}: ${image};` : '';
+  }
+  if (!['color', 'text', 'select', 'number', 'boolean'].includes(type)) return '';
+  const safe = sanitizeThemeCssValue(value);
+  return safe ? `${varName}: ${safe};` : '';
+}

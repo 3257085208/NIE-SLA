@@ -1,4 +1,4 @@
-import { escapeHtml } from "../shared/html.js?v=20261109-quota1";
+import { escapeHtml } from "../shared/html.js?v=20261215-security1";
 
 const STORAGE_KEY = "nie-sla.onboarding.v1";
 
@@ -108,12 +108,16 @@ export function createOnboarding({ apiPublic, nav, toast, autoOpenDelayMs = 3_00
       const fleet = check.total > 0
         ? `${check.total} 个目标 · ${check.online} 个在线`
         : '<span class="warn">还没有添加 VPS</span>';
+      const warnings = Array.isArray(check.warnings) && check.warnings.length
+        ? `<div class="warn onboarding-verify-warn"><strong>部署安全提示</strong><ul>${check.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul></div>`
+        : "";
       rows = `
         <ul class="onboarding-checks">
           <li>Worker 服务：${service}</li>
           <li>监控目标：${fleet}</li>
           <li>后台会话：<span class="ok">已登录</span></li>
         </ul>
+        ${warnings}
         <p class="hint">如果刚完成部署，"服务正常"即可继续；目标与在线数会随第一台 VPS 接入后更新。</p>`;
     }
     return frame(
@@ -218,6 +222,9 @@ export function createOnboarding({ apiPublic, nav, toast, autoOpenDelayMs = 3_00
         version: String(health?.version || ""),
         total: fleet.length,
         online: fleet.filter((target) => target.agent_online).length,
+        warnings: Array.isArray(health?.deployment_warnings)
+          ? health.deployment_warnings.map((item) => String(item?.message || item || "")).filter(Boolean)
+          : [],
       };
     } catch (error) {
       check = { error: error?.message || "无法连接服务" };

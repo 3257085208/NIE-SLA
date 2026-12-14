@@ -1,4 +1,6 @@
 import { ApiError } from '../auth.js';
+import { sha256Hex } from '../utils.js';
+import { encryptSecretValue, decryptSecretValue, ENCRYPTED_SECRET_PREFIX } from '../totp.js';
 import { getMeta, setMeta } from './settings.js';
 
 const GRAPHQL_URL = 'https://api.cloudflare.com/client/v4/graphql';
@@ -10,7 +12,7 @@ let cache = null;
 
 export async function getUsageActualConfig(env) {
   const [token, accountTag] = await Promise.all([
-    getMeta(env, CONFIG_TOKEN_KEY),
+    readUsageToken(env),
     getMeta(env, CONFIG_ACCOUNT_KEY),
   ]);
   return { configured: Boolean(token && accountTag), account_tag: accountTag || null };
@@ -21,10 +23,65 @@ export async function saveUsageActualConfig(env, { apiToken, accountTag }) {
   const tag = String(accountTag || '').trim().replace(/[^0-9a-f]/gi, '');
   if (!/^[0-9a-f]{32,64}$/i.test(tag)) throw new ApiError(400, 'Account ID 必须是 32 位十六进制');
   if (token.length < 20 || /\s/.test(token)) throw new ApiError(400, 'API Token 格式无效');
-  await setMeta(env, CONFIG_TOKEN_KEY, token);
+  const encryptedToken = await encryptSecretValue(token, env);
+  await setMeta(env, CONFIG_TOKEN_KEY, encryptedToken);
   await setMeta(env, CONFIG_ACCOUNT_KEY, tag);
   cache = null;
   return { ok: true, configured: true, account_tag: tag };
+}
+
+async function readUsageToken(env) {
+  const stored = String(await getMeta(env, CONFIG_TOKEN_KEY) || '').trim();
+  if (!stored) return '';
+  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) {
+    // Deployments before v1.1.120 stored this token as plaintext.  Upgrade on
+    // read when possible, but keep serving it if a legacy deployment has not
+    // configured the long-term encryption key yet.
+    await opportunisticallyUpgradeToken(env, stored);
+    return stored;
+  }
+  let decrypted;
+  try {
+    decrypted = await decryptSecretValue(stored.slice(ENCRYPTED_SECRET_PREFIX.length), env);
+  } catch (_) {
+    throw new Error('Cloudflare API Token 无法解密，请检查 TOTP_ENCRYPTION_KEY 或重新保存配置');
+  }
+  const token = String(decrypted?.secret || '').trim();
+  if (token && decrypted?.needsMigration) await opportunisticallyUpgradeToken(env, token);
+  return token;
+}
+
+async function opportunisticallyUpgradeToken(env, token) {
+  try {
+    await setMeta(env, CONFIG_TOKEN_KEY, await encryptSecretValue(token, env));
+  } catch (_) {
+    // Missing primary material or a transient D1 write failure must not make a
+    // compatible legacy token unreadable. A later read will retry the upgrade.
+  }
+}
+
+export async function migrateUsageActualEncryption(env) {
+  if (!String(env?.TOTP_ENCRYPTION_KEY || '').trim()) throw new Error('缺少 TOTP_ENCRYPTION_KEY');
+  const stored = String(await getMeta(env, CONFIG_TOKEN_KEY) || '').trim();
+  if (!stored) return { total: 0, migrated: 0 };
+  if (!stored.startsWith(ENCRYPTED_SECRET_PREFIX)) {
+    if (stored.startsWith('enc:')) throw new Error('Cloudflare API Token 密文格式不受支持，未修改原配置');
+    await setMeta(env, CONFIG_TOKEN_KEY, await encryptSecretValue(stored, env));
+    cache = null;
+    return { total: 1, migrated: 1 };
+  }
+  let decrypted;
+  try {
+    decrypted = await decryptSecretValue(stored.slice(ENCRYPTED_SECRET_PREFIX.length), env);
+  } catch (_) {
+    throw new Error('Cloudflare API Token 密文无法解密，未修改原配置');
+  }
+  if (!decrypted?.needsMigration) return { total: 1, migrated: 0 };
+  const token = String(decrypted.secret || '').trim();
+  if (!token) throw new Error('Cloudflare API Token 密文内容为空，未修改原配置');
+  await setMeta(env, CONFIG_TOKEN_KEY, await encryptSecretValue(token, env));
+  cache = null;
+  return { total: 1, migrated: 1 };
 }
 
 async function gql(token, query, variables) {
@@ -43,15 +100,17 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
   const quotaDay = options?.quotaDay === true;
   let token, accountTag;
   try {
-    token = await getMeta(env, CONFIG_TOKEN_KEY);
+    token = await readUsageToken(env);
     accountTag = await getMeta(env, CONFIG_ACCOUNT_KEY);
   } catch (configError) {
     return { ok: false, error: `读取配置失败（请重试）：${configError.message}`, retryable: true };
   }
   if (!token || !accountTag) return { ok: false, error: '尚未配置 Cloudflare API Token，请先在上方保存' };
   const now = Date.now();
-  const cacheKey = `${quotaDay ? 'day' : 'hours'}:${hours}`;
-  if (cache?.key === cacheKey && cache.expiresAt > now) return { ok: true, ...cache.data, cached: true };
+  const tokenFingerprint = await sha256Hex(`${accountTag}\n${token}`);
+  const configuredD1 = String(env.USAGE_D1_DATABASE_IDS || '');
+  const cacheKey = `${quotaDay ? 'day' : 'hours'}:${hours}:${accountTag}:${tokenFingerprint}:${configuredD1}`;
+  if (cache?.key === cacheKey && cache.expiresAt > now) return { ok: true, ...cloneUsageData(cache.data), cached: true };
 
   const dayStartMs = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
   const windowStartMs = quotaDay ? dayStartMs : now - Math.min(168, Math.max(1, hours)) * 3_600_000;
@@ -163,6 +222,10 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
     unavailable: ['DO SQLite 行写入（GraphQL 未暴露，请在控制台查看）'],
     fetched_at: Math.floor(now / 1000),
   };
-  cache = { key: cacheKey, hours, expiresAt: now + CACHE_TTL_MS, data: result };
-  return { ok: true, ...result };
+  cache = { key: cacheKey, hours, expiresAt: now + CACHE_TTL_MS, data: cloneUsageData(result) };
+  return { ok: true, ...cloneUsageData(result) };
+}
+
+function cloneUsageData(value) {
+  return JSON.parse(JSON.stringify(value));
 }

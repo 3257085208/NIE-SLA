@@ -506,6 +506,15 @@ assert.equal((await getPublicSettings(settingsEnv)).frontend_theme, 'classic');
 assert.equal(normalizeFrontendAppearance({ site_name: ' Demo ', brand_logo_url: 'javascript:bad', accent_color: 'red' }).site_name, 'Demo');
 assert.equal(normalizeFrontendAppearance({ site_name: ' Demo ', brand_logo_url: 'javascript:bad', accent_color: 'red' }).brand_logo_url, '');
 assert.equal(normalizeFrontendAppearance({ site_name: ' Demo ', brand_logo_url: 'javascript:bad', accent_color: 'red' }).accent_color, '#2ea36d');
+for (const unsafeBg of [
+  'https://cdn.example/bg.png\");background:url(https://evil.example/',
+  'https://cdn.example/bg(1).png',
+  'https://cdn.example/bg\n.png',
+]) {
+  assert.equal(normalizeFrontendAppearance({ custom_bg: unsafeBg }).custom_bg, '', 'unsafe CSS URL characters must be rejected');
+  assert.equal(normalizeFrontendAppearance({ custom_bg_mobile: unsafeBg }).custom_bg_mobile, '');
+}
+assert.equal(normalizeFrontendAppearance({ custom_bg: 'https://cdn.example/bg.png?v=1' }).custom_bg, 'https://cdn.example/bg.png?v=1');
 const appearance = normalizeFrontendAppearance({
   brand_home_url: 'data:text/html,bad',
   brand_logo_height: 500,

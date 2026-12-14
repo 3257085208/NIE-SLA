@@ -1,19 +1,7 @@
 import { DEFAULT_ADMIN_PATH, getAdminPath } from './admin-path.js';
-import { clamp } from './utils.js';
 
 const ADMIN_HTML_PATH = '/admin.html';
 const ADMIN_CANDIDATE = /^\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}\/?$/;
-
-let adminPathCache = { value: null, expiresAt: 0 };
-
-async function resolveAdminPath(env) {
-  const ttlSec = clamp(Number(env.ADMIN_PATH_CACHE_SEC || 60), 0, 3600);
-  const now = Date.now();
-  if (ttlSec > 0 && adminPathCache.value && adminPathCache.expiresAt > now) return adminPathCache.value;
-  const value = await getAdminPath(env);
-  adminPathCache = { value, expiresAt: now + ttlSec * 1000 };
-  return value;
-}
 
 export async function routeStaticAssets(request, env) {
   if (!env?.ASSETS || !['GET', 'HEAD'].includes(request.method)) return null;
@@ -31,7 +19,9 @@ export async function routeStaticAssets(request, env) {
   }
 
   if (shouldResolveAdminPath) {
-    const adminPath = await resolveAdminPath(env);
+    // Reuse the shared configuration cache so setAdminPath() invalidates every
+    // reader in this isolate, not just a private copy held here.
+    const adminPath = await getAdminPath(env);
     if (pathname === `${adminPath}/`) {
       url.pathname = adminPath;
       return Response.redirect(url.toString(), 308);
