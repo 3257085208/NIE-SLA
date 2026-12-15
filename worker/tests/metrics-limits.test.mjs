@@ -30,13 +30,13 @@ import { getAgentMetrics } from '../src/metrics.js';
   const url = new URL('https://status.example/api/agent/metrics?agent_id=guessed-agent&history=0&hours=1');
   const first = await getAgentMetrics(env, url);
   const firstBody = await first.json();
-  assert.equal(firstBody.source, 'unknown-agent');
-  assert.equal(firstBody.latest, null);
-  assert.equal(firstBody.history.length, 0);
+  assert.equal(first.status, 404, 'unknown agents must be indistinguishable from hidden/disabled targets');
+  assert.equal(firstBody.ok, false);
   assert.equal(doCalls, 0, 'latest-only unknown requests must not touch the Durable Object');
   const afterFirst = targetLookups;
   const second = await getAgentMetrics(env, url);
-  assert.equal((await second.json()).source, 'unknown-agent');
+  assert.equal(second.status, 404);
+  assert.equal(second.headers.get('cache-control').includes('no-store'), true);
   assert.equal(targetLookups, afterFirst, 'the short negative cache must absorb repeated guesses');
   assert.equal(doCalls, 0);
 }

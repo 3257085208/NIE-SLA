@@ -421,6 +421,21 @@ export class TelemetryBuffer {
 
   async webSocketMessage(socket, message) {
     try {
+      const attachment = socket.deserializeAttachment() || {};
+      const agentId = sanitizeAgentId(attachment.agent_id || '');
+      // Charge every frame (including control pings, malformed frames and
+      // duplicates) before parsing/hashing/dedup work. Previously ping and
+      // duplicate branches returned before this budget was consumed.
+      if (agentId && !this.allowAgentMessage(agentId)) {
+        socket.send(JSON.stringify({
+          ok: false,
+          type: 'metrics_ack',
+          error: '上报过于频繁，请稍后重试',
+          retryable: true,
+          code: 'rate_limited',
+        }));
+        return;
+      }
       const body = typeof message === 'string'
         ? parseJsonMessage(message)
         : parseBinaryMessage(message);
@@ -428,9 +443,7 @@ export class TelemetryBuffer {
         socket.send(JSON.stringify({ ok: true, type: 'pong' }));
         return;
       }
-      const attachment = socket.deserializeAttachment() || {};
       const payload = body?.type === 'metrics' ? body.payload : body;
-      const agentId = sanitizeAgentId(attachment.agent_id || '');
       const lifecycleEpoch = await this.currentAgentLifecycleEpoch(agentId, attachment.lifecycle_epoch);
       if (lifecycleEpoch == null) {
         socket.close?.(1000, 'agent deleted or superseded');
@@ -454,20 +467,6 @@ export class TelemetryBuffer {
           deduplicated: true,
           server_time: nowSec(),
           ...(scopedControl ? { control: scopedControl } : {}),
-        }));
-        return;
-      }
-      // The singleton stream instance is shared by the whole fleet: a single
-      // misbehaving agent must not be able to flood it. Reports beyond the
-      // burst allowance are refused with a retryable error, never acknowledged
-      // as successful/dropped, so the Agent keeps its local backlog.
-      if (agentId && !this.allowAgentMessage(agentId)) {
-        socket.send(JSON.stringify({
-          ok: false,
-          type: 'metrics_ack',
-          error: '上报过于频繁，请稍后重试',
-          retryable: true,
-          code: 'rate_limited',
         }));
         return;
       }

@@ -25,6 +25,7 @@ The NQ "Network" and "Return Route" sections are rendered to self-contained SVGs
 - Only tasks created by an admin and completed by the matching Agent trigger uploads.
 - Public reports return same-origin proxy URLs; the upstream host never reaches the browser.
 - Upload failure does not fail the task; the UI falls back to the text report.
+- The local upload above uses the official instance's own image host. Ordinary deployments upload nothing by default; only after explicitly enabling `NQ_EXTERNAL_BROKER_ENABLED` do they submit masked `network`/`route` text to the public broker, using the same IP-masking rules as the public page.
 
 ## Ping and latency
 

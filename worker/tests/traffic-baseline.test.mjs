@@ -157,29 +157,39 @@ assert.deepEqual(summarizeTrafficWithPending(
 
   await persistAgentTraffic(env, 'reboot-vps', { net: { rx_bytes: 100, tx_bytes: 50 } }, t0 + 7200);
   row = monthlyRow(db, 'reboot-vps', '2026-09-01');
-  assert.equal(row.rx_bytes, 500_000, 'a counter reset does not subtract or re-add history');
+  assert.equal(row.rx_bytes, 500_000, 'an older/replayed counter does not subtract or re-add history');
   assert.equal(row.tx_bytes, 200_000);
-  assert.equal(row.last_rx_bytes, 100, 'the baseline rebases onto the reset counter');
+  assert.equal(row.last_rx_bytes, 1_500_000, 'a lower replayed counter must never move the baseline backwards');
+  assert.equal(row.last_tx_bytes, 2_200_000);
 
   await persistAgentTraffic(env, 'reboot-vps', { net: { rx_bytes: 400, tx_bytes: 150 } }, t0 + 10800);
   row = monthlyRow(db, 'reboot-vps', '2026-09-01');
-  assert.equal(row.rx_bytes, 500_300, 'only post-reset growth is counted');
-  assert.equal(row.tx_bytes, 200_100);
+  assert.equal(row.rx_bytes, 500_000, 'out-of-order below-baseline reports add zero delta');
+  assert.equal(row.tx_bytes, 200_000);
+  assert.equal(row.last_rx_bytes, 1_500_000, 'the baseline remains the monotonic maximum');
+  assert.equal(row.last_tx_bytes, 2_200_000);
 
-  const settings = trafficSettingsFromTarget(targetRow(db, 'reboot-vps'), env, t0 + 10800);
+  await persistAgentTraffic(env, 'reboot-vps', { net: { rx_bytes: 1_500_400, tx_bytes: 2_200_150 } }, t0 + 14400);
+  row = monthlyRow(db, 'reboot-vps', '2026-09-01');
+  assert.equal(row.rx_bytes, 500_400, 'normal growth after a replay is counted exactly once');
+  assert.equal(row.tx_bytes, 200_150);
+  assert.equal(row.last_rx_bytes, 1_500_400);
+  assert.equal(row.last_tx_bytes, 2_200_150);
+
+  const settings = trafficSettingsFromTarget(targetRow(db, 'reboot-vps'), env, t0 + 14400);
   const summary = summarizeTrafficWithPending(row, settings, {
-    net: JSON.stringify({ rx_bytes: 400, tx_bytes: 150 }), updated_at: 'x',
+    net: JSON.stringify({ rx_bytes: 1_500_400, tx_bytes: 2_200_150 }), updated_at: 'x',
   });
-  assert.equal(summary.raw_total_bytes, 500_300 + 200_100, 'rx and tx are summed independently');
-  assert.equal(summary.total_bytes, 700_400, 'double-direction billing adds rx + tx exactly once');
+  assert.equal(summary.raw_total_bytes, 500_400 + 200_150, 'rx and tx are summed independently');
+  assert.equal(summary.total_bytes, 700_550, 'double-direction billing adds rx + tx exactly once');
   assert.equal(
-    summarizeTraffic({ rx_bytes: 500_300, tx_bytes: 200_100 }, { ...settings, mode: 'tx' }).total_bytes,
-    200_100,
+    summarizeTraffic({ rx_bytes: 500_400, tx_bytes: 200_150 }, { ...settings, mode: 'tx' }).total_bytes,
+    200_150,
     'mode filtering still selects one direction only',
   );
   assert.equal(
-    summarizeTraffic({ rx_bytes: 500_300, tx_bytes: 200_100 }, { ...settings, mode: 'max' }).total_bytes,
-    500_300,
+    summarizeTraffic({ rx_bytes: 500_400, tx_bytes: 200_150 }, { ...settings, mode: 'max' }).total_bytes,
+    500_400,
     'max mode still selects the larger direction',
   );
 }

@@ -115,6 +115,53 @@ assert.throws(
   /字符串预算超限/,
 );
 
+// Regression (NIE-P3-08): every decoded submessage, including fixed singular
+// fields that are overwritten when repeated on the wire, must be charged to
+// the shared decoded-items budget.  Each of these frames is well under the
+// payload byte limit, but expands into more than 50,000 decoded messages.
+assert.throws(
+  () => decodeAgentMetricsProtobuf(concat([
+    varintField(1, 1),
+    ...Array.from({ length: 50_001 }, () => messageField(6, [])),
+  ])),
+  /解码对象数量超限/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat(
+    Array.from({ length: 25_000 }, (_, index) => messageField(5, [
+      messageField(4, [varintField(2, index + 1)]),
+    ])),
+  ))),
+  /解码对象数量超限/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat(
+    Array.from({ length: 25_000 }, () => messageField(11, [messageField(1, [])])),
+  ))),
+  /解码对象数量超限/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat(
+    Array.from({ length: 16_667 }, () => messageField(13, [
+      messageField(20, []),
+      messageField(21, []),
+    ])),
+  ))),
+  /解码对象数量超限/,
+);
+
+// Exactly 50,000 decoded messages are still accepted, and repeated fixed
+// submessages below the budget decode normally (last value wins, as protobuf
+// wire semantics require for singular fields).
+const nestedBelowBudget = decodeAgentMetricsProtobuf(frameFor(concat([
+  ...Array.from({ length: 24_999 }, (_, index) => messageField(5, [
+    messageField(4, [varintField(2, index + 1)]),
+  ])),
+  messageField(6, [fixedField(1, 1.25)]),
+])));
+assert.equal(nestedBelowBudget.metrics.memory.swap.used_mb, 24_999);
+assert.equal(nestedBelowBudget.metrics.load.load1, 1.25);
+
 // A legitimate maximum-sized report still decodes: 910 samples, 5,000 ping
 // points and 100 proxy checks stay below the business limits.
 const largeMetrics = concat([

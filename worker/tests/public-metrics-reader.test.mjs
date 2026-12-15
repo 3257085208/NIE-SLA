@@ -13,7 +13,7 @@ const DB = {
   prepare(sql) {
     const query = {
       bind() { return query; },
-      async first() { return sql.includes('SELECT 1 AS ok FROM targets') ? { ok: 1 } : null; },
+      async first() { return sql.includes('FROM targets') ? { ok: 1, enabled: 1, no_public_ip: 0 } : null; },
       async all() { return { results: [] }; },
       async run() { return { meta: { changes: 0 } }; },
     };

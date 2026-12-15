@@ -1,4 +1,9 @@
 import { DEFAULT_ADMIN_PATH, getAdminPath } from './admin-path.js';
+import { rateLimitByIp } from './ratelimit.js';
+
+// Internal build metadata is not part of the public site surface. It remains
+// available to server-side ASSETS.fetch() calls (app-update / diagnostics).
+const PRIVATE_STATIC_PATHS = new Set(['/release-build-id.txt', '/build-provenance.json', '/update-manifest.json']);
 
 const ADMIN_HTML_PATH = '/admin.html';
 const ADMIN_CANDIDATE = /^\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}\/?$/;
@@ -7,6 +12,17 @@ export async function routeStaticAssets(request, env) {
   if (!env?.ASSETS || !['GET', 'HEAD'].includes(request.method)) return null;
   const url = new URL(request.url);
   const pathname = url.pathname;
+  if (PRIVATE_STATIC_PATHS.has(pathname)) {
+    return new Response('Not Found', { status: 404, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' } });
+  }
+  const candidateProbe = pathname === ADMIN_HTML_PATH || pathname === DEFAULT_ADMIN_PATH
+    || pathname === `${DEFAULT_ADMIN_PATH}/` || ADMIN_CANDIDATE.test(pathname);
+  // Candidate single-segment paths need a cheap edge rate limit so an
+  // anonymous scanner cannot use response/status differences to enumerate a
+  // hidden admin path at high rate before API rate limiting runs.
+  if (candidateProbe && !await rateLimitByIp(request, env, 60, 60, { bestEffort: true, keyPrefix: 'admin-path-probe' })) {
+    return new Response('Not Found', { status: 404, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' } });
+  }
   const shouldResolveAdminPath = pathname === ADMIN_HTML_PATH
     || pathname === DEFAULT_ADMIN_PATH
     || pathname === `${DEFAULT_ADMIN_PATH}/`

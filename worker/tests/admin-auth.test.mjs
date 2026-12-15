@@ -358,12 +358,12 @@ async function encryptLegacySecret(secret, material) {
 }
 
 {
-  const accepted = await createAdminCredentialRecord('owner', 'Abcdef1!x');
+  const accepted = await createAdminCredentialRecord('owner', 'Abcdef1234!x');
   assert.equal(accepted.username, 'owner');
   for (const password of ['Abcd1!xy', 'abcdef1!x', 'ABCDEF1!X', 'Abcdefg!x', 'Abcdef12x']) {
     await assert.rejects(
       createAdminCredentialRecord('owner', password),
-      /密码至少 9 位，且必须包含大写字母、小写字母、数字和特殊符号/,
+      /密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号/,
     );
   }
 }
@@ -442,7 +442,7 @@ async function encryptLegacySecret(secret, material) {
   // ADMIN_PASSWORD_ITERATIONS is an opt-in hardening knob: the default stays
   // at the free-plan CPU budget, and a higher configured target upgrades the
   // stored hash transparently on the next successful password login.
-  const custom = await createAdminCredentialRecord('owner', 'Abcdef1!x', { iterations: 200_000 });
+  const custom = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 200_000 });
   assert.equal(custom.iterations, 200_000);
 
   const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '200000' };
@@ -452,37 +452,37 @@ async function encryptLegacySecret(secret, material) {
   }));
   const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'Abcdef1!x',
+    password: 'Abcdef1234!x',
   }), env);
   assert.equal(login.session_valid, true);
   assert.equal(JSON.parse(env.DB.meta.get('admin_credentials_v1')).iterations, 200_000);
 
   // A legacy 50k record is upgraded on login when the operator opted in.
-  const legacy = await createAdminCredentialRecord('owner', 'Abcdef1!x', { iterations: 50_000 });
+  const legacy = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 50_000 });
   const upgradeEnv = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000' };
   upgradeEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
   const upgraded = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'Abcdef1!x',
+    password: 'Abcdef1234!x',
   }), upgradeEnv);
   assert.equal(upgraded.session_valid, true);
   assert.equal(JSON.parse(upgradeEnv.DB.meta.get('admin_credentials_v1')).iterations, 300_000);
   const relogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'Abcdef1!x',
+    password: 'Abcdef1234!x',
   }), upgradeEnv);
   assert.equal(relogin.session_valid, true, 'upgraded hash must still verify');
 
   // Out-of-range or malformed overrides fall back to the 50k default.
-  const fallback = await createAdminCredentialRecord('owner', 'Abcdef1!x', { iterations: 1 });
+  const fallback = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 1 });
   assert.equal(fallback.iterations, 50_000);
 }
 
 {
   // An in-flight login must never write an old password back over a concurrent
   // credential change while performing the transparent PBKDF2 upgrade.
-  const oldPassword = 'Abcdef1!x';
-  const newPassword = 'Zyxwvu9!y';
+  const oldPassword = 'Abcdef1234!x';
+  const newPassword = 'Zyxwvu9!y123';
   const legacy = await createAdminCredentialRecord('owner', oldPassword, { iterations: 50_000 });
   const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000' };
   env.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));

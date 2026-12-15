@@ -25,6 +25,7 @@ export class StatusStream {
   constructor(state, env) {
     this.state = state;
     this.env = env;
+    this.messageWindows = new WeakMap();
   }
 
   async fetch(request) {
@@ -76,15 +77,47 @@ export class StatusStream {
     return new Response(null, { status: 101, webSocket: client });
   }
 
+  allowSocketMessage(socket) {
+    if (!socket || typeof socket !== 'object') return true;
+    const now = Date.now();
+    const windowMs = envNumber(this.env, 'STATUS_STREAM_MESSAGE_WINDOW_SEC', 10, 1, 60) * 1000;
+    const limit = envNumber(this.env, 'STATUS_STREAM_MAX_MESSAGES_PER_WINDOW', 60, 5, 10000);
+    let bucket = this.messageWindows.get(socket);
+    if (!bucket || now - bucket.start >= windowMs) {
+      bucket = { start: now, count: 0 };
+      this.messageWindows.set(socket, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count <= limit;
+  }
+
   webSocketMessage(socket, message) {
+    // A single read-only connection is still able to burn shared DO CPU by
+    // flooding frames. Bound messages independent of the persisted heartbeat
+    // throttle (which intentionally writes the attachment at most once/min).
+    if (!this.allowSocketMessage(socket)) {
+      try { socket.close?.(1008, 'message rate limit exceeded'); } catch (_) {}
+      return;
+    }
     try {
+      const bytes = typeof message === 'string' ? message.length : Number(message?.byteLength ?? message?.length ?? 0);
+      if (bytes > 2048) {
+        try { socket.close?.(1009, 'message too large'); } catch (_) {}
+        return;
+      }
       this.touchSocket(socket);
       const text = typeof message === 'string' ? message : new TextDecoder().decode(message);
-      if (text.length > 2048) return;
+      if (text.length > 2048) {
+        try { socket.close?.(1009, 'message too large'); } catch (_) {}
+        return;
+      }
+      if (text === 'ping') { socket.send(JSON.stringify({ ok: true, type: 'pong' })); return; }
       const body = JSON.parse(text);
-      if (body?.type === 'ping' || text === 'ping') socket.send(JSON.stringify({ ok: true, type: 'pong' }));
+      if (body?.type === 'ping') socket.send(JSON.stringify({ ok: true, type: 'pong' }));
     } catch (_) {
-      if (String(message || '') === 'ping') socket.send(JSON.stringify({ ok: true, type: 'pong' }));
+      // Malformed frames are dropped and the connection is closed rather than
+      // allowing unlimited parse attempts.
+      try { socket.close?.(1008, 'invalid message'); } catch (_) {}
     }
   }
 

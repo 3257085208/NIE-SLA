@@ -8,6 +8,7 @@ import { normalizePingTarget, normalizeProbeProtocols, pingTargetProtocol } from
 import { bufferedAgentStateEnabled, newerAgentMetricRow } from '../agent-state.js';
 import { readBufferedAgentLatestState } from '../telemetry-buffer.js';
 import { getRetentionHours } from './retention.js';
+import { isPublicTargetVisible } from '../public-target-visibility.js';
 
 function normalizeOkInt(value) {
   if (value === true || value === 1) return 1;
@@ -41,6 +42,8 @@ const MAX_PING_FUTURE_SEC = 300;
 // One anonymous batch request fans out to up to 50 agents; keep the window
 // bounded so a single call cannot pull a full retention span for every agent.
 const PINGS_BATCH_MAX_HOURS = 24;
+const PINGS_PUBLIC_DEFAULT_MAX_POINTS_PER_TARGET = 720;
+const PINGS_BATCH_MAX_POINTS_PER_TARGET = 240;
 const MAX_PING_TARGETS = 500;
 
 
@@ -168,28 +171,13 @@ export async function getAgentPings(env, url, ctx = null) {
   if (!env.DB) return { ok: true, targets: [], pings: [] };
   env = { ...env, AGENT_PINGS_PUBLIC_MAX_HOURS: String(await getRetentionHours(env)) };
   const agentId = sanitizeAgentId(url.searchParams.get('agent_id') || '');
-  const { hours } = resolvePublicPingQuery(url, env);
-  // Random agent_id values would trigger a per-hour R2 scan and instantiate a
-  // fresh DO for every guess; unknown agents short-circuit before any of that
-  // (fail-open on D1 errors, matching the metrics endpoint).
-  const bufferedState = bufferedAgentStateEnabled(env);
-  const known = bufferedState
-    ? await env.DB.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? LIMIT 1`).bind(agentId).first().catch(() => ({ ok: 1 }))
-    : await env.DB.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? UNION SELECT 1 AS ok FROM agent_metrics_state WHERE agent_id = ? LIMIT 1`).bind(agentId, agentId).first().catch(() => ({ ok: 1 }));
-  if (!known) {
-    return {
-      ok: true,
-      targets: [],
-      pings: [],
-      ping_stats: [],
-      pings_raw_count: 0,
-      pings_downsampled: false,
-      pings_raw: true,
-      ping_interval_sec: await getPingIntervalSec(env),
-      source: 'unknown-agent',
-      hours,
-    };
+  const { hours, maxPerTarget } = resolvePublicPingQuery(url, env);
+  // Unknown, disabled and no_public_ip targets are indistinguishable and fail
+  // closed before any R2/D1 history read or Durable Object instantiation.
+  if (!await isPublicTargetVisible(env, agentId)) {
+    return { ok: false, notFound: true, error: '未找到公开目标' };
   }
+  const bufferedState = bufferedAgentStateEnabled(env);
   const responseFormat = String(url.searchParams.get('format') || '').toLowerCase();
   const includeLoss = parseBoolean(url.searchParams.get('include_loss'), false);
   const requestedUntil = nowSec();
@@ -207,7 +195,7 @@ export async function getAgentPings(env, url, ctx = null) {
   const byKey = new Map();
   const targets = await env.DB.prepare(`SELECT id, name, color FROM ping_targets WHERE enabled = 1`).all();
   const enabledTargetIds = new Set((targets.results || []).map(t => String(t.id)));
-  const r2 = await loadAgentPingsR2History(env, agentId, since, until, [], ctx);
+  const r2 = await loadAgentPingsR2History(env, agentId, since, until, [], ctx, { maxPerTarget });
   for (const p of r2.pings || []) if (enabledTargetIds.has(String(p.target_id))) byKey.set(`${p.target_id}:${p.ts}`, p);
   try {
     const pings = await env.DB.prepare(
@@ -241,25 +229,28 @@ export async function getAgentPings(env, url, ctx = null) {
     }
   } catch (_) {}
   const rawPings = [...byKey.values()].sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id));
-  // TCP Ping history is a forensic view. Keep every stored point and never
-  // average/compact it at the public API boundary; `hours` remains bounded.
-  const pings = rawPings;
-  const pingStats = summarizePingPointsByTarget(rawPings);
+  // D1 fallback rows are also bounded per target. R2 rows were already folded
+  // into time buckets while reading, so this is a no-op for them.
+  const pings = boundPublicPingPoints(rawPings, maxPerTarget, since, until);
+  const rawCount = r2.raw_count > 0 ? r2.raw_count : rawPings.length;
+  const pingStats = Array.isArray(r2.stats) && r2.stats.length ? r2.stats : summarizePingPointsByTarget(rawPings);
   const pingIntervalSec = await getPingIntervalSec(env);
+  const downsampled = rawCount > pings.length;
   const payload = {
     ok: true,
     targets: targets.results || [],
     pings: responseFormat === 'series' ? [] : pings,
     ping_stats: pingStats,
-    pings_raw_count: rawPings.length,
-    pings_downsampled: false,
-    pings_raw: true,
+    pings_raw_count: rawCount,
+    pings_downsampled: downsampled,
+    pings_raw: !downsampled,
+    max_points_per_target: maxPerTarget,
     ping_interval_sec: pingIntervalSec,
     source: r2.loaded ? 'r2+d1-fallback' : 'd1',
   };
   if (responseFormat === 'series') payload.series = pingPointsToSeries(pings);
   if (includeLoss) {
-    payload.loss_series = pingLossPointsToRuns(rawPings);
+    payload.loss_series = pingLossPointsToRuns(pings);
     payload.loss_events_raw_count = pingStats.reduce((sum, item) => sum + Number(item.lost || 0), 0);
   }
   return payload;
@@ -268,8 +259,10 @@ export async function getAgentPings(env, url, ctx = null) {
 export async function getAgentPingsBatch(env, url, ctx = null) {
   if (!env.DB) return { ok: true, targets: [], agents: {} };
   env = { ...env, AGENT_PINGS_PUBLIC_MAX_HOURS: String(await getRetentionHours(env)) };
-  const { hours } = resolvePublicPingQuery(url, env);
+  const { hours, maxPerTarget } = resolvePublicPingQuery(url, env);
   const batchHours = Math.min(hours, PINGS_BATCH_MAX_HOURS);
+  const batchMaxPoints = Math.min(maxPerTarget, PINGS_BATCH_MAX_POINTS_PER_TARGET);
+  env = { ...env, AGENT_PINGS_PUBLIC_MAX_POINTS_PER_TARGET: String(batchMaxPoints) };
   const responseFormat = String(url.searchParams.get('format') || '').toLowerCase();
   const includeLoss = parseBoolean(url.searchParams.get('include_loss'), false);
   const raw = String(url.searchParams.get('agent_ids') || url.searchParams.get('agentIds') || '').trim();
@@ -280,6 +273,9 @@ export async function getAgentPingsBatch(env, url, ctx = null) {
   }
   ids = [...new Set(ids)].slice(0, 50);
   if (!ids.length) return { ok: false, error: '必须提供 agent_ids（1-50 个）或 agent_id' };
+  for (const id of ids) {
+    if (!await isPublicTargetVisible(env, id)) return { ok: false, notFound: true, error: '未找到公开目标' };
+  }
   if (ids.length === 1) {
     const singleUrl = new URL(url.toString());
     singleUrl.searchParams.set('agent_id', ids[0]);
@@ -314,15 +310,57 @@ export async function getAgentPingsBatch(env, url, ctx = null) {
   if (responseFormat === 'series') {
     for (const v of Object.values(results)) if (v?.ok) { if (Array.isArray(v.series) && v.series.length) continue; if (Array.isArray(v.pings) && v.pings.length) { v.series = pingPointsToSeries(v.pings); v.pings = []; } else if (!v.series) { v.series = []; } }
   }
-  return { ok: true, targets: targets.results || [], ping_interval_sec: pingIntervalSec, hours: batchHours, max_per_target: null, format: responseFormat || 'pings', include_loss: includeLoss, agents: results };
+  return { ok: true, targets: targets.results || [], ping_interval_sec: pingIntervalSec, hours: batchHours, max_per_target: batchMaxPoints, format: responseFormat || 'pings', include_loss: includeLoss, agents: results };
 }
 
 export function resolvePublicPingQuery(url, env = {}) {
   const publicMaxHours = clamp(Number(env.AGENT_PINGS_PUBLIC_MAX_HOURS || env.AGENT_METRICS_PUBLIC_MAX_HOURS || 72), 1, 168);
   const hours = clamp(Math.floor(Number(url.searchParams.get('hours') || 24)), 1, publicMaxHours);
-  // Keep the old query parameter tolerated for compatibility, but ignore it:
-  // raw TCP Ping history must not be averaged or compacted.
-  return { hours, maxPerTarget: null, raw: true, publicMaxHours };
+  const maxPerTarget = clamp(
+    Number(env.AGENT_PINGS_PUBLIC_MAX_POINTS_PER_TARGET || PINGS_PUBLIC_DEFAULT_MAX_POINTS_PER_TARGET),
+    60,
+    2000,
+  );
+  // Anonymous reads are bounded per target. Raw forensic export requires an
+  // authenticated admin path, not a public query parameter.
+  return { hours, maxPerTarget, raw: false, publicMaxHours };
+}
+
+function boundPublicPingPoints(points, maxPerTarget, since, until) {
+  const groups = new Map();
+  for (const point of points || []) {
+    const id = String(point?.target_id || '');
+    if (!id) continue;
+    const list = groups.get(id) || [];
+    list.push(point);
+    groups.set(id, list);
+  }
+  const out = [];
+  const span = Math.max(1, Number(until) - Number(since));
+  for (const list of groups.values()) {
+    if (list.length <= maxPerTarget) { out.push(...list); continue; }
+    const bucketSec = Math.max(1, Math.ceil(span / maxPerTarget));
+    const buckets = new Map();
+    for (const point of list) {
+      const ts = Number(point.ts || 0);
+      const key = Math.floor((ts - since) / bucketSec);
+      const b = buckets.get(key) || { target_id: point.target_id, sumTs: 0, count: 0, okCount: 0, latencySum: 0, latencyCount: 0, first: point };
+      b.sumTs += ts;
+      b.count += 1;
+      b.okCount += Number(point.ok) === 1 ? 1 : 0;
+      if (point.latency_ms != null) { b.latencySum += Number(point.latency_ms); b.latencyCount += 1; }
+      buckets.set(key, b);
+    }
+    for (const b of buckets.values()) {
+      out.push({
+        target_id: b.target_id,
+        ts: Math.round(b.sumTs / b.count),
+        latency_ms: b.latencyCount ? Math.round(b.latencySum / b.latencyCount) : null,
+        ok: b.okCount === b.count ? 1 : 0,
+      });
+    }
+  }
+  return out.sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id));
 }
 
 function normalizeChartColor(value, fallback) {

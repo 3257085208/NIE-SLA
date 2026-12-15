@@ -23,6 +23,7 @@ const NEW_KEYS = {
   NQ_IMGBED_ENCRYPTION_KEY: 'new-nq-backup-key-that-is-long-enough',
 };
 const PASSWORD = 'Backup-migration-password-123!';
+const CURRENT_ADMIN_PASSWORD = 'Current-admin-password-123!';
 const ACCOUNT_TAG = 'dddddddddddddddddddddddddddddddd';
 const PROXY_TARGET_ID = 'proxy-hk';
 const PROXY_AGENT_ID = 'vps-a';
@@ -62,7 +63,7 @@ let schemaStatements = null;
 
 async function createEnv(extra) {
   const sqlite = new DatabaseSync(':memory:');
-  const env = { DB: d1(sqlite), ARCHIVE: mockArchive(), TIMEZONE_OFFSET_MINUTES: '480', ...extra };
+  const env = { DB: d1(sqlite), ARCHIVE: mockArchive(), TIMEZONE_OFFSET_MINUTES: '480', ADMIN_PASSWORD: CURRENT_ADMIN_PASSWORD, ...extra };
   if (!schemaStatements) {
     await ensureV6Schema(env);
     schemaStatements = sqlite.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").all().map((row) => row.sql);
@@ -195,12 +196,20 @@ async function main() {
   assert.equal(preview.preview.sensitive_counts.proxy_target_secrets, 1);
   assert.equal(preview.preview.sensitive_counts.app_meta, Object.keys(sensitiveSeeds).length);
   assert.equal(preview.preview.agent_connections_preserved, true);
+  assert.equal(preview.preview.requires_explicit_approval, true);
+  assert.ok(preview.preview.protected_meta_keys.includes('admin_path'));
+  assert.ok(preview.preview.protected_meta_keys.includes('agent_public_base'));
+  assert.ok(preview.preview.protected_meta_keys.includes('frontend_appearance'));
+  assert.ok(preview.preview.sensitive_meta_keys.includes('admin_credentials_v1'));
+  assert.ok(preview.preview.sensitive_meta_keys.includes('alert_channel_secrets'));
+  assert.ok(preview.preview.overwrites.some(item => item.key === 'admin_credentials_v1' && item.source === 'backup.sensitive.app_meta'));
   assert.equal(JSON.stringify(preview).includes('proxy-password-secret'), false, 'preview must only return counts');
   await assert.rejects(() => previewBackup(jsonRequest({ backup: archive, password: 'wrong-password' })), (error) => error?.status === 400);
 
   const { sqlite: newSqlite, env: newEnv } = await createEnv(NEW_KEYS);
-  const restoredResult = await restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE' }), newEnv);
+  const restoredResult = await restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), newEnv);
   assert.equal(restoredResult.ok, true);
+  assert.equal(restoredResult.sessions_revoked, true);
   assert.equal(restoredResult.restored.agent_tokens, 1);
   assert.equal(restoredResult.restored.proxy_target_secrets, 1);
   assert.equal(restoredResult.restored.sensitive_meta, Object.keys(sensitiveSeeds).length);
@@ -280,7 +289,7 @@ async function main() {
   rollback.sqlite.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)').run('cf_usage_api_token', 'existing-usage-secret-placeholder', now);
   rollback.sqlite.prepare('INSERT INTO proxy_target_secrets (target_id, agent_id, secret_ciphertext, updated_at) VALUES (?, ?, ?, ?)').run('existing-proxy', PROXY_AGENT_ID, 'existing-proxy-ciphertext-placeholder', now);
   await assert.rejects(
-    () => restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE' }), rollback.env),
+    () => restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), rollback.env),
     (error) => error?.status === 500 && /自动回滚/.test(error.message) && /TOTP_ENCRYPTION_KEY/.test(error.message),
   );
   assert.equal(rollback.sqlite.prepare("SELECT name FROM targets WHERE id = 'keep-me'").get()?.name, 'Keep Me');
@@ -310,7 +319,7 @@ async function main() {
   assert.equal(legacyPreview.preview.sensitive_counts.agent_tokens, 1);
   assert.equal(legacyPreview.preview.sensitive_counts.app_meta, 5, 'legacy preview keeps its raw row-count semantics');
   const legacyTarget = await createEnv(OLD_KEYS);
-  const legacyRestored = await restoreBackup(jsonRequest({ backup: legacyArchive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE' }), legacyTarget.env);
+  const legacyRestored = await restoreBackup(jsonRequest({ backup: legacyArchive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), legacyTarget.env);
   assert.equal(legacyRestored.ok, true);
   assert.equal(legacyRestored.restored.agent_tokens, 1);
   assert.equal(legacyRestored.restored.sensitive_meta, 4);
@@ -322,13 +331,37 @@ async function main() {
   assert.equal((await decryptSecretValue(sensitiveSeeds.totp_secret.slice(ENCRYPTED_SECRET_PREFIX.length), legacyTarget.env)).secret, TOTP_SECRET);
   assert.equal(legacyMeta.get('cf_usage_api_token'), 'legacy-cf-token-in-old-archive');
 
+  // Default (no explicit approval): sensitive sections and control-plane
+  // portable keys are skipped, even with the right backup password.
+  {
+    const unprivileged = await createEnv(NEW_KEYS);
+    unprivileged.sqlite.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES ('admin_path', '/keep-admin', ?), ('agent_public_base', 'https://keep.example', ?)`).run(now, now);
+    const partial = await restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'merge', confirm: 'RESTORE' }), unprivileged.env);
+    assert.equal(partial.ok, true);
+    assert.ok(partial.skipped?.sensitive, 'sensitive archive section must be skipped without explicit approval');
+    assert.deepEqual(partial.skipped.protected_meta_keys.sort(), ['admin_path', 'agent_public_base', 'frontend_appearance']);
+    const partialMeta = new Map(unprivileged.sqlite.prepare('SELECT key, value FROM app_meta').all().map(row => [row.key, row.value]));
+    assert.equal(partialMeta.get('admin_path'), '/keep-admin', 'protected admin_path must not be overwritten by default');
+    assert.equal(partialMeta.get('agent_public_base'), 'https://keep.example', 'protected agent_public_base must not be overwritten by default');
+    assert.equal(partialMeta.has('admin_credentials_v1'), false, 'admin credentials must not be restored without reauthentication');
+    assert.equal((await previewBackup(jsonRequest({ backup: archive, password: PASSWORD }))).preview.sensitive_meta_keys.includes('admin_credentials_v1'), true);
+    await assert.rejects(
+      () => restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'merge', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: 'wrong-password' }), unprivileged.env),
+      error => error?.status === 403 && /当前管理员密码/.test(error.message),
+    );
+    await assert.rejects(
+      () => restoreBackup(jsonRequest({ backup: portable.backup, mode: 'replace', confirm: 'RESTORE' }), unprivileged.env),
+      error => error?.status === 403 && /当前管理员密码/.test(error.message),
+    );
+  }
+
   // A portable backup intentionally omits Turnstile's secret. Restoring its
   // enabled flag into a fresh database must fail safe (disabled with warning),
   // not leave every login returning 503.
   const portableOnly = await exportBackup(jsonRequest({}), oldEnv);
   const { sqlite: portableSqlite, env: portableEnv } = await createEnv(NEW_KEYS);
   const portableRestore = await restoreBackup(
-    jsonRequest({ backup: portableOnly.backup, mode: 'replace', confirm: 'RESTORE' }),
+    jsonRequest({ backup: portableOnly.backup, mode: 'replace', confirm: 'RESTORE', current_password: CURRENT_ADMIN_PASSWORD }),
     portableEnv,
   );
   assert.equal(portableRestore.ok, true);

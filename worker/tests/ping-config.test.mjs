@@ -15,10 +15,10 @@ assert.equal(await getPingIntervalSec(env), 20);
 await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES ('agent_ping_interval_sec', '1', 1)`).run();
 assert.equal(await getPingIntervalSec(env), 20, 'obsolete one-second settings must fall back to the 20-second default');
 const oneHourQuery = resolvePublicPingQuery(new URL('https://api.example.test/api/agent/pings?hours=1&max_points_per_target=2000'));
-assert.equal(oneHourQuery.maxPerTarget, null, 'raw TCP Ping must not expose a compaction limit');
-assert.equal(oneHourQuery.raw, true);
-assert.equal(resolvePublicPingQuery(new URL('https://api.example.test/api/agent/pings?max_points_per_target=0')).maxPerTarget, null, 'legacy compaction parameters must be ignored');
-assert.equal(resolvePublicPingQuery(new URL('https://api.example.test/api/agent/pings?max_points_per_target=9000')).maxPerTarget, null, 'legacy compaction parameters must be ignored');
+assert.equal(oneHourQuery.maxPerTarget, 720, 'public TCP Ping is bounded per target by default');
+assert.equal(oneHourQuery.raw, false);
+assert.equal(resolvePublicPingQuery(new URL('https://api.example.test/api/agent/pings?max_points_per_target=0')).maxPerTarget, 720, 'caller-controlled compaction parameters must be ignored');
+assert.equal(resolvePublicPingQuery(new URL('https://api.example.test/api/agent/pings?max_points_per_target=9000')).maxPerTarget, 720, 'public callers cannot raise the raw point limit');
 const saved = await updatePingConfig(jsonRequest({ ping_interval_sec: 5 }), env);
 assert.equal(saved.ping_interval_sec, 5);
 assert.equal(saved.min_interval_sec, 5);
@@ -50,11 +50,12 @@ for (let index = 0; index < 500; index += 1) {
   database.prepare(`INSERT INTO ping_history (target_id, agent_id, ts, latency_ms, ok) VALUES (?, ?, ?, ?, 1)`)
     .run('target-1', 'agent-raw', rawPingNow - index * 20, 10 + (index % 5));
 }
+database.prepare(`INSERT INTO targets (id, name, type, enabled, no_public_ip, created_at, updated_at) VALUES ('agent-raw', 'Agent Raw', 'tcp', 1, 0, ?, ?)`).run(rawPingNow, rawPingNow);
 database.prepare(`INSERT INTO agent_metrics_state (agent_id, updated_at) VALUES (?, ?)`)
   .run('agent-raw', new Date(rawPingNow * 1000).toISOString());
 const unknownAgentPayload = await getAgentPings(env, new URL('https://api.example.test/api/agent/pings?agent_id=not-a-real-agent&hours=24'));
-assert.equal(unknownAgentPayload.source, 'unknown-agent', 'random agent ids must short-circuit before touching R2/DO');
-assert.equal(unknownAgentPayload.pings_raw_count, 0);
+assert.equal(unknownAgentPayload.notFound, true, 'unknown agents short-circuit to a uniform not-found result');
+assert.equal(unknownAgentPayload.ok, false);
 const rawPingPayload = await getAgentPings(env, new URL('https://api.example.test/api/agent/pings?agent_id=agent-raw&hours=24&format=series&max_points_per_target=10'));
 assert.equal(rawPingPayload.pings_raw_count, 500);
 assert.equal(rawPingPayload.pings_downsampled, false);

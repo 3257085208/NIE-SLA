@@ -1,6 +1,6 @@
 import { ApiError } from './auth.js';
 import { assertPublicHttpUrl, nowSec, bytesToBase64, base64ToBytes } from './utils.js';
-import { sanitizeAnsiContent, stripAnsiSafe } from './nodequality.js';
+import { sanitizeAnsiContent, stripAnsiSafe, maskNodeQualityReportContent } from './nodequality.js';
 
 const SETTINGS_KEY = 'nq_image_host_settings';
 const TOKEN_KEY = 'nq_image_host_token';
@@ -14,6 +14,7 @@ const BROKER_TIMEOUT_MS = 35_000;
 const MAX_BROKER_CONTENT_CHARS = 60_000;
 const ALLOWED_BROKER_TABS = new Set(['network', 'route']);
 const PUBLIC_BROKER_URL = 'https://api-sla.niekaixiang.com/api/nq/image-broker';
+const EXTERNAL_BROKER_OPT_IN_ENV = 'NQ_EXTERNAL_BROKER_ENABLED';
 const DEFAULT_SETTINGS = Object.freeze({
   endpoint: '',
 });
@@ -74,6 +75,11 @@ export async function uploadNodeQualityReportImages(env, normalized, options = {
       targetName: options.targetName || options.agentId || '',
     });
   } else {
+    // External broker upload is strictly opt-in. Without an explicit switch
+    // the report stays local and the public page renders the text tabs.
+    if (!isExternalBrokerOptedIn(env)) {
+      return { normalized, status: { enabled: false, uploaded: 0, skipped: true, reason: 'external_broker_disabled' } };
+    }
     const broker = resolvePublicBroker();
     if (!broker) return { normalized, status: { enabled: false, uploaded: 0, skipped: true, reason: 'image_service_unavailable' } };
     channel = 'public_broker';
@@ -122,6 +128,11 @@ export async function createNodeQualityBrokerImages(env, input) {
 function isOfficialBrokerInstance(env) {
   const value = env?.NQ_PUBLIC_BROKER_ENABLED;
   return value === true || ['1', 'true'].includes(String(value || '').trim().toLowerCase());
+}
+
+function isExternalBrokerOptedIn(env) {
+  const value = env?.[EXTERNAL_BROKER_OPT_IN_ENV];
+  return value === true || ['1', 'true'].includes(String(value ?? '').trim().toLowerCase());
 }
 
 function resolvePublicBroker() {
@@ -191,7 +202,12 @@ async function uploadTabsThroughBroker(broker, tabs, options) {
         report_id: options.reportId,
         agent_id: options.agentId,
         target_name: String(options.targetName || '').slice(0, 160),
-        tabs: tabs.map((tab) => ({ id: tab.id, content: String(tab.content || '').slice(0, MAX_BROKER_CONTENT_CHARS) })),
+        tabs: tabs.map((tab) => ({
+          id: tab.id,
+          // Never transmit raw network/route text: clean and mask IPs with
+          // the public report helper before the text leaves this instance.
+          content: maskNodeQualityReportContent(String(tab.content || '')).slice(0, MAX_BROKER_CONTENT_CHARS),
+        })),
       }),
       redirect: 'error',
       signal: controller.signal,

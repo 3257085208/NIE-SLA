@@ -15,8 +15,10 @@ const MAX_NESTING_DEPTH = 8;
 const MAX_STRING_BYTES = 64 * 1024;
 const MAX_TOTAL_STRING_BYTES = 512 * 1024;
 const MAX_CAPABILITIES_BYTES = 64 * 1024;
-// Fixed-schema messages are small; this bounds the total number of objects a
-// frame can make the decoder allocate even if a future schema adds nesting.
+// Every decoded submessage (each ProtoReader.message() call, including fixed
+// singular fields repeated on the wire) charges one item before its child
+// reader is allocated.  This bounds the total number of readers/objects a
+// frame can create, including through nested messages.
 const MAX_DECODED_ITEMS = 50_000;
 
 // This decoder mirrors agent/src/telemetry_proto.rs.  It deliberately accepts
@@ -242,7 +244,6 @@ function decodeSample(reader) {
 }
 
 function decodeVpsInfo(reader) {
-  reader.meterItems();
   const value = {
     cpu_model: '', cpu_cores: 0, physical_cores: 0, arch: '', total_mem_mb: 0,
     total_swap_mb: 0, total_disk_gb: 0, os: '', kernel: '', virtualization: '',
@@ -304,7 +305,6 @@ function decodeSensor(reader) {
 }
 
 function decodePingSeries(reader) {
-  reader.meterItems();
   const value = { target_id: '', t0: 0, dt: [], latency_ms: [], ok: [] };
   while (!reader.done()) {
     const [field, wire] = reader.key();
@@ -335,7 +335,6 @@ function decodePingPoint(reader) {
 }
 
 function decodeProxyCheck(reader) {
-  reader.meterItems();
   const value = {
     target_id: '', name: '', protocol: '', ts: 0, latency_ms: null,
     handshake_ms: null, first_byte_ms: null, total_ms: null,
@@ -460,7 +459,9 @@ class ProtoReader {
 
   message() {
     if (this.depth + 1 > MAX_NESTING_DEPTH) throw new Error('Agent Protobuf 嵌套层级超限');
-    return new ProtoReader(this.bytes(), this.depth + 1, this.budget);
+    const bytes = this.bytes();
+    this.meterItems();
+    return new ProtoReader(bytes, this.depth + 1, this.budget);
   }
 
   skip(wire) {

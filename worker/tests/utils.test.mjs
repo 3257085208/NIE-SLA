@@ -269,7 +269,14 @@ assert.deepEqual(sanitizePublicAgentMetrics(sensitiveMetrics, {}), {
   cpu_percent: 12.5, memory: { percent: 50 }, load: { load1: 0.2, load5: 0.3, load15: 0.4 },
   disk: { percent: 50 }, net: { rx_bytes_sec: 100, tx_bytes_sec: 200 },
 });
-assert.equal(sanitizePublicAgentMetrics(sensitiveMetrics, { PUBLIC_STATUS_AGENT_DETAILS: 'true' }), sensitiveMetrics);
+const detailedMetrics = sanitizePublicAgentMetrics(sensitiveMetrics, { PUBLIC_STATUS_AGENT_DETAILS: 'true' });
+assert.equal(detailedMetrics.hostname, undefined, 'hostname must never be published even with agent details enabled');
+assert.equal('traffic' in detailedMetrics, false, 'exact cumulative traffic must not be published');
+assert.deepEqual(detailedMetrics.vps_info, { cpu_model: 'private cpu', os: 'private os' });
+assert.equal(detailedMetrics.net.rx_bytes, undefined);
+assert.equal(detailedMetrics.net.tx_bytes, undefined);
+assert.equal(detailedMetrics.cpu_percent, 12.5, 'requested hardware telemetry remains visible');
+assert.equal(detailedMetrics.vps_info.cpu_model, 'private cpu');
 
 const sensitiveStatus = sanitizePublicStatusPayload({
   ok: true,
@@ -291,7 +298,10 @@ assert.deepEqual(sensitiveStatus.targets[0].agent_metrics.memory, { percent: 50 
 const compatibleStatus = sanitizePublicStatusPayload({ storage: { mode: 'd1+r2' }, traffic: { total_bytes: 42 }, targets: [{ type: 'tcp', unlock: { ok: true }, agent_metrics: sensitiveMetrics }] }, {
   PUBLIC_STATUS_AGENT_DETAILS: 'true', PUBLIC_STATUS_UNLOCK_DETAILS: 'true', PUBLIC_STATUS_STORAGE_DETAILS: 'true',
 });
-assert.equal(compatibleStatus.targets[0].agent_metrics, sensitiveMetrics);
+assert.equal(compatibleStatus.targets[0].agent_metrics.hostname, undefined);
+assert.equal(compatibleStatus.targets[0].agent_metrics.cpu_percent, 12.5);
+assert.equal(compatibleStatus.targets[0].agent_metrics.vps_info.cpu_model, 'private cpu');
+assert.equal('traffic' in compatibleStatus.targets[0].agent_metrics, false);
 assert.deepEqual(compatibleStatus.targets[0].unlock, { ok: true });
 assert.deepEqual(compatibleStatus.storage, { mode: 'd1+r2' });
 assert.notEqual(publicCachePrivacyVersion({}), publicCachePrivacyVersion({ PUBLIC_STATUS_AGENT_DETAILS: 'true' }));

@@ -23,7 +23,7 @@ jobs:
       OFFICIAL_MANIFEST: https://raw.githubusercontent.com/3257085208/NIE-SLA/main/update-manifest.json
     steps:
       - name: Check out deployment repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -297,14 +297,14 @@ jobs:
 
       - name: Set up pnpm
         if: env.UPDATE_AVAILABLE == 'true'
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10.13.1
           run_install: false
 
       - name: Set up Node
         if: env.UPDATE_AVAILABLE == 'true'
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm

@@ -49,7 +49,7 @@ The three `PUBLIC_STATUS_*_DETAILS` switches default to off. With Agent details 
 | `PING_HISTORY_RETENTION_HOURS` | `6` | D1 ping temporary history |
 | `AGENT_CREDENTIAL_TOUCH_SEC` | `21600` | min interval between token last-used writes |
 | `TRAFFIC_PERSIST_INTERVAL_SEC` | `1800` | max interval for traffic period rows; page merges unpersisted deltas |
-| `ADMIN_PASSWORD_ITERATIONS` | `50000` | admin password PBKDF2 rounds (50000-1000000, optional). Keep the default on free plans to stay inside the 10 ms CPU budget; paid plans can raise it and stored hashes upgrade on the next successful login |
+| `ADMIN_PASSWORD_ITERATIONS` | `50000` | admin password PBKDF2 rounds (50000-1000000, optional). Keep the default on free plans to stay inside the 10 ms CPU budget; paid plans should raise it to `600000`; stored hashes upgrade on the next successful login |
 
 The `TELEMETRY_BUFFER` Durable Object binding is required for the default architecture. It does not change the 5-minute upload interval; the current hour is read from the buffer and merged to R2 at hour boundaries. Removing it falls back to per-upload R2 writes that no longer fit the 100-VPS free-tier budget.
 
@@ -82,6 +82,7 @@ The `TELEMETRY_BUFFER` Durable Object binding is required for the default archit
 | `NQ_IMGBED_CHANNEL_NAME` | official service optional | fixed channel when several exist |
 | `NQ_IMGBED_ENCRYPTION_KEY` | legacy only | decrypts old D1-stored image host tokens |
 | `NQ_PUBLIC_BROKER_ENABLED` | official service only | enables the public upload endpoint on the maintainer's production Worker; leave unset elsewhere |
+| `NQ_EXTERNAL_BROKER_ENABLED` | ordinary deployments, optional, off by default | non-official instances only: set explicitly to `true` or `1` to submit masked `network`/`route` text to the public NQ image broker; when unset or any other value, no report text is uploaded |
 
 ```bash
 npx wrangler secret put ADMIN_PASSWORD
@@ -90,7 +91,7 @@ npx wrangler secret put INTERNAL_CRON_SECRET
 npx wrangler secret list
 ```
 
-The NQ image chain is fixed in code for ordinary deployments; variables, custom image hosts, or tokens cannot override it, and shared tokens never enter source, backups, forks, or broker requests.
+The NQ image chain is fixed in code for ordinary deployments; variables, custom image hosts, or tokens cannot override it, and shared tokens never enter source, backups, forks, or broker requests. External broker uploads are off by default for ordinary deployments and the report stays local as text; only when `NQ_EXTERNAL_BROKER_ENABLED=true` (or `1`) is set does the Worker submit bounded `network`/`route` text to that fixed public broker after cleaning control sequences and masking IPs to the same level as the public page, without any token. `NQ_PUBLIC_BROKER_ENABLED` only controls whether the public receiver endpoint is open; it does not control uploads from non-official instances.
 
 ## Auth and alert vars
 
@@ -107,6 +108,8 @@ The NQ image chain is fixed in code for ordinary deployments; variables, custom 
 | `ALERT_EMAIL_REPLY_TO` | empty | optional Reply-To |
 
 GitHub login requires Client ID, Client Secret, and a non-empty allowlist; otherwise the button does not render.
+
+> Legacy Pages + Worker deployments (`frontend/functions/`): the admin entry is read only from the Pages project's own environment variables — `ADMIN_PATH` first, then the Pages-specific alias `NIE_SLA_ADMIN_PATH` — falling back to `/admin` when unset or invalid. A D1 `admin_path` override saved in the Worker admin UI does not sync to Pages; update the Pages environment variables and redeploy, or migrate to the single-Worker deployment. The anonymous `/api/auth/config` response never includes the admin path.
 
 ## Agent environment
 

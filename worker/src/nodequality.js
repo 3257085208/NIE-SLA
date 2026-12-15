@@ -459,6 +459,13 @@ function reportTabContent(content, maskIps) {
   return maskIps ? maskReportTextIps(cleaned) : cleaned;
 }
 
+// Text leaving the instance for an external service (such as the opt-in NQ
+// image broker) must pass through the same ANSI cleaning and IP masking as
+// the public report page.
+export function maskNodeQualityReportContent(content) {
+  return reportTabContent(content, true);
+}
+
 export function publicNodeQualityReport(target = {}, { maskIps = true } = {}) {
   const raw = target?.nq_report;
   if (!raw) return null;

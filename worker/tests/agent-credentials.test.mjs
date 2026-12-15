@@ -37,7 +37,7 @@ for (const [id, name] of [
 database.prepare(`INSERT INTO latency_agents (id, name, enabled, created_at, updated_at) VALUES (?, ?, 1, ?, ?)`)
   .run('latency-tokyo', 'Tokyo', now, now);
 
-const token = await getOrCreateAgentToken(env, 'agent', 'vps-a');
+let token = await getOrCreateAgentToken(env, 'agent', 'vps-a');
 assert.match(token, /^nst_[a-f0-9]{64}$/);
 assert.equal(await getOrCreateAgentToken(env, 'agent', 'vps-a'), token, 'reopening the install command must keep the same token');
 
@@ -77,7 +77,8 @@ try {
   assert.equal(agentCommand.credential_bound, true);
   assert.equal(agentCommand.credential_type, 'one_time_install_token');
   assert.ok(agentCommand.linux_command.length < 360, `short install command is ${agentCommand.linux_command.length} characters`);
-  assert.match(agentCommand.linux_command, /Authorization: Bearer nsi_[a-f0-9]{48}/);
+  assert.match(agentCommand.linux_command, /printf '%s\\n' 'Authorization: Bearer nsi_[a-f0-9]{48}' \| curl -fsSL -H @- /);
+  assert.equal(agentCommand.linux_command.includes(`-H 'Authorization: Bearer`), false, 'the ticket is passed through stdin, not curl argv');
   assert.match(agentCommand.linux_command, /\/api\/agent\/install-script' -o "\$t" && sh "\$t"\)$/);
   assert.doesNotMatch(agentCommand.linux_command, /(?:NIE_SLA|NSTATUS)_AGENT_TOKEN|\bnst_[a-f0-9]{32,}\b/);
 
@@ -92,7 +93,12 @@ try {
   assert.equal(scriptResponse.status, 200);
   assert.equal(scriptResponse.headers.get('cache-control'), 'no-store, max-age=0');
   const installScript = await scriptResponse.text();
-  assert.match(installScript, new RegExp(`NIE_SLA_AGENT_TOKEN='${token}'`));
+  const rotatedToken = installScript.match(/NIE_SLA_AGENT_TOKEN='(nst_[a-f0-9]{64})'/)?.[1];
+  assert.ok(rotatedToken, 'redemption must embed a fresh Agent token');
+  assert.notEqual(rotatedToken, token, 'redeeming an install ticket must rotate the long-lived token');
+  await assert.rejects(() => requireAnyAgent(agentRequest(token), env), /未授权/, 'the old token must stop authenticating immediately');
+  assert.deepEqual(await requireAnyAgent(agentRequest(rotatedToken), env), { type: 'scoped', agent_id: 'vps-a' });
+  token = rotatedToken;
   assert.match(installScript, /NIE_SLA_AGENT_LABEL='VPS A'/);
   assert.match(installScript, /NIE_SLA_EXPECTED_VERSION='v1\.2\.3'/);
   assert.match(installScript, /NIE_SLA_INSTALLER_SHA256='[a-f0-9]{64}'/);
@@ -166,7 +172,12 @@ try {
   assert.ok(latencyInstallTicket);
   const latencyScript = await getLatencyAgentInstallScript(commandEnv, new Request('https://api.example.test/api/latency-agent/install-script', { headers: { authorization: `Bearer ${latencyInstallTicket}` } }));
   assert.equal(latencyScript.status, 200);
-  assert.match(await latencyScript.text(), new RegExp(`NIE_SLA_LATENCY_TOKEN='${latencyToken}'`));
+  const latencyScriptText = await latencyScript.text();
+  const rotatedLatencyToken = latencyScriptText.match(/NIE_SLA_LATENCY_TOKEN='(nst_[a-f0-9]{64})'/)?.[1];
+  assert.ok(rotatedLatencyToken);
+  assert.notEqual(rotatedLatencyToken, latencyToken, 'redeeming a latency install ticket must rotate the node token');
+  await assert.rejects(() => requireLatencyAgentForId(agentRequest(latencyToken), env, 'latency-tokyo'), /未授权/);
+  assert.deepEqual(await requireLatencyAgentForId(agentRequest(rotatedLatencyToken), env, 'latency-tokyo'), { type: 'scoped', node_id: 'latency-tokyo' });
 
   database.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)

@@ -98,14 +98,14 @@ VPS 上的 Agent 安装与后续更新从用户自己的 Worker/站点 `/bin` �
 后台可以手动触发 NodeQuality 与 IPv4 解锁检测。两者都是固定动作，不接受任意命令、参数、脚本地址、stdin 或定时计划；入口脚本使用随站点发布的已审计源码快照并校验 SHA-256。
 
 - NodeQuality 四项测试在后台分别选择：HardwareQuality `y/f/v/n`、IPQuality `y/n`、NetQuality `y/l/n`、回程路由 `y/n`，默认 `f/y/y/y`；当前版本不设置外部超时，后台保存结构化报告与受限的 `nodequality.com` 报告链接。
-- Worker 可以把网络质量与回程路由渲染成 SVG 上传，图床凭据只存在于 Worker Secret，公开图片地址由本站代理隐藏，失败时回退文本报告。
+- 官方实例的 Worker 可以把网络质量与回程路由渲染成 SVG 上传，图床凭据只存在于 Worker Secret，公开图片地址由本站代理隐藏，失败时回退文本报告；非官方实例默认只保存文本报告，不会外发。
 - IPv4 解锁使用 `IP.Check.Place` 完整报告模式（`-4 -n -p`），保存最多 64 KiB 的有界完整报告与最终媒体解锁结果；隐私模式不向第三方上传报告。
 - 缺少 `dig` 或 `nslookup` 时使用 Agent 内置受限解析器，不安装软件、不要求 root。
 - 固定诊断由 root-only Manager 执行以保留 raw socket 与路由探测能力；Linux 主遥测服务保持低权限。以后增删固定动作只更新同一个 Agent 二进制，已有安装会自动迁移。
 
 ## NQ 公益依赖说明
 
-NodeQuality 脚本默认从维护者公益加速站下载官方脚本、组件、BenchOs 与 Geekbench 5 安装包，失败时回退官方源与镜像。非官方一键部署实例的 NQ 网络/回程图片默认提交到维护者公益 Broker，只发送有界的 `network`/`route` 报告文本，不携带 Agent Token 或图床 Token；官方维护实例使用自己的 S3 Secret 在本站生成图片。公益链路的实际地址随部署代码分发，不依赖文档中的示例域名。
+NodeQuality 脚本默认从维护者公益加速站下载官方脚本、组件、BenchOs 与 Geekbench 5 安装包，失败时回退官方源与镜像。官方维护实例使用自己的 S3 Secret 在本站生成并上传报告图片。非官方一键部署实例默认不会把任何报告文本发送到外部服务，网络/回程仅以文本保存和展示；只有显式设置 `NQ_EXTERNAL_BROKER_ENABLED=true`（或 `1`）后，才会把有界的 `network`/`route` 文本提交到维护者公益 Broker，提交前按公开页面同等级别清理控制序列并脱敏 IP，不携带 Agent Token 或图床 Token；该开关未设置或为其他值时一律关闭。公益链路的实际地址随部署代码分发，不依赖文档中的示例域名。
 
 ## 迁移
 

@@ -1,5 +1,5 @@
 
-import { nowSec, parseBoolean, normalizeTarget, stableTargetId, sha256Hex } from '../utils.js';
+import { nowSec, parseBoolean, normalizeTarget, stableTargetId, sha256Hex, findTargetIdCollision } from '../utils.js';
 import { normalizeTrafficMode, normalizeTrafficQuotaGb, normalizeTrafficResetDay } from '../traffic.js';
 import { rebuildAgentTrafficPeriod } from '../metrics.js';
 import { getMeta, setMeta, hasOwn } from './settings.js';
@@ -40,6 +40,8 @@ export async function syncEnvTargets(env, opts = {}) {
       hasTrafficResetDay, trafficResetDay: hasTrafficResetDay ? normalizeTrafficResetDay(item.traffic_reset_day) : 1,
     });
   }
+  const collision = await findTargetIdCollision(env, ids);
+  if (collision) throw new Error(`TARGETS_JSON 目标 ID 规范化冲突：${collision.existing} 与 ${collision.incoming} 都会生成 Agent ID ${collision.canonical}`);
   for (const { id, normalized, hasTrafficEnabled, trafficEnabled, hasTrafficQuota, trafficQuotaGb, hasTrafficMode, trafficMode, hasTrafficResetDay, trafficResetDay } of normalizedItems) {
     const previous = hasTrafficResetDay
       ? await env.DB.prepare(`SELECT traffic_reset_day FROM targets WHERE id = ?`).bind(id).first()

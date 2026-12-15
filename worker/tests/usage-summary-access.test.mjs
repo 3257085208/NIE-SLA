@@ -105,8 +105,8 @@ await updateAdminAccount(new Request('https://status.example/api/auth/account', 
   body: JSON.stringify({
     current_password: 'Current!Pass1',
     username: 'owner',
-    new_password: 'Next!Pass2',
-    confirm_password: 'Next!Pass2',
+    new_password: 'Next!Pass1234',
+    confirm_password: 'Next!Pass1234',
   }),
 }), accountEnv);
 assert.equal((await getUsageSummaryAccessStatus(accountEnv)).active_count, 0, 'changing the administrator password must revoke usage-only credentials');

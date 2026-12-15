@@ -18,7 +18,6 @@
       "!/*.sh",
       "!/cftz",
       "!/VERSION",
-      "!/release-build-id.txt",
       "!/_headers",
       "!/.DS_Store"
     ],

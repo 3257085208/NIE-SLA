@@ -1,7 +1,7 @@
 
 import { ApiError } from '../auth.js';
-import { clamp, nowSec, sanitizeAgentId, sha256Hex } from '../utils.js';
-import { getOrCreateAgentTokenForReinstall } from '../agent-credentials.js';
+import { clamp, nowSec, sanitizeAgentId, sha256Hex, findTargetIdCollision } from '../utils.js';
+import { rotateAgentCredential } from '../agent-credentials.js';
 import { getAgentPublicBase, loadAgentRelease } from './settings.js';
 import { getPingIntervalSec, MAX_PING_INTERVAL_SEC, MIN_PING_INTERVAL_SEC } from '../ping-config.js';
 
@@ -10,7 +10,7 @@ const SETUP_SHA256 = '05e9db40c89120b89bc6fd747c1b41ef06175461b94e286ea2030c0535
 const CFTZ_SHA256 = 'aac7809ea2dd6a4e766753de0e7c3bf426a2a3f2a61be636ed0c7065349e538c';
 const INSTALL_TICKET_PREFIX = 'nsi_';
 const INSTALL_TICKET_BYTES = 24;
-const INSTALL_TICKET_TTL_SEC = 600;
+const INSTALL_TICKET_TTL_SEC = 120;
 const INSTALL_SCRIPT_PATH = '/api/agent/install-script';
 
 export async function getAgentInstallCommand(env, url, request = null, options = {}) {
@@ -24,9 +24,10 @@ export async function getAgentInstallCommand(env, url, request = null, options =
     return { ok: false, error: '该目标 ID 与其他目标生成了相同的 Agent ID，请先修改其中一个目标 ID' };
   }
   const label = String(target?.name || targetId).trim() || targetId;
-  const credential = await getOrCreateAgentTokenForReinstall(env, 'agent', agentId);
-  const agentToken = credential?.token || '';
-  if (!agentToken) return { ok: false, error: '生成 Agent 专用 Token 失败' };
+  // The long-lived Agent token is not read or embedded here. It is rotated at
+  // the moment the one-time ticket is redeemed, so a leaked command/ticket
+  // cannot be exchanged for a persistent node identity without invalidating
+  // the previous credential.
   const installBase = await agentInstallBase(env, request);
   if (!installBase) return { ok: false, error: 'Agent 安装地址不可用。请从公开前端域名打开管理后台，或配置 PUBLIC_AGENT_INSTALL_BASE。' };
   const apiBase = await agentApiBase(env, request, url, installBase);
@@ -36,7 +37,8 @@ const sha256SumsSha256 = String(env.NIE_SLA_SHA256SUMS_SHA256 || env.NSTATUS_SHA
 const expectedVersion = String(env.AGENT_LATEST_VERSION || '').trim() || String(release?.latest_version || '').trim();
   const installTicket = randomInstallTicket();
   const now = nowSec();
-  const expiresAt = now + INSTALL_TICKET_TTL_SEC;
+  const ttlSec = clamp(Number(env.INSTALL_TICKET_TTL_SEC || INSTALL_TICKET_TTL_SEC), 30, 300);
+  const expiresAt = now + ttlSec;
   await env.DB.prepare(`INSERT INTO agent_install_tickets
     (token_hash, target_id, install_base, api_base, target_label, ping_sec, manifest_sha256, expected_version, created_at, expires_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -48,8 +50,12 @@ const expectedVersion = String(env.AGENT_LATEST_VERSION || '').trim() || String(
   await cleanupInstallTickets(env, now);
 
   const replaceFlag = replaceAgentArgument(options?.replaceAgent);
-  const linuxCommand = `(t=$(mktemp) && trap 'rm -f "$t"' EXIT INT TERM && chmod 0600 "$t" && curl -fsSL -H ${shellQuote(`Authorization: Bearer ${installTicket}`)} ${shellQuote(`${apiBase}${INSTALL_SCRIPT_PATH}`)} -o "$t" && sh "$t"${replaceFlag})`;
-  const linuxCommandRootless = `(t=$(mktemp) && trap 'rm -f "$t"' EXIT INT TERM && chmod 0600 "$t" && curl -fsSL -H ${shellQuote(`Authorization: Bearer ${installTicket}`)} ${shellQuote(`${apiBase}${INSTALL_SCRIPT_PATH}`)} -o "$t" && sh "$t" --rootless${replaceFlag})`;
+  const authHeader = `Authorization: Bearer ${installTicket}`;
+  // Feed the header through stdin (curl -H @-) so the short-lived ticket is not
+  // part of curl's argv/process listing. The ticket is single-use, expires
+  // quickly, and redeeming it rotates the long-lived Agent credential.
+  const linuxCommand = `(t=$(mktemp) && trap 'rm -f "$t"' EXIT INT TERM && chmod 0600 "$t" && printf '%s\\n' ${shellQuote(authHeader)} | curl -fsSL -H @- ${shellQuote(`${apiBase}${INSTALL_SCRIPT_PATH}`)} -o "$t" && sh "$t"${replaceFlag})`;
+  const linuxCommandRootless = `(t=$(mktemp) && trap 'rm -f "$t"' EXIT INT TERM && chmod 0600 "$t" && printf '%s\\n' ${shellQuote(authHeader)} | curl -fsSL -H @- ${shellQuote(`${apiBase}${INSTALL_SCRIPT_PATH}`)} -o "$t" && sh "$t" --rootless${replaceFlag})`;
 
   return {
     ok: true,
@@ -60,7 +66,7 @@ const expectedVersion = String(env.AGENT_LATEST_VERSION || '').trim() || String(
     credential_bound: true,
     credential_type: 'one_time_install_token',
     install_token_expires_at: expiresAt,
-    credential_rotated: Boolean(credential?.rotated),
+    credential_rotated: false,
     linux_command: linuxCommand,
     linux_command_rootless: linuxCommandRootless,
   };
@@ -91,9 +97,11 @@ export async function getAgentInstallScript(env, request) {
     throw new ApiError(409, '该目标 ID 与其他目标生成了相同的 Agent ID，请先修改其中一个目标 ID');
   }
 
-  const credential = await getOrCreateAgentTokenForReinstall(env, 'agent', agentId);
+  // Always rotate on redemption: reinstall tickets are one-time secrets and a
+  // captured command must not yield a long-lived token that survives reinstall.
+  const credential = await rotateAgentCredential(env, 'agent', agentId);
   const agentToken = credential?.token || '';
-  if (!agentToken) throw new ApiError(500, '无法读取 Agent 专用 Token');
+  if (!agentToken) throw new ApiError(500, '无法生成 Agent 专用 Token');
 
   const script = buildAgentInstallScript({
     installBase: row.install_base,
@@ -117,8 +125,8 @@ export async function getAgentInstallScript(env, request) {
 }
 
 async function hasAgentIdCollision(env, targetId, agentId) {
-  const rows = await env.DB.prepare(`SELECT id FROM targets`).all();
-  return (rows.results || []).some(row => String(row.id || '') !== targetId && sanitizeAgentId(row.id) === agentId);
+  const collision = await findTargetIdCollision(env, [targetId]);
+  return Boolean(collision && collision.canonical === agentId);
 }
 
 function buildAgentInstallScript(config) {

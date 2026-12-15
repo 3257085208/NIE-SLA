@@ -4,6 +4,8 @@
 
 新部署由 `agent/worker/scripts/prepare-assets.mjs` 复制为 Worker Static Assets，与 API 同源发布。目录中的 `functions/` 只兼容旧 Pages + Worker 部署的迁移期，不是新用户的部署主线。
 
+旧 Pages 部署的后台入口从 Pages 项目环境变量 `ADMIN_PATH`（或别名 `NIE_SLA_ADMIN_PATH`）读取，未设置或非法时回退 `/admin`；Worker 后台写入 D1 的路径覆盖不会同步到 Pages。
+
 ## 目录
 
 - `index.html` / `app.js` / `style.css`：公开状态页。

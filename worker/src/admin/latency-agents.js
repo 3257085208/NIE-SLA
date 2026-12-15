@@ -1,5 +1,5 @@
 import { ApiError, safeJson } from '../auth.js';
-import { getOrCreateAgentToken } from '../agent-credentials.js';
+import { rotateAgentCredential } from '../agent-credentials.js';
 import { clamp, nowSec, parseBoolean, sanitizeAgentId, sha256Hex } from '../utils.js';
 import { readR2JsonResult, writeR2Json } from '../storage.js';
 import { decodeJsonBody } from '../r2-body.js';
@@ -29,7 +29,7 @@ const LATENCY_SCRIPT_SHA256 = '40d5a0daa1b8d6820b0ff5826d8f648acdb037ae7fb1b9fdd
 const LATENCY_INSTALLER_SHA256 = '042366693544c75a9974c82f2556c208350e6edca59c282c5c4aba27d37118ab';
 const INSTALL_TICKET_PREFIX = 'nsi_';
 const INSTALL_TICKET_BYTES = 24;
-const INSTALL_TICKET_TTL_SEC = 600;
+const INSTALL_TICKET_TTL_SEC = 120;
 const LATENCY_TICKET_PREFIX = 'latency:';
 
 export async function listLatencyAgents(env) {
@@ -95,7 +95,8 @@ export async function getLatencyAgentInstallCommand(env, url, request = null) {
   const intervalSec = String(clamp(Number(env.LATENCY_AGENT_INTERVAL_SEC || 60), 30, 600));
   const installTicket = randomInstallTicket();
   const now = nowSec();
-  const expiresAt = now + INSTALL_TICKET_TTL_SEC;
+  const ttlSec = clamp(Number(env.INSTALL_TICKET_TTL_SEC || INSTALL_TICKET_TTL_SEC), 30, 300);
+  const expiresAt = now + ttlSec;
   await env.DB.prepare(`INSERT INTO agent_install_tickets
     (token_hash, target_id, install_base, api_base, target_label, ping_sec, manifest_sha256, expected_version, created_at, expires_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -107,7 +108,7 @@ export async function getLatencyAgentInstallCommand(env, url, request = null) {
     .run();
   await cleanupLatencyInstallTickets(env, now);
 
-  const linuxCommand = `(t=$(mktemp) && trap 'rm -f "$t"' EXIT INT TERM && chmod 0600 "$t" && curl -fsSL -H ${shellQuote(`Authorization: Bearer ${installTicket}`)} ${shellQuote(`${apiBase}/api/latency-agent/install-script`)} -o "$t" && sh "$t")`;
+  const linuxCommand = `(t=$(mktemp) && trap 'rm -f "$t"' EXIT INT TERM && chmod 0600 "$t" && printf '%s\\n' ${shellQuote(`Authorization: Bearer ${installTicket}`)} | curl -fsSL -H @- ${shellQuote(`${apiBase}/api/latency-agent/install-script`)} -o "$t" && sh "$t")`;
   return {
     ok: true,
     node_id: nodeId,
@@ -140,8 +141,9 @@ export async function getLatencyAgentInstallScript(env, request) {
   if (!nodeId || sanitizeAgentId(nodeId) !== nodeId) throw new ApiError(410, 'Latency 节点凭据无效，请重新生成安装命令');
   const node = await env.DB.prepare(`SELECT id FROM latency_agents WHERE id = ?`).bind(nodeId).first().catch(() => null);
   if (!node) throw new ApiError(410, 'Latency 节点已不存在，请重新生成安装命令');
-  const token = await getOrCreateAgentToken(env, 'latency', nodeId);
-  if (!token) throw new ApiError(500, '无法读取 Latency 节点专用 Token');
+  const credential = await rotateAgentCredential(env, 'latency', nodeId);
+  const token = credential?.token || '';
+  if (!token) throw new ApiError(500, '无法生成 Latency 节点专用 Token');
 
   const script = buildLatencyInstallScript({
     installBase: row.install_base,

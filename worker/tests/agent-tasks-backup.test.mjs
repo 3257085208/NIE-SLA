@@ -112,6 +112,7 @@ const env = {
   },
   TOTP_ENCRYPTION_KEY: 'test-key-that-is-long-enough-for-encryption',
   TIMEZONE_OFFSET_MINUTES: '480',
+  ADMIN_PASSWORD: 'Admin-password-for-backup-test-123!',
 };
 await ensureV6Schema(env);
 assert.equal(
@@ -529,12 +530,12 @@ bulkBackup.portable.app_meta = Array.from({ length: 80 }, (_, index) => ({
   updated_at: now,
 }));
 const batchesBeforeBulkRestore = d1Stats.batchSizes.length;
-await restoreBackup(jsonRequest({ backup: bulkBackup, mode: 'replace', confirm: 'RESTORE' }), env);
+await restoreBackup(jsonRequest({ backup: bulkBackup, mode: 'replace', confirm: 'RESTORE', current_password: env.ADMIN_PASSWORD }), env);
 const bulkBatchSizes = d1Stats.batchSizes.slice(batchesBeforeBulkRestore);
 assert.equal(sqlite.prepare(`SELECT COUNT(*) AS count FROM targets WHERE id LIKE 'restore-bulk-%'`).get().count, 120);
 assert.ok(bulkBatchSizes.filter(size => size === 50).length >= 3, 'large restores must use bounded D1 batches');
 assert.ok(bulkBatchSizes.every(size => size <= 50), 'D1 restore batches must stay within the configured bound');
-await restoreBackup(jsonRequest({ backup: portable.backup, mode: 'replace', confirm: 'RESTORE' }), env);
+await restoreBackup(jsonRequest({ backup: portable.backup, mode: 'replace', confirm: 'RESTORE', current_password: env.ADMIN_PASSWORD }), env);
 env.ARCHIVE.objects.clear();
 await assert.rejects(
   () => exportBackup(new Request('https://example.test/api/backup/export'), {
@@ -571,6 +572,8 @@ const restored = await restoreBackup(jsonRequest({
   password: 'Backup-password-123!',
   mode: 'merge',
   confirm: 'RESTORE',
+  allow_sensitive_restore: true,
+  current_password: env.ADMIN_PASSWORD,
 }), restoredEnv);
 assert.equal(restored.ok, true);
 assert.equal(sqlite.prepare(`SELECT name FROM targets WHERE id = 'vps-a'`).get().name, 'VPS A');
@@ -608,6 +611,8 @@ const replaced = await restoreBackup(jsonRequest({
   password: 'Backup-password-123!',
   mode: 'replace',
   confirm: 'RESTORE',
+  allow_sensitive_restore: true,
+  current_password: env.ADMIN_PASSWORD,
 }), restoredEnv);
 assert.deepEqual(replaced.runtime_cleanup, { d1_cleared: true, r2_cleared: true, warnings: [] });
 

@@ -1,6 +1,6 @@
 
 import { nowSec, clamp, sanitizeAgentId, dayFromSec, parseExpectedStatus, BUCKET_SEC, publicCheckPoint } from '../utils.js';
-import { safeJson } from '../auth.js';
+import { ApiError, safeJson } from '../auth.js';
 import { readR2State, mergeR2StateUpdates, appendAgentR2HistoryPoints, acquireAgentHistoryLock, releaseAgentHistoryLock, setDailySummary, dailySummaryFromPoints, statsFromDailySummaries } from '../storage.js';
 import { readCheckBuckets, applyProbeWriteBatch, latestStatusToD1Enabled, upsertLatestStatus } from './check-buckets.js';
 
@@ -24,12 +24,12 @@ function normalizeOkInt(value) {
   return ['1', 'true', 'yes', 'ok', 'up'].includes(text) ? 1 : 0;
 }
 
-function normalizeAgentResultPoint(item, target, agentId, agentLabel, submittedAt) {
+function normalizeAgentResultPoint(item, target, agentId, agentLabel, submittedAt, maxBackfillSec = 3600) {
   const targetId = String(item?.target_id || '').trim();
   if (!targetId || targetId !== String(target.id)) return null;
   const rawCheckedAt = Number(item?.checked_at || item?.t || submittedAt || nowSec());
   const checkedAt = Math.floor(rawCheckedAt / BUCKET_SEC) * BUCKET_SEC;
-  if (!isAgentTimestampAllowed(checkedAt)) return null;
+  if (!isAgentTimestampAllowed(checkedAt, maxBackfillSec)) return null;
   const rawLatency = item?.latency_ms == null ? null : Math.round(Number(item.latency_ms));
   const timeoutMs = String(target?.type || '').toLowerCase() === 'tcp'
     ? clamp(Number(target?.timeout_ms || 1000), 500, 1000)
@@ -118,24 +118,32 @@ function buildAgentStateUpdate(env, target, latestPoint, dayPoints, previous) {
   };
 }
 
-function isAgentTimestampAllowed(checkedAt) {
+function isAgentTimestampAllowed(checkedAt, maxBackfillSec = 3600) {
   const ts = Number(checkedAt || 0);
   if (!Number.isFinite(ts) || ts <= 0) return false;
-  return ts >= nowSec() - 86400 && ts <= nowSec() + 900;
+  return ts >= nowSec() - clamp(Number(maxBackfillSec || 3600), 60, 86400) && ts <= nowSec() + 900;
 }
 
-function clampAgentTimestamp(ts) {
+function clampAgentTimestamp(ts, maxBackfillSec = 3600) {
   const now = nowSec();
   if (!Number.isFinite(ts) || ts <= 0) return now;
-  return clamp(Math.floor(ts), now - 86400, now + 900);
+  return clamp(Math.floor(ts), now - clamp(Number(maxBackfillSec || 3600), 60, 86400), now + 900);
 }
 
-export async function submitAgentResults(request, env, parsedBody = null) {
+export async function submitAgentResults(request, env, parsedBody = null, identity = null) {
   if (!env.ARCHIVE) return { ok: false, error: '缺少 R2 的 ARCHIVE 绑定' };
   const body = parsedBody || await safeJson(request);
-  const agentId = sanitizeAgentId(body?.agent_id || env.DEFAULT_AGENT_ID || 'external-agent');
+  const boundAgentId = sanitizeAgentId(identity?.agent_id || '');
+  const bodyAgentId = sanitizeAgentId(body?.agent_id || '');
+  if (identity && !boundAgentId) return { ok: false, error: '探测凭据未绑定有效的 Agent 身份' };
+  if (boundAgentId && bodyAgentId && bodyAgentId !== boundAgentId) {
+    throw new ApiError(403, 'agent_id 与探测凭据绑定的身份不一致');
+  }
+  const agentId = boundAgentId || bodyAgentId || sanitizeAgentId(env.DEFAULT_AGENT_ID || 'external-agent');
+  const maxBackfillSec = clamp(Number(env.AGENT_RESULT_MAX_BACKFILL_SEC || 3600), 60, 86400);
+  const allowedTargetIds = String(env.PROBE_AGENT_TARGET_IDS || '').split(',').map(id => sanitizeAgentId(id)).filter(Boolean);
   const agentLabel = String(body?.agent_label || env.DEFAULT_AGENT_LABEL || 'External Agent').trim().slice(0, 64) || 'External Agent';
-  const submittedAt = clampAgentTimestamp(Number(body?.submitted_at || nowSec()));
+  const submittedAt = clampAgentTimestamp(Number(body?.submitted_at || nowSec()), maxBackfillSec);
   const results = Array.isArray(body?.results) ? body.results : [];
   const maxResults = clamp(Number(env.AGENT_MAX_RESULTS_PER_BATCH || 200), 1, 1000);
   if (!results.length) return { ok: false, error: 'results 必须是非空数组' };
@@ -147,7 +155,11 @@ export async function submitAgentResults(request, env, parsedBody = null) {
     const targetId = String(item?.target_id || '').trim();
     const target = targets.get(targetId);
     if (!target) { rejected.push({ target_id: targetId || null, error: 'unknown target_id' }); continue; }
-    const point = normalizeAgentResultPoint(item, target, agentId, agentLabel, submittedAt);
+    if (allowedTargetIds.length && !allowedTargetIds.includes(sanitizeAgentId(targetId))) {
+      rejected.push({ target_id: targetId, error: 'target not allowed for this probe credential' });
+      continue;
+    }
+    const point = normalizeAgentResultPoint(item, target, agentId, agentLabel, submittedAt, maxBackfillSec);
     if (!point) { rejected.push({ target_id: targetId, error: '结果无效' }); continue; }
     const day = dayFromSec(point.checked_at, env);
     const key = `${targetId}:${day}`;

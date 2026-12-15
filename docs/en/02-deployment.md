@@ -16,7 +16,7 @@ Required variables:
 | Variable | Requirement |
 | --- | --- |
 | `ADMIN_USERNAME` | 3-64 allowed characters |
-| `ADMIN_PASSWORD` | at least 9 characters with upper/lowercase, digits, and symbols |
+| `ADMIN_PASSWORD` | at least 12 characters with upper/lowercase, digits, and symbols |
 | `ADMIN_PATH` | 3-64 letters, digits, hyphens, or underscores; leading slash allowed |
 | `TOTP_ENCRYPTION_KEY` | independent random value of at least 32 characters, kept stable |
 

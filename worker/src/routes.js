@@ -1,8 +1,8 @@
 import { ALLOWED_REGIONS, assertPublicHttpUrl, clamp, fetchPublicHttpsWithValidatedRedirects, sanitizeAgentId, sanitizeId, publicCachePrivacyVersion, publicMaskIps, timezoneOffsetMin } from './utils.js';
-import { requireAgentForId, requireAnyAgent, requireAnyLatencyAgent, requireLatencyAgentForId, requireProbeAgent, safeJson, json, corsPreflight, ApiError, internalRequestHeaders, resolveCorsOrigin } from './auth.js';
-import { getStatusCached, getChecksCached, writeStatusSnapshot } from './status.js';
+import { requireAgentForId, requireAnyAgent, requireAnyLatencyAgent, requireLatencyAgentForId, requireProbeAgent, requireAgentResultIdentity, safeJson, json, corsPreflight, ApiError, internalRequestHeaders, resolveCorsOrigin } from './auth.js';
+import { getStatusCached, getChecksCached, writeStatusSnapshot, bumpStatusSnapshotGeneration } from './status.js';
 import { submitAgentMetrics, getAgentMetricsCached, cleanupAgentMetricsR2 } from './metrics.js';
-import { listTargets, createTarget, updateTarget, bulkUpdateTargets, reorderTargets, deleteTarget, getAgentTargets, submitAgentResults, probeNow, archiveDay, ensureV6Schema, shouldEnsureSchemaForRequest, syncEnvTargets, archiveYesterdayOncePerLocalDay, getPingTargets, submitAgentPings, getAgentPings, getAgentPingsBatch, createPingTarget, updatePingTarget, deletePingTarget, updatePingConfig, getAgentProxyTargets, getStats, cleanupVolatileHistory, getPublicSettings, getPublicAppearanceScript, updatePublicSettings, getAgentUpdatePolicy, getAgentInstallCommand, getAgentInstallScript, getLatencyHealth, listLatencyAgents, createLatencyAgent, updateLatencyAgent, deleteLatencyAgent, getLatencyAgentInstallCommand, getLatencyAgentInstallScript, getLatencyAgentUpdatePolicy, getLatencyAgentTargets, submitLatencyAgentResults, getPublicLatency, createAgentTask, listAgentTasks, claimAgentTask, completeAgentTask, cancelAgentTask, agentTaskCancelStatus, getGeoIpSettings, updateGeoIpSettings, getAgentRuntimeConfig, submitAgentLocation, exportBackup, previewBackup, restoreBackup, cleanupDebugLogs, debugClientIp, debugSummary, listDebugLogs, recordDebugLog, shouldLogDebugOperation, estimateUsageFromEnv, getUsageActualConfig, saveUsageActualConfig, fetchActualUsage, getFleetVersions, listTrafficCorrections, saveTrafficCorrection, getFinanceSummary, getTurnstileConfig, getTurnstileSecret, saveTurnstileConfig, getAgentReportInterval, setAgentReportInterval, getMeta, getRetentionHours, updateRetentionConfig, RETENTION_MIN_HOURS, RETENTION_MAX_HOURS, listProbeHistoryDeadLetters, replayProbeHistoryDeadLetter, drainProbeHistoryDeadLetters, previewNezhaMigration, importNezhaMigration, previewKomariMigration, importKomariMigration, previewNodeGetMigration, importNodeGetMigration, getStorageUsage } from './admin.js';
+import { listTargets, createTarget, updateTarget, bulkUpdateTargets, reorderTargets, deleteTarget, getAgentTargets, submitAgentResults, probeNow, archiveDay, ensureV6Schema, shouldEnsureSchemaForRequest, syncEnvTargets, archiveYesterdayOncePerLocalDay, getPingTargets, submitAgentPings, getAgentPings, getAgentPingsBatch, createPingTarget, updatePingTarget, deletePingTarget, updatePingConfig, getAgentProxyTargets, getStats, cleanupVolatileHistory, getPublicSettings, getPublicAppearanceScript, updatePublicSettings, getAgentUpdatePolicy, getAgentInstallCommand, getAgentInstallScript, getLatencyHealth, listLatencyAgents, createLatencyAgent, updateLatencyAgent, deleteLatencyAgent, getLatencyAgentInstallCommand, getLatencyAgentInstallScript, getLatencyAgentUpdatePolicy, getLatencyAgentTargets, submitLatencyAgentResults, getPublicLatency, createAgentTask, listAgentTasks, claimAgentTask, completeAgentTask, cancelAgentTask, agentTaskCancelStatus, getGeoIpSettings, updateGeoIpSettings, getAgentRuntimeConfig, submitAgentLocation, exportBackup, previewBackup, restoreBackup, cleanupDebugLogs, debugClientIp, debugSummary, listDebugLogs, recordDebugLog, shouldLogDebugOperation, allowDebugLogWrite, estimateUsageFromEnv, getUsageActualConfig, saveUsageActualConfig, fetchActualUsage, getFleetVersions, listTrafficCorrections, saveTrafficCorrection, getFinanceSummary, getTurnstileConfig, getTurnstileSecret, saveTurnstileConfig, getAgentReportInterval, setAgentReportInterval, getMeta, getRetentionHours, updateRetentionConfig, RETENTION_MIN_HOURS, RETENTION_MAX_HOURS, listProbeHistoryDeadLetters, replayProbeHistoryDeadLetter, drainProbeHistoryDeadLetters, previewNezhaMigration, importNezhaMigration, previewKomariMigration, importKomariMigration, previewNodeGetMigration, importNodeGetMigration, getStorageUsage } from './admin.js';
 import { createUsageSummaryAccess, getDebugLogSummary, getUsageSummaryAccessStatus, revokeUsageSummaryAccess, usageSummaryBearerToken, validateUsageSummaryAccess } from './admin.js';
 import { enrichCfContext } from './probe.js';
 import { rateLimitByIp, rateLimitGlobal, rateLimitD1 } from './ratelimit.js';
@@ -20,6 +20,7 @@ import { encryptionKeyStatus, migrateEncryptionMaterials } from './encryption-ma
 import { createNodeQualityBrokerImages } from './nq-image-host.js';
 import { agentMetricsStreamInstance } from './telemetry-buffer.js';
 import { deploymentWarnings } from './deployment-warnings.js';
+import { hiddenPublicTargetResponse } from './public-target-visibility.js';
 
 function deny(retryAfter = null) {
   const headers = retryAfter == null ? null : { 'retry-after': String(Math.max(1, Math.ceil(Number(retryAfter) || 1))) };
@@ -215,35 +216,59 @@ async function dispatchStatic(env, url, request, ctx) {
     return stub.fetch(forwarded);
   }
 
-  if (path === '/' || path === '/api/health') {
-    return json({
-      ok: true,
-      name: env.PUBLIC_SITE_NAME || 'NIE-SLA',
-      version: VERSION,
-      time: new Date().toISOString(),
-      deployment_warnings: deploymentWarnings(env),
-    }, 200, env);
+  if (path === '/') {
+    return json({ ok: true, name: env.PUBLIC_SITE_NAME || 'NIE-SLA', version: VERSION, time: new Date().toISOString() }, 200, env);
+  }
+  if (path === '/api/health') {
+    const body = { ok: true, name: env.PUBLIC_SITE_NAME || 'NIE-SLA', version: VERSION, time: new Date().toISOString() };
+    // Deployment diagnostics are only for an authenticated administrator; the
+    // anonymous health probe stays generic and reveals no missing-secret state.
+    if (url.searchParams.get('diagnostics') === '1') {
+      await withAdmin(request, env);
+      body.deployment_warnings = deploymentWarnings(env);
+    }
+    return json(body, 200, env);
   }
 
 
   if (path === '/api/colo-echo' && m === 'GET') { return json({ ok: true, colo: request.cf?.colo || null, city: request.cf?.city || null, country: request.cf?.country || null, ts: Date.now() }, 200, env); }
   if (path === '/api/status' && m === 'GET') { return getStatusCached(request, env, url, ctx); }
-  if (path === '/api/checks' && m === 'GET') { return getChecksCached(request, env, url, ctx); }
+  if (path === '/api/checks' && m === 'GET') { if (!await allowPublicChecksRequest(request, env)) return deny(60); return getChecksCached(request, env, url, ctx); }
   if (path === '/api/appearance-script.js' && m === 'GET') {
     await ensureV6Schema(env);
     return new Response(`${await getPublicAppearanceScript(env)}\n`, { status: 200, headers: { 'cache-control': 'no-store', 'content-type': 'application/javascript; charset=utf-8', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' } });
   }
-  if (path === '/api/agent/metrics' && m === 'GET') { return getAgentMetricsCached(request, env, url, ctx); }
-  if (path === '/api/agent/pings' && m === 'GET') { return json(await getAgentPings(env, url), 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }); }
+  if (path === '/api/agent/metrics' && m === 'GET') { if (!await allowPublicMetricsRequest(request, env)) return deny(60); return getAgentMetricsCached(request, env, url, ctx); }
+  if (path === '/api/agent/pings' && m === 'GET') {
+    if (!await allowPublicPingsRequest(request, env)) return deny(60);
+    const payload = await getAgentPings(env, url);
+    if (payload?.notFound) return hiddenPublicTargetResponse(env);
+    return json(payload, 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' });
+  }
   if (path === '/api/latency' && m === 'GET') { if (!await allowPublicLatencyRequest(request, env)) return deny(60); await ensureV6Schema(env); return getPublicLatencyCached(env, url, ctx); }
   if ((path === '/api/v1' || path === '/api/v1/manifest') && m === 'GET') { return withDeveloperApiHeaders(json(getDeveloperApiManifest(request, env, VERSION), 200, env, { 'cache-control': 'public, max-age=300' }), request, env); }
   if (path === '/api/v1/status' && m === 'GET') { return withDeveloperApiHeaders(await getStatusCached(request, env, developerApiUrl(url, '/api/status'), ctx), request, env); }
-  if (path === '/api/v1/checks' && m === 'GET') { return withDeveloperApiHeaders(await getChecksCached(request, env, developerApiUrl(url, '/api/checks'), ctx), request, env); }
-  if (path === '/api/v1/metrics' && m === 'GET') { return withDeveloperApiHeaders(await getAgentMetricsCached(request, env, developerApiUrl(url, '/api/agent/metrics'), ctx), request, env); }
-  if (path === '/api/v1/pings' && m === 'GET') { return withDeveloperApiHeaders(json(await getAgentPings(env, developerApiUrl(url, '/api/agent/pings')), 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }), request, env); }
+  if (path === '/api/v1/checks' && m === 'GET') { if (!await allowPublicChecksRequest(request, env)) return withDeveloperApiHeaders(deny(60), request, env); return withDeveloperApiHeaders(await getChecksCached(request, env, developerApiUrl(url, '/api/checks'), ctx), request, env); }
+  if (path === '/api/v1/metrics' && m === 'GET') { if (!await allowPublicMetricsRequest(request, env)) return withDeveloperApiHeaders(deny(60), request, env); return withDeveloperApiHeaders(await getAgentMetricsCached(request, env, developerApiUrl(url, '/api/agent/metrics'), ctx), request, env); }
+  if (path === '/api/v1/pings' && m === 'GET') {
+    if (!await allowPublicPingsRequest(request, env)) return withDeveloperApiHeaders(deny(60), request, env);
+    const payload = await getAgentPings(env, developerApiUrl(url, '/api/agent/pings'));
+    if (payload?.notFound) return withDeveloperApiHeaders(hiddenPublicTargetResponse(env), request, env);
+    return withDeveloperApiHeaders(json(payload, 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }), request, env);
+  }
   if (path === '/api/v1/latency' && m === 'GET') { if (!await allowPublicLatencyRequest(request, env)) return withDeveloperApiHeaders(deny(60), request, env); await ensureV6Schema(env); return withDeveloperApiHeaders(await getPublicLatencyCached(env, developerApiUrl(url, '/api/latency'), ctx), request, env); }
-  if (path === '/api/agent/pings/batch' && m === 'GET') { if (!await allowPublicPingsBatchRequest(request, env)) return deny(); return json(await getAgentPingsBatch(env, url, ctx), 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }); }
-  if (path === '/api/v1/pings/batch' && m === 'GET') { if (!await allowPublicPingsBatchRequest(request, env)) return withDeveloperApiHeaders(deny(), request, env); return withDeveloperApiHeaders(json(await getAgentPingsBatch(env, developerApiUrl(url, '/api/agent/pings/batch'), ctx), 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }), request, env); }
+  if (path === '/api/agent/pings/batch' && m === 'GET') {
+    if (!await allowPublicPingsBatchRequest(request, env)) return deny();
+    const payload = await getAgentPingsBatch(env, url, ctx);
+    if (payload?.notFound) return hiddenPublicTargetResponse(env);
+    return json(payload, 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' });
+  }
+  if (path === '/api/v1/pings/batch' && m === 'GET') {
+    if (!await allowPublicPingsBatchRequest(request, env)) return withDeveloperApiHeaders(deny(), request, env);
+    const payload = await getAgentPingsBatch(env, developerApiUrl(url, '/api/agent/pings/batch'), ctx);
+    if (payload?.notFound) return withDeveloperApiHeaders(hiddenPublicTargetResponse(env), request, env);
+    return withDeveloperApiHeaders(json(payload, 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }), request, env);
+  }
   if (path === '/api/themes' && m === 'GET') { return json(await getPublicTheme(env), 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' }); }
   if (path === '/api/nq/image-broker' && m === 'POST') {
     try {
@@ -356,13 +381,11 @@ async function dispatchStatic(env, url, request, ctx) {
   }
 
 
-  const hasBearer = /^bearer\s+\S+/i.test(request.headers.get('authorization') || '');
   if (!isAgentApiPath(path) && path !== '/api/debug/usage-summary') {
-    if (!hasBearer) {
-      if (!await rateLimitByIp(request, env, 30, 60, { bestEffort: true })) return deny();
-    } else if (!await rateLimitByIp(request, env, 60, 60, { durable: true })) {
-      return deny();
-    }
+    // Never pick the durable D1 write branch from an unvalidated request
+    // header: a forged Authorization: Bearer value used to force one
+    // rate_limits INSERT per anonymous request.
+    if (!await rateLimitByIp(request, env, 30, 60, { bestEffort: true })) return deny();
   }
 
   if (path === '/api/agent/install-script' && m === 'GET') {
@@ -381,10 +404,10 @@ async function dispatchStatic(env, url, request, ctx) {
     return json(await getAgentTargets(env, url), 200, env, { 'cache-control': 'no-store' });
   }
   if (path === '/api/agent/results' && m === 'POST') {
-    requireProbeAgent(request, env);
-    const body = await safeJson(request);
+    const identity = await requireAgentResultIdentity(request, env);
     if (!await rateLimitByIp(request, env, 120, 60, { bestEffort: true })) return deny();
-    return json(await submitAgentResults(request, env, body), 200, env, { 'cache-control': 'no-store' });
+    const body = await safeJson(request);
+    return json(await submitAgentResults(request, env, body, identity), 200, env, { 'cache-control': 'no-store' });
   }
   if (path === '/api/agent/metrics' && m === 'POST') return submitAgentMetrics(request, env);
   if (path === '/api/agent/update-policy' && m === 'GET') { const agentId = url.searchParams.get('agent_id') || ''; await requireAgentForId(request, env, agentId); if (!await rateLimitByIp(request, env, 120, 60, { bestEffort: true })) return deny(); return json(await getAgentUpdatePolicy(env, request), 200, env, { 'cache-control': 'no-store' }); }
@@ -516,7 +539,13 @@ async function dispatchStatic(env, url, request, ctx) {
     if (result?.count) await clearStatusCaches(url, env, ctx);
     return json(result, 200, env);
   }
-  if (path === '/api/archive' && m === 'POST') { await withAdmin(request, env); return json(await archiveDay(env, (await safeJson(request))?.day || archiveYesterdayLocal(env)), 200, env); }
+  if (path === '/api/archive' && m === 'POST') {
+    await withAdmin(request, env);
+    const body = await safeJson(request).catch(() => ({}));
+    const day = body?.day ? String(body.day) : archiveYesterdayLocal(env);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return json({ ok: false, error: 'day 必须是 YYYY-MM-DD' }, 400, env);
+    return json(await archiveDay(env, day), 200, env);
+  }
   if (path === '/api/ping-targets' && m === 'POST') { await withAdmin(request, env); return json(await createPingTarget(request, env), 201, env); }
   if (path === '/api/ping-targets' && m === 'GET') { await withAdmin(request, env); return json(await getPingTargets(env, { enabledOnly: false }), 200, env); }
   if (path === '/api/ping-config' && m === 'PATCH') { await withAdmin(request, env); await ensureV6Schema(env); return json(await updatePingConfig(request, env), 200, env, { 'cache-control': 'no-store' }); }
@@ -616,6 +645,26 @@ async function allowPublicLatencyRequest(request, env) {
     && await rateLimitGlobal(request, env, 600, 60, options);
 }
 
+async function allowPublicHistoryRequest(request, env, prefix, ipLimit, globalLimit) {
+  const options = env?.DB
+    ? { durable: true, keyPrefix: prefix }
+    : { bestEffort: true, keyPrefix: prefix };
+  return await rateLimitByIp(request, env, ipLimit, 60, options)
+    && await rateLimitGlobal(request, env, globalLimit, 60, options);
+}
+
+// Public history reads can trigger DO/R2 scans. Their durable per-IP and
+// global buckets run before cache validation or any history layer is touched.
+async function allowPublicChecksRequest(request, env) {
+  return await allowPublicHistoryRequest(request, env, 'checks-public', 30, 300);
+}
+async function allowPublicMetricsRequest(request, env) {
+  return await allowPublicHistoryRequest(request, env, 'metrics-public', 120, 1200);
+}
+async function allowPublicPingsRequest(request, env) {
+  return await allowPublicHistoryRequest(request, env, 'pings-public', 60, 600);
+}
+
 // The batch ping endpoint fans out to up to 50 agents of D1/R2 history in one
 // anonymous request, so its limits are durable (per-IP and global) whenever D1
 // is available instead of the per-isolate in-memory fallback.
@@ -645,7 +694,8 @@ function debugActorFor(url, request, env) {
 }
 
 async function maybeLogDebugOperation(request, env, url, path, method, status, ctx, failed = false) {
-  if (!shouldLogDebugOperation(path, method, failed)) return;
+  if (!shouldLogDebugOperation(path, method, failed, status)) return;
+  if (!allowDebugLogWrite(request, path, env)) return;
   const entry = {
     ip: debugClientIp(request),
     method,
@@ -695,6 +745,7 @@ async function clearStatusCaches(url, env, ctx = null) {
   // next request finds a fresh snapshot instead of paying the full rebuild
   // cost (and timing out the admin dashboard under concurrency).
   const snapshotKey = String(env?.STATUS_SNAPSHOT_KEY || 'status/status.json').replace(/^\/+/, '');
+  try { await bumpStatusSnapshotGeneration(env); } catch (_) {}
   try { await env?.ARCHIVE?.delete?.(snapshotKey); } catch (_) {}
   if (ctx?.waitUntil) {
     try { ctx.waitUntil(writeStatusSnapshot(env, { force: true }).catch(() => {})); } catch (_) {}

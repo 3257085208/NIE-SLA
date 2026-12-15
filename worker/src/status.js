@@ -1,6 +1,5 @@
 import { clamp, nowSec, parseBoolean, sanitizeAgentId, agentStatusFields, dayFromSec, dateAddLocal, timezoneOffsetMin, timezoneLabel, publicMaskIps, publicHidePorts, publicHost, publicUrl, publicError, publicCheckPoint, publicCachePrivacyVersion, statusCacheKey, sanitizePublicStatusPayload, parseExpectedStatus, cleanExternalCell, REGION_LABELS, DEFAULT_STATUS_DAYS, STATUS_SNAPSHOT_SCHEMA, LEGACY_STATUS_SNAPSHOT_SCHEMA } from './utils.js';
 import { json } from './auth.js';
-import { validateAdminSession } from './totp.js';
 import { readR2JsonResult, readR2State, getSummaryRowsFromState, getStatusSnapshotGeneratedAt, getAgentSeriesForTarget, dailyPointsFromChecks, verifyR2Json } from './storage.js';
 import { encodeJsonBody, decodeJsonBody, httpMetadataFor } from './r2-body.js';
 import { ensureV6Schema, syncEnvTargetsMaybe, getRecentIncidents, readCheckBuckets, getCheckBucketSummaries, buildSummaryFallbackOptions, getExchangeRates, convertPriceToCny, getMeta, getPublicSettings, getLatestExternalLatencyByTarget, normalizePublicProxyChecks, normalizePublicProxyTargets } from './admin.js';
@@ -10,18 +9,23 @@ import { mergeAgentAvailabilityRows } from './agent-availability.js';
 import { agentStateTimestamp, bufferedAgentStateEnabled, mergeAgentMetricRows } from './agent-state.js';
 import { readFleetLatestAgentStates } from './telemetry-buffer.js';
 import { readAgentLatestStatesR2 } from './metrics.js';
+import { isPublicTargetVisible, hiddenPublicTargetResponse } from './public-target-visibility.js';
 
 export async function getStatusCached(request, env, url, ctx = null) {
   const ttl = clamp(Number(env.STATUS_CACHE_TTL || 20), 0, 300);
-  const wantsFresh = url.searchParams.get('fresh') === '1' || url.searchParams.get('cache') === '0';
-  const adminRequest = wantsFresh ? await isAdminRequest(request, env) : false;
-  if (!ttl || (wantsFresh && adminRequest)) return getStatusFresh(env, url);
-  const cacheKey = statusCacheKey(url, env);
+  if (!ttl) return getStatusFresh(env, url);
+  // Public status has one canonical cache key per (days, lite) view.
+  // Anonymous callers cannot make the Worker perform an admin-session D1
+  // lookup or bypass the edge cache/snapshot by appending fresh=1/cache=0 or a
+  // forged x-admin-session header. Legitimate days/lite parameters are kept.
+  const cacheUrl = new URL(url.origin + url.pathname);
+  if (url.searchParams.has('days')) cacheUrl.searchParams.set('days', url.searchParams.get('days'));
+  if (url.searchParams.get('lite') === '1') cacheUrl.searchParams.set('lite', '1');
+  const cacheKey = statusCacheKey(cacheUrl, env);
   const cache = caches.default;
   const cached = await cache.match(cacheKey);
   if (cached) return withCacheState(cached, ttl, 'hit');
-  const canUseSnapshot = !wantsFresh || !adminRequest;
-  const res = canUseSnapshot ? (await getStatusSnapshot(env, url)) || await getStatusFresh(env, url) : await getStatusFresh(env, url);
+  const res = (await getStatusSnapshot(env, cacheUrl)) || await getStatusFresh(env, cacheUrl);
   const cachedRes = withCacheState(res, ttl, 'miss');
   if (cachedRes.ok) await putCachedResponse(cache, cacheKey, cachedRes, ctx, 'status');
   return cachedRes;
@@ -48,12 +52,6 @@ async function putCachedResponse(cache, cacheKey, response, ctx, label) {
     return;
   }
   await task;
-}
-
-async function isAdminRequest(request, env) {
-  const sessionId = String(request.headers.get('x-admin-session') || '').trim();
-  if (!sessionId) return false;
-  return Boolean((await validateAdminSession(env, sessionId)).valid);
 }
 
 export async function getStatusFresh(env, url) {
@@ -151,7 +149,7 @@ async function buildStatusPayload(env, url = null, options = {}) {
   const summaries = mergeSummaryRows(cachedHistoricalSummaries, r2SummaryRows, fallbackTargetIds.length
     ? await getCheckBucketSummaries(env, startDay, summaryFallbackOptions)
     : [])
-    .filter(summary => !noPublicTargetIds.has(String(summary.target_id)));
+    .filter(summary => activeTargetIds.has(String(summary.target_id)) && !noPublicTargetIds.has(String(summary.target_id)));
   const dayList = [];
   for (let i = days - 1; i >= 0; i--) dayList.push(dateAddLocal(env, -i));
   const maskIps = publicMaskIps(env);
@@ -321,6 +319,18 @@ function publicAgentSummary(row, traffic = null) {
     delete net.tx_bytes;
   }
   const vpsInfo = parseJsonSafe(row.vps_info);
+  // Even when PUBLIC_STATUS_AGENT_DETAILS=true, never publish host
+  // fingerprints (hostname, kernel build, device/mount names, process RSS or
+  // precise cumulative traffic). Hardware capacity/load/temperature remain.
+  delete vpsInfo.kernel;
+  delete vpsInfo.kernel_version;
+  delete vpsInfo.hostname;
+  if (Array.isArray(vpsInfo.disk_list)) {
+    vpsInfo.disk_list = vpsInfo.disk_list.map(entry => ({
+      total_gb: entry?.total_gb,
+      used_gb: entry?.used_gb,
+    }));
+  }
   const temperatureSensors = Array.isArray(vpsInfo?.temperature_sensors)
     ? vpsInfo.temperature_sensors.slice(0, 16).map(sensor => ({
         id: String(sensor?.id || '').slice(0, 64),
@@ -331,15 +341,10 @@ function publicAgentSummary(row, traffic = null) {
     : [];
   if (temperatureSensors.length) vpsInfo.temperature_sensors = temperatureSensors;
   else delete vpsInfo.temperature_sensors;
-  const agentProcessRaw = parseJsonSafe(row.agent_process);
-  const agentProcessRss = Number(agentProcessRaw.rss_bytes);
-  const agentProcess = Number.isFinite(agentProcessRss) && agentProcessRss >= 0
-    ? { rss_bytes: Math.round(agentProcessRss) }
-    : null;
   return {
     updated_at: row.updated_at || null,
     agent_version: row.agent_version || null,
-    hostname: row.hostname || null,
+    hostname: null,
     cpu_percent: Number(row.cpu_percent || 0) || 0,
     process_count: Number(row.process_count || 0) || 0,
     thread_count: Number(row.thread_count || row.process_count || 0) || 0,
@@ -357,9 +362,9 @@ function publicAgentSummary(row, traffic = null) {
     disk_temp_c: Number.isFinite(Number(vpsInfo?.disk_temp_c)) ? Number(vpsInfo.disk_temp_c) : null,
     chipset_temp_c: Number.isFinite(Number(vpsInfo?.chipset_temp_c)) ? Number(vpsInfo.chipset_temp_c) : null,
     temperature_sensors: temperatureSensors,
-    traffic,
+    traffic: null,
     proxy_checks: normalizePublicProxyChecks(parseJsonSafe(row.proxy_checks)),
-    agent_process: agentProcess,
+    agent_process: null,
   };
 }
 
@@ -575,6 +580,35 @@ export async function supplementAgentStatesFromR2(env, states, agentIds) {
   }
 }
 
+const STATUS_SNAPSHOT_GENERATION_KEY = 'status_snapshot_generation';
+
+async function readStatusSnapshotGeneration(env) {
+  if (!env?.DB) return null;
+  try {
+    const row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(STATUS_SNAPSHOT_GENERATION_KEY).first();
+    return row ? String(row.value ?? '') : '';
+  } catch (_) {
+    return null;
+  }
+}
+
+// Monotonic generation used to stop an older in-flight snapshot build from
+// overwriting a newer snapshot after an admin mutation. Exported so cache
+// invalidation bumps it before scheduling a fresh build.
+export async function bumpStatusSnapshotGeneration(env) {
+  if (!env?.DB) return null;
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const row = await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?)
+      ON CONFLICT(key) DO UPDATE SET value = CAST(app_meta.value AS INTEGER) + 1, updated_at = excluded.updated_at
+      RETURNING value`).bind(STATUS_SNAPSHOT_GENERATION_KEY, now).first();
+    if (row && row.value != null) return String(row.value);
+    return await readStatusSnapshotGeneration(env);
+  } catch (_) {
+    return null;
+  }
+}
+
 export async function writeStatusSnapshot(env, { force = false } = {}) {
   if (!env.ARCHIVE || !parseBoolean(env.STATUS_SNAPSHOT_TO_R2 ?? true, true)) return { ok: true, skipped: true, reason: 'disabled_or_missing_r2' };
   const every = clamp(Number(env.STATUS_SNAPSHOT_EVERY_SEC || 60), 30, 3600);
@@ -583,14 +617,29 @@ export async function writeStatusSnapshot(env, { force = false } = {}) {
   // Admin edits delete the snapshot; a forced rebuild lets the mutation path
   // prewarm it in the background so the next public request is fast again.
   if (!force && last && last > nowSec() - every) return { ok: true, skipped: true, reason: 'too_soon', last_write_at: last };
+  // Claim a generation before the expensive build. Any invalidation bumps the
+  // counter; this build then discards its result instead of resurrecting an
+  // old snapshot (including targets that were disabled/deleted meanwhile).
+  const generation = await bumpStatusSnapshotGeneration(env);
   const url = new URL('https://nie-sla.internal/api/status');
   url.searchParams.set('days', String(DEFAULT_STATUS_DAYS));
   const payload = await buildStatusPayload(env, url);
   payload.schema = STATUS_SNAPSHOT_SCHEMA;
   payload.generated_at = new Date().toISOString();
   payload.storage = { ...(payload.storage || {}), status_snapshot_in_r2: true, status_snapshot_key: key };
+  if (generation != null) {
+    const current = await readStatusSnapshotGeneration(env);
+    if (current !== generation) return { ok: true, skipped: true, reason: 'stale_generation' };
+  }
   const { body, bytes, encoding } = await encodeJsonBody(payload);
   const result = await env.ARCHIVE.put(key, body, { httpMetadata: httpMetadataFor(encoding), customMetadata: { schema: STATUS_SNAPSHOT_SCHEMA, generated_at: payload.generated_at } });
+  if (generation != null) {
+    const currentAfter = await readStatusSnapshotGeneration(env);
+    if (currentAfter !== generation) {
+      try { await env.ARCHIVE.delete(key); } catch (_) {}
+      return { ok: true, skipped: true, reason: 'stale_generation_after_write' };
+    }
+  }
   const verify = typeof env.ARCHIVE.head === 'function' ? await env.ARCHIVE.head(key) : null;
   if (typeof env.ARCHIVE.head === 'function' && !verify) throw new Error(`R2 snapshot write did not persist (${key})`);
   if (verify && Number.isFinite(Number(verify.size)) && Number(verify.size) !== bytes) throw new Error(`R2 snapshot size mismatch (${key} expected ${bytes}, got ${verify.size})`);
@@ -612,6 +661,9 @@ export async function getChecksCached(request, env, url, ctx = null) {
   if (targetId) cacheUrl.searchParams.set('target_id', targetId);
   cacheUrl.searchParams.set('limit', String(requestedLimit));
   cacheUrl.searchParams.set('hours', String(requestedHours));
+  if (targetId && !await isPublicTargetVisible(env, targetId)) {
+    return hiddenPublicTargetResponse(env);
+  }
   const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
   const cache = caches.default;
   const cached = await cache.match(cacheKey);
@@ -630,6 +682,7 @@ async function getChecks(env, url) {
   const limit = clamp(Number(url.searchParams.get('limit') || defaultLimit), 1, maxLimit);
   const hours = clamp(Number(url.searchParams.get('hours') || env.CHECKS_WINDOW_HOURS || 72), 1, 24 * 30);
   if (!id) return json({ ok: false, error: '必须提供 target_id' }, 400, env);
+  if (!await isPublicTargetVisible(env, id)) return hiddenPublicTargetResponse(env);
   const days = Math.ceil(hours / 24);
   const since = nowSec() - hours * 3600;
   const allPoints = await readCheckBuckets(env, id, days);

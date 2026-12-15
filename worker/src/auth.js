@@ -12,7 +12,24 @@ export function requireProbeAgent(request, env) {
   const token = bearerToken(request);
   if (!configured) throw new ApiError(503, '外部探测接口尚未配置专用 Token');
   if (!token || !constantTimeEqual(token, configured)) throw new ApiError(401, '未授权');
-  return { type: 'probe' };
+  return { type: 'probe', agent_id: sanitizeAgentId(env.PROBE_AGENT_ID || env.DEFAULT_AGENT_ID || 'external-agent') };
+}
+
+// Result submission accepts either a deployment-level probe token bound to the
+// configured PROBE_AGENT_ID (DEFAULT_AGENT_ID / external-agent fallback) or a
+// per-Agent scoped credential. The identity always comes from the credential,
+// never solely from the request body's agent_id.
+export async function requireAgentResultIdentity(request, env) {
+  const configured = String(env.PROBE_AGENT_TOKEN || env.AGENT_TOKEN || '').trim();
+  const token = bearerToken(request);
+  if (!token) throw new ApiError(401, '未授权');
+  if (configured && constantTimeEqual(token, configured)) {
+    return { type: 'probe', agent_id: sanitizeAgentId(env.PROBE_AGENT_ID || env.DEFAULT_AGENT_ID || 'external-agent') };
+  }
+  if (!env?.DB) throw new ApiError(401, '未授权');
+  const credential = await findEnabledAgentCredential(env, token);
+  if (credential) return { type: 'scoped', agent_id: sanitizeAgentId(credential.agent_id) };
+  try { return await requireAnyAgent(request, env); } catch (_) { throw new ApiError(401, '未授权'); }
 }
 
 export async function requireAgentForId(request, env, agentId) {
@@ -261,10 +278,33 @@ export async function safeJson(request, maxBytes = 256_000) {
 }
 
 export function json(data, status = 200, env = null, extraHeaders = null) {
-  return new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store, max-age=0', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'access-control-allow-origin': resolveCorsOrigin(env) || 'null', 'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS', 'access-control-allow-headers': 'content-type,authorization,x-admin-session,x-totp-code,x-theme-sha256,x-extension-filename,x-extension-sha256', 'access-control-max-age': '86400', ...(extraHeaders || {}) } });
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store, max-age=0',
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    'strict-transport-security': 'max-age=31536000; includeSubDomains',
+  };
+  const origin = resolveCorsOrigin(env);
+  // A literal ACAO "null" matches sandboxed iframes. When no explicit origin
+  // allowlist is configured, omit CORS headers instead.
+  if (origin) {
+    headers['access-control-allow-origin'] = origin;
+    headers['access-control-allow-methods'] = 'GET,POST,PATCH,DELETE,OPTIONS';
+    headers['access-control-allow-headers'] = 'content-type,authorization,x-admin-session,x-totp-code,x-theme-sha256,x-extension-filename,x-extension-sha256';
+    headers['access-control-max-age'] = '86400';
+  }
+  return new Response(JSON.stringify(data), { status, headers: { ...headers, ...(extraHeaders || {}) } });
 }
 
 export function corsPreflight(env) {
-  const origin = resolveCorsOrigin(env) || 'null';
-  return new Response(null, { status: 204, headers: { 'access-control-allow-origin': origin, 'access-control-allow-methods': 'GET,POST,PATCH,DELETE,OPTIONS', 'access-control-allow-headers': 'content-type,authorization,x-admin-session,x-totp-code,x-theme-sha256,x-extension-filename,x-extension-sha256', 'access-control-max-age': '86400' } });
+  const headers = {};
+  const origin = resolveCorsOrigin(env);
+  if (origin) {
+    headers['access-control-allow-origin'] = origin;
+    headers['access-control-allow-methods'] = 'GET,POST,PATCH,DELETE,OPTIONS';
+    headers['access-control-allow-headers'] = 'content-type,authorization,x-admin-session,x-totp-code,x-theme-sha256,x-extension-filename,x-extension-sha256';
+    headers['access-control-max-age'] = '86400';
+  }
+  return new Response(null, { status: 204, headers });
 }

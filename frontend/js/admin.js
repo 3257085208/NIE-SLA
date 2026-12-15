@@ -331,7 +331,7 @@ const {
   hasSession,
   saveSession,
 } = adminClient;
-const onboarding = createOnboarding({ apiPublic, nav, toast });
+const onboarding = createOnboarding({ apiPublic, api, nav, toast });
 let githubTicket = "";
 let appUpdateInfo = null;
 let turnstileEnabled = false;
@@ -760,6 +760,14 @@ async function uploadThemePackage(file) {
   if (!file.size || file.size > 8 * 1024 * 1024) {
     input.value = "";
     return toast("主题 ZIP 必须小于 8 MB", "err");
+  }
+  // SHA-256 only binds the bytes the browser read to the bytes the Worker
+  // stores; it is not an author signature or provenance proof. Require an
+  // explicit acknowledgement before accepting third-party executable assets.
+  const confirmed = confirm(`即将上传第三方主题包“${file.name}”。\n\n主题可能包含 CSS、HTML 与在沙箱中执行的 JavaScript；SHA-256 只用于校验文件完整性，不能证明作者或来源可信。请只安装你信任来源的主题。\n\n确认继续上传并校验？`);
+  if (!confirmed) {
+    input.value = "";
+    return;
   }
   button.disabled = true;
   button.textContent = "正在校验并上传...";
@@ -1320,9 +1328,11 @@ function betaTaskControlsHtml(target) {
 function showAgentTaskDiagnostic(target, task, loadError = "") {
   const resultText = task.result ? JSON.stringify(task.result, null, 2) : "";
   const imageUpload = task.action === "nodequality" ? task.result?.image_upload : null;
-  const imageUploadNotice = imageUpload && (!imageUpload.uploaded || imageUpload.errors?.length)
-    ? `<div class="task-detail-error">NQ 图片未完成生成：${escapeHtml(imageUpload.errors?.join("；") || (imageUpload.reason === "image_service_unavailable" ? "公益 NQ 图片服务暂时不可用，请稍后重试。" : "没有生成网络质量/回程路由图片。"))}</div>`
-    : "";
+  const imageUploadNotice = imageUpload && imageUpload.reason === "external_broker_disabled" && !imageUpload.uploaded
+    ? `<div class="hint">外部 NodeQuality 图片服务默认关闭，未生成网络/回程图片；如需生成请在部署中显式开启 NQ_EXTERNAL_BROKER_ENABLED。</div>`
+    : imageUpload && (!imageUpload.uploaded || imageUpload.errors?.length)
+      ? `<div class="task-detail-error">NQ 图片未完成生成：${escapeHtml(imageUpload.errors?.join("；") || (imageUpload.reason === "image_service_unavailable" ? "公益 NQ 图片服务暂时不可用，请稍后重试。" : "没有生成网络质量/回程路由图片。"))}</div>`
+      : "";
   const cancelling = task.status === "running" && Number(task.cancel_requested_at || 0) > 0;
   const statusLabel = {
     queued: "排队中",
@@ -3272,17 +3282,18 @@ async function downloadBackup() {
   }
 }
 
-function requestBackupPassword({ restore = false } = {}) {
+function requestBackupPassword({ restore = false, current = false } = {}) {
   return new Promise((resolve) => {
     const modal = byId("modal");
     let settled = false;
+    const isCurrent = Boolean(current);
     modal.className = "modal backup-password-modal";
     modal.innerHTML = `
-      <h3>${restore ? "解锁受保护备份" : "加密受保护备份"}</h3>
-      <p class="hint">${restore ? "输入导出时设置的备份密码，验证通过后才能预览并恢复敏感凭据。" : "设置至少 10 位密码，用于加密 Agent Token、TOTP 与通知凭据。此密码无法找回。"}</p>
-      <div class="f"><label for="backupPassword">备份密码</label><input id="backupPassword" type="password" minlength="10" autocomplete="${restore ? "current-password" : "new-password"}" spellcheck="false"></div>
+      <h3>${isCurrent ? "验证当前管理员身份" : restore ? "解锁受保护备份" : "加密受保护备份"}</h3>
+      <p class="hint">${isCurrent ? "该备份包含敏感配置或凭据。请输入当前管理员密码完成再验证；密码只用于本次确认，不会保存。" : restore ? "输入导出时设置的备份密码，验证通过后才能预览并恢复敏感凭据。" : "设置至少 10 位密码，用于加密 Agent Token、TOTP 与通知凭据。此密码无法找回。"}</p>
+      <div class="f"><label for="backupPassword">${isCurrent ? "当前管理员密码" : "备份密码"}</label><input id="backupPassword" type="password" minlength="${isCurrent ? 1 : 10}" autocomplete="${isCurrent || restore ? "current-password" : "new-password"}" spellcheck="false"></div>
       <div class="error" id="backupPasswordError" role="alert" hidden></div>
-      <div class="ma"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn btn-primary" id="confirmBackupPassword">${restore ? "解锁并预览" : "继续加密"}</button></div>`;
+      <div class="ma"><button type="button" class="btn" data-close>取消</button><button type="button" class="btn btn-primary" id="confirmBackupPassword">${isCurrent ? "确认恢复" : restore ? "解锁并预览" : "继续加密"}</button></div>`;
     const finish = (value) => {
       if (settled) return;
       settled = true;
@@ -3299,8 +3310,8 @@ function requestBackupPassword({ restore = false } = {}) {
       const input = byId("backupPassword");
       const error = byId("backupPasswordError");
       const value = input.value;
-      if (value.length < 10) {
-        error.textContent = "密码至少需要 10 位，尚未开始处理备份。";
+      if (isCurrent ? !value.trim() : value.length < 10) {
+        error.textContent = isCurrent ? "请输入当前管理员密码。" : "密码至少需要 10 位，尚未开始处理备份。";
         error.hidden = false;
         input.focus();
         return;
@@ -3337,7 +3348,20 @@ async function restoreBackupFile(event) {
       method: "POST",
       body: JSON.stringify({ backup, password }),
     });
-    const counts = preview.preview?.counts || {};
+    const previewData = preview.preview || {};
+    const overwriteLines = (Array.isArray(previewData.overwrites) ? previewData.overwrites : [])
+      .slice(0, 30)
+      .map(item => `- ${item.key}（${item.source}）`)
+      .join("\n");
+    let currentPassword = "";
+    let allowSensitiveRestore = false;
+    if (previewData.requires_explicit_approval) {
+      if (!confirm(`该备份包含会覆盖当前登录/更新/通知等敏感配置的项目，默认不会恢复：\n\n${overwriteLines || "- 备份含受保护数据"}\n\n继续并验证当前管理员密码才会恢复这些项目；取消则中止本次恢复。继续？`)) return;
+      currentPassword = await requestBackupPassword({ current: true });
+      if (!currentPassword) return;
+      allowSensitiveRestore = true;
+    }
+    const counts = previewData.counts || {};
     const tokenCount = Number(preview.preview?.sensitive_counts?.agent_tokens || 0);
     const legacyCredentialCount = Number(preview.preview?.sensitive_counts?.agent_credentials || 0);
     const secretWarning = backup.sensitive
@@ -3348,11 +3372,17 @@ async function restoreBackupFile(event) {
           : "\n\n此文件包含受密码保护的敏感配置，但没有 Agent Token。"
       : "\n\n此普通备份不含 Agent 凭据；恢复到新 D1 后，原 VPS Agent 无法自动重新认证。";
     if (!confirm(`将恢复 ${counts.targets || 0} 个目标、${counts.ping_targets || 0} 个 Ping 目标和 ${counts.latency_agents || 0} 个 Latency Agent。\n\n默认采用合并模式；恢复前会自动在 R2 创建快照。${secretWarning}\n\n继续？`)) return;
-    await api("/api/backup/restore", {
+    const restorePayload = { backup, password, mode: "merge", confirm: "RESTORE" };
+    if (allowSensitiveRestore) {
+      restorePayload.allow_sensitive_restore = true;
+      restorePayload.current_password = currentPassword;
+    }
+    const restored = await api("/api/backup/restore", {
       method: "POST",
-      body: JSON.stringify({ backup, password, mode: "merge", confirm: "RESTORE" }),
-    });
-    toast("备份恢复完成", "ok");
+      body: JSON.stringify(restorePayload),
+    }, 60000);
+    toast(restored?.sessions_revoked ? "备份恢复完成，请重新登录" : "备份恢复完成", "ok");
+    if (restored?.sessions_revoked) { location.reload(); return; }
     loadTargets();
   } catch (error) {
     toast(error.message, "err");
@@ -4122,11 +4152,11 @@ async function loadAccount() {
         ${formField("当前管理员账号", `<input id="accountCurrentUsername" value="${escapeHtml(currentUsername)}" readonly aria-readonly="true" autocomplete="off">`)}
         ${formField("新管理员账号", '<input id="accountUsername" name="nie-sla-new-admin-username" autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore data-lpignore="true" placeholder="留空则保持当前账号">')}
         ${formField("当前密码", '<input id="accountCurrentPassword" type="password" autocomplete="current-password">')}
-        ${formField("新密码", `<input id="accountNewPassword" type="password" minlength="${escapeHtml(account.password_min_length || 9)}" maxlength="256" pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{9,256}" autocomplete="new-password">`)}
-        ${formField("确认新密码", `<input id="accountConfirmPassword" type="password" minlength="${escapeHtml(account.password_min_length || 9)}" maxlength="256" pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{9,256}" autocomplete="new-password">`)}
+        ${formField("新密码", `<input id="accountNewPassword" type="password" minlength="${escapeHtml(account.password_min_length || 12)}" maxlength="256" pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{12,256}" autocomplete="new-password">`)}
+        ${formField("确认新密码", `<input id="accountConfirmPassword" type="password" minlength="${escapeHtml(account.password_min_length || 12)}" maxlength="256" pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*[0-9])(?=.*[^A-Za-z0-9]).{12,256}" autocomplete="new-password">`)}
         ${loginState.totp_enabled ? formField("TOTP 验证码", '<input id="accountTotp" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" required><p class="hint">当前已启用 TOTP，修改账号密码时必须填写当期 6 位验证码。</p>') : ""}
       </div>
-      <p class="hint">密码至少 9 位，且必须包含大写字母、小写字母、数字和特殊符号。当前来源：${escapeHtml(source)}。保存后其他设备会退出登录。</p>
+      <p class="hint">密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号。当前来源：${escapeHtml(source)}。保存后其他设备会退出登录。</p>
       <p class="account-save-status" id="accountSaveStatus" role="status" hidden></p>
       <button type="button" class="btn btn-primary btn-sm" id="saveAccount">更新账号密码</button>`;
     byId("saveAccount").onclick = saveAccount;
@@ -4161,9 +4191,9 @@ async function saveAccount() {
     accountSaveStatus("请完整填写当前密码和新密码", "err");
     return toast("请完整填写当前密码和新密码", "err");
   }
-  if (newPassword.length < 9 || newPassword.length > 256 || !/[a-z]/.test(newPassword) || !/[A-Z]/.test(newPassword) || !/[0-9]/.test(newPassword) || !/[^A-Za-z0-9]/.test(newPassword)) {
-    accountSaveStatus("密码至少 9 位，且必须包含大写字母、小写字母、数字和特殊符号", "err");
-    return toast("密码至少 9 位，且必须包含大写字母、小写字母、数字和特殊符号", "err");
+  if (newPassword.length < 12 || newPassword.length > 256 || !/[a-z]/.test(newPassword) || !/[A-Z]/.test(newPassword) || !/[0-9]/.test(newPassword) || !/[^A-Za-z0-9]/.test(newPassword)) {
+    accountSaveStatus("密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号", "err");
+    return toast("密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号", "err");
   }
   if (newPassword !== confirmPassword) {
     accountSaveStatus("两次输入的新密码不一致", "err");

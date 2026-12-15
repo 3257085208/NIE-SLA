@@ -127,22 +127,62 @@ function integerCount(value) {
 //  1. 登录与账号安全（/api/auth/*、/api/totp/*，成功与失败都记录）
 //  2. Agent 任务失败详情（/api/agent/tasks 的失败完成或错误）
 // 其余操作（Agent 轮询、配置读取、管理列表等）不再写 debug_logs。
-export function shouldLogDebugOperation(path, method, failed = false) {
+const AUTH_LOGGABLE_PATHS = /^\/api\/auth\/(?:config|login|account|github\/(?:start|callback|complete))$/;
+const TOTP_LOGGABLE_PATHS = /^\/api\/totp\/(?:setup|verify|disable)$/;
+
+export function shouldLogDebugOperation(path, method, failed = false, status = null) {
   if (path === '/api/debug/logs') return false;
-  if (path === '/api/auth/' || path.startsWith('/api/auth/')) {
-    // Public config discovery and OAuth start are GETs that anonymous scanners
-    // hammer; logging every success would let anyone inflate D1 writes. Keep
-    // all failures and all POST login/account actions.
-    if (failed === true) return true;
-    return String(method || 'GET').toUpperCase() === 'POST';
-  }
-  if (path.startsWith('/api/totp/')) return true;
-  if (failed !== true) return false;
   const upper = String(method || 'GET').toUpperCase();
+  if (path === '/api/auth/' || path.startsWith('/api/auth/')) {
+    // Only real auth routes may write logs: bots probing random
+    // /api/auth/<random> paths used to get one INSERT per 404.
+    if (!AUTH_LOGGABLE_PATHS.test(path)) return false;
+    // Public config discovery/OAuth GETs are logged only on failure; all POST
+    // login/account actions remain visible.
+    if (failed === true) return true;
+    return upper === 'POST';
+  }
+  if (path.startsWith('/api/totp/')) {
+    if (!TOTP_LOGGABLE_PATHS.test(path)) return false;
+    return upper === 'POST';
+  }
+  if (failed !== true) return false;
+  if (Number(status) === 404) return false;
   return path === '/api/agent/tasks' || path.startsWith('/api/agent/tasks/')
     ? DEBUG_ROUTES.some(route => route.match.test(path)
       && (!route.methods || route.methods.includes(upper)))
     : false;
+}
+
+// Per-isolate token bucket that caps how many debug_logs INSERTs one client
+// (or the whole isolate) can cause. Logging is best-effort diagnostics; when
+// the budget is exhausted the request continues normally without a write.
+const debugLogBuckets = new Map();
+export function allowDebugLogWrite(request, path, env = {}) {
+  const now = Date.now();
+  const windowMs = clamp(Number(env.DEBUG_LOG_WINDOW_SEC || 60), 10, 3600) * 1000;
+  const perClientLimit = clamp(Number(env.DEBUG_LOG_MAX_PER_CLIENT || 20), 1, 600);
+  const globalLimit = clamp(Number(env.DEBUG_LOG_MAX_GLOBAL || 300), 1, 5000);
+  const ip = debugClientIp(request);
+  const routeKey = String(path || '/').replace(/\/+/g, '/').slice(0, 80);
+  const keys = [`ip:${ip}:${routeKey}`, 'global:all'];
+  const limits = [perClientLimit, globalLimit];
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    let bucket = debugLogBuckets.get(key);
+    if (!bucket || now - bucket.start >= windowMs) {
+      bucket = { start: now, count: 0 };
+      debugLogBuckets.set(key, bucket);
+    }
+    if (bucket.count >= limits[i]) return false;
+    bucket.count += 1;
+  }
+  if (debugLogBuckets.size > 10000) {
+    for (const [key, value] of debugLogBuckets) {
+      if (now - value.start >= windowMs) debugLogBuckets.delete(key);
+    }
+  }
+  return true;
 }
 
 export function debugSummary(path, method) {
@@ -334,9 +374,21 @@ export async function cleanupDebugLogs(env, retentionDays = RETENTION_DAYS) {
       console.error('debug log cleanup failed:', String(error?.message || error));
       return { meta: { changes: 0 } };
     });
+  let trimmed = 0;
+  const maxRows = clamp(Number(env.DEBUG_LOG_MAX_ROWS || 5000), 100, 100000);
+  try {
+    const trim = await env.DB.prepare(`DELETE FROM debug_logs WHERE id IN (
+      SELECT id FROM debug_logs ORDER BY ts DESC, id DESC LIMIT -1 OFFSET ?
+    )`).bind(maxRows).run();
+    trimmed = Number(trim?.meta?.changes || 0);
+  } catch (error) {
+    console.error('debug log row cap failed:', String(error?.message || error));
+  }
   return {
     ok: true,
     deleted: Number(result?.meta?.changes || 0),
+    trimmed,
+    max_rows: maxRows,
     retention_days: days,
     cutoff,
   };

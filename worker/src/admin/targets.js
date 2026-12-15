@@ -1,7 +1,7 @@
 ﻿
-import { clamp, nowSec, sanitizeId, sanitizeAgentId, parseBoolean, normalizeTarget, parseExpectedStatus, REGION_LABELS, DEFAULT_TIMEOUT_MS, DEFAULT_INTERVAL_SEC, MIN_INTERVAL_SEC } from '../utils.js';
+import { clamp, nowSec, sanitizeId, sanitizeAgentId, parseBoolean, normalizeTarget, parseExpectedStatus, REGION_LABELS, DEFAULT_TIMEOUT_MS, DEFAULT_INTERVAL_SEC, MIN_INTERVAL_SEC, findTargetIdCollision } from '../utils.js';
 import { normalizeTrafficMode, normalizeTrafficQuotaGb, normalizeTrafficResetDay, summarizeTrafficWithPending, trafficSettingsFromTarget } from '../traffic.js';
-import { safeJson } from '../auth.js';
+import { ApiError, safeJson } from '../auth.js';
 import { readR2State, removeTargetFromR2State, deleteTargetR2Data } from '../storage.js';
 import { runTargetBatch } from '../probe.js';
 import { deleteAgentTelemetry, rebuildAgentTrafficPeriod } from '../metrics.js';
@@ -131,6 +131,8 @@ export async function createTarget(request, env) {
   const body = await safeJson(request);
   const customId = String(body?.id || '').trim();
   const id = customId ? sanitizeId(customId) : crypto.randomUUID();
+  const collision = await findTargetIdCollision(env, [id]);
+  if (collision) throw new ApiError(409, `目标 ID 与其他目标生成了相同的 Agent ID（${collision.existing} 与 ${id}），请先修改其中一个目标 ID`);
   const normalized = normalizeTarget(body);
   const now = nowSec();
   const expiresAt = normalizeExpiresAt(body?.expires_at, env) ?? null;

@@ -320,6 +320,43 @@ export function sanitizeAgentId(value) {
 // them on every scheduled run made D1 read the whole payload on each pass.
 export const TARGET_RUNTIME_COLUMNS = 'id, name, group_name, type, target_host, target_port, url, method, expected_status, timeout_ms, interval_sec, probe_region, enabled, no_public_ip, sort_order, created_at, updated_at, last_checked_at, next_probe_at, expires_at, price, currency, billing_cycle, tags, location, city, location_source, location_updated_at, provider, line_type, traffic_enabled, traffic_quota_gb, traffic_mode, traffic_reset_day, alert_enabled, alert_expiry_days, alert_traffic_remaining_percent, alert_traffic_remaining_gb, ipv4, ipv6, nq_updated_at, nq_unlock_updated_at, unlock_updated_at, backroute_updated_at';
 
+// Two different raw target IDs (for example "My VPS" and "my-vps") can map to
+// the same sanitized Agent ID. Enforce uniqueness at every write boundary, not
+// just when generating an install command, so credentials/tasks/history cannot
+// be routed to the wrong target.
+export async function findTargetIdCollision(env, candidateIds) {
+  const incoming = [...new Set((candidateIds || []).map(value => String(value || '').trim()).filter(Boolean))];
+  const byCanonical = new Map();
+  for (const id of incoming) {
+    const canonical = sanitizeAgentId(id);
+    if (!canonical) continue;
+    const previous = byCanonical.get(canonical);
+    if (previous && previous !== id) return { canonical, existing: previous, incoming: id };
+    byCanonical.set(canonical, id);
+  }
+  if (!byCanonical.size || !env?.DB) return null;
+  const rows = await env.DB.prepare(`SELECT id FROM targets`).all();
+  const incomingSet = new Set(incoming);
+  for (const row of rows.results || []) {
+    const existing = String(row?.id || '');
+    if (!existing || incomingSet.has(existing)) continue;
+    const canonical = sanitizeAgentId(existing);
+    if (byCanonical.has(canonical)) return { canonical, existing, incoming: byCanonical.get(canonical) };
+  }
+  return null;
+}
+
+// Returns a conflict only when two or more distinct target rows normalize to
+// the same Agent ID. Used by task claiming so a unique legacy canonical alias
+// remains usable while genuinely ambiguous deployments fail closed.
+export async function findAgentIdAmbiguity(env, agentIdValue) {
+  const canonical = sanitizeAgentId(agentIdValue);
+  if (!canonical || !env?.DB) return null;
+  const rows = await env.DB.prepare(`SELECT id FROM targets`).all();
+  const matches = [...new Set((rows.results || []).map(row => String(row?.id || '')).filter(id => id && sanitizeAgentId(id) === canonical))];
+  return matches.length > 1 ? { canonical, ids: matches } : null;
+}
+
 export async function findEnabledAgentTarget(env, agentIdValue) {
   const raw = String(agentIdValue || '').trim();
   const canonical = sanitizeAgentId(raw);
@@ -439,8 +476,11 @@ export function statusCacheKey(url, env) {
 }
 
 function maskIpLikeHost(host) {
-  const value = String(host || '').trim();
-  if (!value) return value;
+  const original = String(host || '').trim();
+  if (!original) return original;
+  let value = original;
+  const bracketed = /^\[[0-9a-f:.]+\]$/i.test(value);
+  if (bracketed) value = value.slice(1, -1);
   const ipv4 = value.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (ipv4) {
     const nums = ipv4.slice(1).map(Number);
@@ -448,10 +488,12 @@ function maskIpLikeHost(host) {
   }
   if (/^[0-9a-f:.]+$/i.test(value) && value.includes(':')) {
     const parts = value.split(':').filter(Boolean);
-    if (parts.length >= 2) return `${parts[0]}:${parts[1]}::**`;
-    if (parts.length === 1) return `${parts[0]}::**`;
+    let masked = value;
+    if (parts.length >= 2) masked = `${parts[0]}:${parts[1]}::**`;
+    else if (parts.length === 1) masked = `${parts[0]}::**`;
+    return bracketed ? `[${masked}]` : masked;
   }
-  return value;
+  return original;
 }
 
 export function publicHost(host, maskIps) {
@@ -464,11 +506,17 @@ export function publicUrl(value, env) {
   try {
     const u = new URL(raw);
     u.username = ''; u.password = ''; u.search = ''; u.hash = '';
-    if (publicHidePorts(env)) u.port = '';
-    if (publicMaskIps(env)) u.hostname = maskIpLikeHost(u.hostname);
-    if (parseBoolean(env?.PUBLIC_HIDE_URL_PATH ?? true, true)) return u.origin;
-    return u.toString().replace(/\/$/, '');
-  } catch (_) { return raw.replace(/[?#].*$/, ''); }
+    const hidePorts = publicHidePorts(env);
+    if (hidePorts) u.port = '';
+    // URL.hostname returns IPv6 in brackets; masking may produce a display
+    // placeholder that is not a valid URL host, so assemble the public origin
+    // string directly instead of assigning back to u.hostname (which silently
+    // fails and previously echoed the real address).
+    const hostname = publicMaskIps(env) ? maskIpLikeHost(u.hostname) : u.hostname;
+    const port = hidePorts || !u.port ? '' : `:${u.port}`;
+    const path = parseBoolean(env?.PUBLIC_HIDE_URL_PATH ?? true, true) ? '' : u.pathname;
+    return `${u.protocol}//${hostname}${port}${path}`.replace(/\/$/, '');
+  } catch (_) { return '[invalid-url]'; }
 }
 
 export function archiveUrl(value) {
@@ -530,9 +578,35 @@ export function sanitizePublicStatusPayload(payload, env) {
   return clean;
 }
 
+function sanitizePublicHardwareInfo(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const info = { ...value };
+  delete info.hostname;
+  delete info.kernel;
+  delete info.kernel_version;
+  if (Array.isArray(info.disk_list)) {
+    info.disk_list = info.disk_list.map(entry => ({ total_gb: entry?.total_gb, used_gb: entry?.used_gb }));
+  }
+  return info;
+}
+
 export function sanitizePublicAgentMetrics(metrics, env) {
   if (!metrics || typeof metrics !== 'object' || Array.isArray(metrics)) return metrics;
-  if (parseBoolean(env?.PUBLIC_STATUS_AGENT_DETAILS ?? false, false)) return metrics;
+  if (parseBoolean(env?.PUBLIC_STATUS_AGENT_DETAILS ?? false, false)) {
+    const clean = { ...metrics };
+    delete clean.hostname;
+    delete clean.agent_process;
+    delete clean.traffic;
+    delete clean.kernel;
+    delete clean.kernel_version;
+    if ('vps_info' in clean) clean.vps_info = sanitizePublicHardwareInfo(clean.vps_info);
+    if (clean.net && typeof clean.net === 'object' && !Array.isArray(clean.net)) {
+      const net = { ...clean.net };
+      for (const key of ['rx_raw', 'tx_raw', 'rx_bytes', 'tx_bytes']) delete net[key];
+      clean.net = net;
+    }
+    return clean;
+  }
   const clean = {
     schema: metrics.schema,
     agent_id: metrics.agent_id,
@@ -579,10 +653,10 @@ export function sanitizePublicTarget(row, env, maskIps = publicMaskIps(env), hid
   delete clean.unlock_data;
   delete clean.nq_unlock_data;
   delete clean.nq_unlock_updated_at;
+  if ('agent_metrics' in clean) clean.agent_metrics = sanitizePublicAgentMetrics(clean.agent_metrics, env);
   if (!parseBoolean(env?.PUBLIC_STATUS_AGENT_DETAILS ?? false, false)) {
     delete clean.agent_version;
     delete clean.machine_uptime_sec;
-    if ('agent_metrics' in clean) clean.agent_metrics = sanitizePublicAgentMetrics(clean.agent_metrics, env);
     for (const key of ['traffic_enabled', 'traffic_quota_gb', 'traffic_mode', 'traffic_reset_day', 'alert_traffic_remaining_percent', 'alert_traffic_remaining_gb']) delete clean[key];
   }
   clean.cf_colo = null; clean.start_colo = null; clean.recover_colo = null;

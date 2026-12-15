@@ -33,9 +33,16 @@ export function developerApiUrl(url, canonicalPath) {
 
 export function withDeveloperApiHeaders(response, request, env) {
   const headers = new Headers(response.headers);
-  headers.set('access-control-allow-origin', resolveDeveloperApiOrigin(request, env) || 'null');
-  headers.set('access-control-allow-methods', 'GET,OPTIONS');
-  headers.set('access-control-allow-headers', 'content-type');
+  const allowedOrigin = resolveDeveloperApiOrigin(request, env);
+  if (allowedOrigin) headers.set('access-control-allow-origin', allowedOrigin);
+  else headers.delete('access-control-allow-origin');
+  if (allowedOrigin) {
+    headers.set('access-control-allow-methods', 'GET,OPTIONS');
+    headers.set('access-control-allow-headers', 'content-type');
+  } else {
+    headers.delete('access-control-allow-methods');
+    headers.delete('access-control-allow-headers');
+  }
   headers.set('x-nie-sla-api-version', DEVELOPER_API_VERSION);
   headers.set('x-nstatus-api-version', DEVELOPER_API_VERSION);
   headers.append('vary', 'Origin');

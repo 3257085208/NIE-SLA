@@ -1,5 +1,5 @@
 import { ApiError, safeJson } from '../auth.js';
-import { cleanExternalCell, nowSec, sanitizeAgentId } from '../utils.js';
+import { cleanExternalCell, nowSec, sanitizeAgentId, findTargetIdCollision, findAgentIdAmbiguity } from '../utils.js';
 import { nodeQualityUnlockData, normalizeNodeQualityReport, normalizeNodeQualityReportUrl, sanitizeAnsiContent } from '../nodequality.js';
 import { uploadNodeQualityReportImages } from '../nq-image-host.js';
 import { bufferedAgentStateEnabled, newerAgentMetricRow } from '../agent-state.js';
@@ -70,10 +70,11 @@ async function resolveAgentTarget(env, agentIdValue) {
 }
 
 async function agentTaskIds(env, agentIdValue) {
-  const { target, canonical } = await resolveAgentTarget(env, agentIdValue);
-  const ids = canonical ? [canonical] : [];
-  if (target && ids.indexOf(target.id) < 0) ids.push(target.id);
-  return ids;
+  const { target } = await resolveAgentTarget(env, agentIdValue);
+  // Match only the concrete target row selected by resolveAgentTarget. Adding
+  // a canonical alias could match another target whose raw ID normalizes to
+  // the same value.
+  return target ? [String(target.id)] : [];
 }
 
 function inClause(values) {
@@ -131,6 +132,9 @@ async function createAgentTaskForAgent(env, agentId, action, options = null) {
   const { target, canonical } = await resolveAgentTarget(env, agentId);
   if (!target || target.type !== 'tcp' || Number(target.enabled || 0) !== 1) {
     throw new ApiError(404, 'Agent 对应的 VPS 不存在或已停用');
+  }
+  if (await findAgentIdAmbiguity(env, String(target.id))) {
+    throw new ApiError(409, '该目标的 Agent ID 与其他目标规范化冲突，请先修复目标 ID');
   }
   const runtime = await env.DB.prepare(`SELECT updated_at, capabilities FROM agent_metrics_state WHERE agent_id = ?`)
     .bind(canonical).first().catch(() => null);
@@ -197,6 +201,8 @@ export async function claimAgentTask(env, agentIdValue, allowedActionsValue = ''
   const rawAgentId = String(agentIdValue || '').trim();
   const agentId = sanitizeAgentId(rawAgentId);
   if (!agentId) throw new ApiError(400, '缺少 agent_id');
+  const collision = await findAgentIdAmbiguity(env, rawAgentId);
+  if (collision) throw new ApiError(409, '目标 ID 规范化冲突，请先修复后再领取任务');
   await touchAgentManagerContact(env, rawAgentId);
   const allowedActions = normalizeAllowedActions(allowedActionsValue);
   const taskIds = await agentTaskIds(env, rawAgentId);
@@ -261,6 +267,7 @@ export async function completeAgentTask(request, env, taskId, agentIdValue) {
   const agentId = sanitizeAgentId(agentIdValue || '');
   const row = await env.DB.prepare(`SELECT * FROM agent_tasks WHERE id = ?`).bind(taskId).first();
   if (!row || sanitizeAgentId(row.agent_id) !== agentId) throw new ApiError(404, '任务不存在');
+  if (await findAgentIdAmbiguity(env, String(row.agent_id))) throw new ApiError(409, '目标 ID 规范化冲突，请先修复目标任务归属');
   if (row.status !== 'running') throw new ApiError(409, '任务不在运行状态');
 
   const body = await safeJson(request, MAX_RESULT_BYTES);

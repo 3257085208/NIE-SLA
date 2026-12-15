@@ -1,7 +1,8 @@
 import { ApiError, safeJson } from '../auth.js';
 import { bytesToBase64, base64ToBytes, sanitizeAgentId } from '../utils.js';
 import { decryptScopedSecret, encryptScopedSecret, exportAgentTokens, restoreAgentTokens } from '../agent-credentials.js';
-import { decryptSecretValue, encryptSecretValue, ENCRYPTED_SECRET_PREFIX } from '../totp.js';
+import { decryptSecretValue, encryptSecretValue, ENCRYPTED_SECRET_PREFIX, revokeAllAdminSessions } from '../totp.js';
+import { verifyCurrentAdminPassword } from '../admin-auth.js';
 import { writeR2Json } from '../storage.js';
 import { getTurnstileSecret } from './settings.js';
 
@@ -62,6 +63,12 @@ const SENSITIVE_META_KEYS = new Set([
   ...NQ_ENCRYPTED_META_KEYS,
   ...RAW_SENSITIVE_META_KEYS,
 ]);
+// Portable keys that can alter the login/update supply chain or inject
+// same-origin HTML/JS. They are skipped unless the caller explicitly requests
+// privileged restore and re-authenticates with the current admin password.
+const PROTECTED_PORTABLE_META_KEYS = new Set(['admin_path', 'agent_public_base', 'frontend_appearance']);
+const MAX_RESTORE_TOTAL_ROWS = 20_000;
+const MAX_RESTORE_ROWS_PER_TABLE = 10_000;
 
 export async function exportBackup(request, env) {
   const body = request.method === 'POST' ? await safeJson(request, 32 * 1024).catch(() => ({})) : {};
@@ -100,6 +107,7 @@ export async function exportBackup(request, env) {
 export async function previewBackup(request) {
   const body = await safeJson(request, 2 * 1024 * 1024);
   const archive = normalizeArchive(body?.backup ?? body);
+  validateArchiveShape(archive);
   const sensitive = archive.sensitive ? await decryptJson(archive.sensitive, String(body?.password || '')) : null;
   return {
     ok: true,
@@ -110,10 +118,36 @@ export async function previewBackup(request) {
 export async function restoreBackup(request, env) {
   const body = await safeJson(request, 2 * 1024 * 1024);
   const archive = normalizeArchive(body?.backup);
+  validateArchiveShape(archive);
   const mode = body?.mode === 'replace' ? 'replace' : 'merge';
   if (body?.confirm !== 'RESTORE') throw new ApiError(400, '恢复前必须明确确认 RESTORE');
-  const sensitive = archive.sensitive ? await decryptJson(archive.sensitive, String(body?.password || '')) : null;
+  const portableRows = archive.portable?.app_meta || [];
+  const protectedKeysInBackup = portableRows
+    .map(row => String(row?.key || ''))
+    .filter(key => PROTECTED_PORTABLE_META_KEYS.has(key));
+  const explicitSensitive = body?.allow_sensitive_restore === true;
+  const sensitiveArchivePresent = Boolean(archive.sensitive);
+  const needsPrivilegedApproval = sensitiveArchivePresent || protectedKeysInBackup.length > 0;
+  // Replace mode wipes runtime tables and R2 history; privileged restores can
+  // replace admin credentials/tokens/update base/appearance. Both require the
+  // current administrator's password again, not just the existing session.
+  const passwordRecheckRequired = mode === 'replace' || (explicitSensitive && needsPrivilegedApproval);
+  if (passwordRecheckRequired) {
+    const confirmed = await verifyCurrentAdminPassword(env, String(body?.current_password || ''));
+    if (!confirmed) throw new ApiError(403, '恢复敏感配置或替换模式需要当前管理员密码确认');
+  }
+  const privilegedRestore = explicitSensitive && needsPrivilegedApproval;
+  let sensitive = null;
+  if (sensitiveArchivePresent && explicitSensitive) {
+    sensitive = await decryptJson(archive.sensitive, String(body?.password || ''));
+  }
   const recoverableSensitive = isRecoverableSensitive(sensitive);
+  const restorablePortableMeta = (rows) => (Array.isArray(rows) ? rows : []).filter((row) => {
+    const key = String(row?.key || '');
+    if (!isPortableMetaKey(key)) return false;
+    if (PROTECTED_PORTABLE_META_KEYS.has(key) && !privilegedRestore) return false;
+    return true;
+  });
   const before = await captureRestoreState(env);
   const snapshot = await createRestoreSnapshot(env, before);
   const restored = {};
@@ -121,7 +155,7 @@ export async function restoreBackup(request, env) {
   let turnstileWarning = null;
   try {
     if (mode === 'replace') {
-      const keys = (archive.portable?.app_meta || []).map(row => String(row.key || '')).filter(isPortableMetaKey);
+      const keys = restorablePortableMeta(portableRows).map(row => String(row.key || ''));
       await runD1Batches(env, [
         ...[...PORTABLE_TABLES].reverse().map(table => env.DB.prepare(`DELETE FROM ${table}`)),
         ...(sensitive ? SENSITIVE_TABLES.map(table => env.DB.prepare(`DELETE FROM ${table}`)) : []),
@@ -129,7 +163,7 @@ export async function restoreBackup(request, env) {
       ]);
     }
     for (const table of PORTABLE_TABLES) restored[table] = await restoreRows(env, table, archive.portable?.[table]);
-    restored.app_meta = await restoreRows(env, 'app_meta', (archive.portable?.app_meta || []).filter(row => isPortableMetaKey(row.key)));
+    restored.app_meta = await restoreRows(env, 'app_meta', restorablePortableMeta(portableRows));
     if (sensitive) {
       for (const table of SENSITIVE_TABLES) {
         const rows = recoverableSensitive && table === 'proxy_target_secrets'
@@ -146,6 +180,7 @@ export async function restoreBackup(request, env) {
     turnstileWarning = await reconcileRestoredTurnstile(env, before, sensitive);
     await rebuildCompatibilityTables(env);
     if (mode === 'replace') runtimeCleanup = await clearRuntimeState(env);
+    if (privilegedRestore || mode === 'replace') await revokeAllAdminSessions(env);
   } catch (error) {
     let rollbackError = null;
     try {
@@ -159,11 +194,21 @@ export async function restoreBackup(request, env) {
     }
     throw new ApiError(500, `恢复失败，原数据已自动回滚。${String(error?.message || error)}`);
   }
+  const skipped = {};
+  if (sensitiveArchivePresent && !explicitSensitive) {
+    skipped.sensitive = { reason: 'explicit_approval_required', message: '敏感凭据/配置默认不恢复；需 allow_sensitive_restore=true 且验证当前管理员密码' };
+  }
+  if (protectedKeysInBackup.length && !privilegedRestore) {
+    skipped.protected_meta_keys = protectedKeysInBackup;
+  }
   return {
     ok: true,
     mode,
     restored,
     restore_snapshot: snapshot,
+    ...(privilegedRestore ? { privileged_restore: true, sessions_revoked: true } : {}),
+    ...(mode === 'replace' ? { sessions_revoked: true } : {}),
+    ...(Object.keys(skipped).length ? { skipped } : {}),
     ...(turnstileWarning ? { warnings: [turnstileWarning] } : {}),
     ...(runtimeCleanup ? { runtime_cleanup: runtimeCleanup } : {}),
   };
@@ -295,18 +340,56 @@ function normalizeArchive(value) {
   return value;
 }
 
+function validateArchiveShape(archive) {
+  let totalRows = 0;
+  for (const table of [...PORTABLE_TABLES, 'app_meta']) {
+    const rows = archive.portable?.[table];
+    if (rows == null) continue;
+    if (!Array.isArray(rows)) throw new ApiError(400, `备份表 ${table} 格式无效`);
+    if (rows.length > MAX_RESTORE_ROWS_PER_TABLE) throw new ApiError(413, `备份表 ${table} 行数超过上限 ${MAX_RESTORE_ROWS_PER_TABLE}`);
+    totalRows += rows.length;
+    for (const row of rows) {
+      if (row == null || typeof row !== 'object' || Array.isArray(row)) throw new ApiError(400, `备份表 ${table} 包含无效行`);
+    }
+  }
+  if (totalRows > MAX_RESTORE_TOTAL_ROWS) throw new ApiError(413, `备份总行数超过上限 ${MAX_RESTORE_TOTAL_ROWS}`);
+  return { total_rows: totalRows };
+}
+
 function backupPreview(archive, sensitive) {
   const counts = {};
   for (const table of [...PORTABLE_TABLES, 'app_meta']) counts[table] = Array.isArray(archive.portable?.[table]) ? archive.portable[table].length : 0;
   const sensitiveCounts = {};
   if (sensitive) for (const table of [...SENSITIVE_TABLES, 'app_meta']) sensitiveCounts[table] = Array.isArray(sensitive?.[table]) ? sensitive[table].length : 0;
   if (sensitive) sensitiveCounts.agent_tokens = Array.isArray(sensitive?.agent_tokens) ? sensitive.agent_tokens.length : 0;
+  const protectedKeys = (archive.portable?.app_meta || [])
+    .map(row => String(row?.key || ''))
+    .filter(key => PROTECTED_PORTABLE_META_KEYS.has(key))
+    .sort();
+  const sensitiveKeys = (sensitive?.app_meta || [])
+    .map(row => String(row?.key || ''))
+    .filter(key => SENSITIVE_META_KEYS.has(key))
+    .sort();
+  const overwrites = [];
+  for (const key of protectedKeys) overwrites.push({ key, source: 'backup.portable.app_meta', action: 'requires_explicit_approval' });
+  for (const key of sensitiveKeys) overwrites.push({ key, source: 'backup.sensitive.app_meta', action: 'requires_explicit_approval' });
+  if (Array.isArray(sensitive?.agent_tokens) && sensitive.agent_tokens.length) {
+    overwrites.push({ key: 'agent_tokens', source: 'backup.sensitive.agent_tokens', count: sensitive.agent_tokens.length, action: 'requires_explicit_approval' });
+  }
+  for (const table of SENSITIVE_TABLES) {
+    const count = Array.isArray(sensitive?.[table]) ? sensitive[table].length : 0;
+    if (count) overwrites.push({ key: table, source: `backup.sensitive.${table}`, count, action: 'requires_explicit_approval' });
+  }
   return {
     schema: archive.schema,
     created_at: archive.created_at || null,
     counts,
     sensitive: Boolean(archive.sensitive),
     sensitive_counts: sensitiveCounts,
+    protected_meta_keys: protectedKeys,
+    sensitive_meta_keys: sensitiveKeys,
+    overwrites,
+    requires_explicit_approval: Boolean(archive.sensitive || protectedKeys.length || overwrites.length),
     agent_connections_preserved: Boolean(
       sensitive && ((sensitiveCounts.agent_tokens || 0) + (sensitiveCounts.agent_credentials || 0) > 0),
     ),

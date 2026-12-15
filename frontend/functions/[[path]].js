@@ -1,7 +1,17 @@
 const API_BASE_KEYS = ['NIE_SLA_API_BASE', 'NSTATUS_API_BASE', 'API_BASE', 'WORKER_URL'];
+// Legacy Pages deployments resolve the admin entry from Pages project env.
+// Keep this list in sync with worker/src/admin-path.js: the anonymous
+// /api/auth/config response never discloses the Worker/D1 admin path, and a
+// D1 override does not propagate to Pages.
+const ADMIN_PATH_KEYS = ['ADMIN_PATH', 'NIE_SLA_ADMIN_PATH'];
 const DEFAULT_ADMIN_PATH = '/admin';
 const ADMIN_HTML_PATH = '/admin.html';
 const ADMIN_CANDIDATE = /^\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}\/?$/;
+const RESERVED_ADMIN_SEGMENTS = new Set([
+  'api', 'assets', 'bin', 'cdn-cgi', 'functions', 'index', 'tests',
+  'cftz', 'version', 'js', 'themes', 'vendor', 'favicon', '404',
+  'release-build-id',
+]);
 
 function getApiBase(env) {
   for (const key of API_BASE_KEYS) {
@@ -9,6 +19,26 @@ function getApiBase(env) {
     if (value) return value;
   }
   return '';
+}
+
+// Normalize like the Worker: trim, collapse the leading slash, then reject
+// anything that is not a single safe segment or that would shadow a built-in
+// Pages route (api, assets, js, ...). Invalid values fail back to /admin.
+function normalizedAdminPath(value) {
+  const source = String(value ?? '').trim();
+  if (!source) return DEFAULT_ADMIN_PATH;
+  const segment = source.replace(/^\/+|\/+$/g, '');
+  const valid = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/.test(segment)
+    && !RESERVED_ADMIN_SEGMENTS.has(segment.toLowerCase());
+  return valid ? `/${segment}` : DEFAULT_ADMIN_PATH;
+}
+
+function getAdminPath(env) {
+  for (const key of ADMIN_PATH_KEYS) {
+    const value = String(env?.[key] ?? '').trim();
+    if (value) return normalizedAdminPath(value);
+  }
+  return DEFAULT_ADMIN_PATH;
 }
 
 // Every path that may resolve to the admin entry must fail closed. Falling
@@ -29,11 +59,6 @@ function failClosed(message) {
   });
 }
 
-function normalizedRemotePath(value) {
-  const path = String(value || '').trim();
-  return /^\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/.test(path) ? path : DEFAULT_ADMIN_PATH;
-}
-
 export async function onRequest(context) {
   const { request, env } = context;
   if (!['GET', 'HEAD'].includes(request.method)) return context.next();
@@ -47,19 +72,20 @@ export async function onRequest(context) {
 
   const apiBase = getApiBase(env);
   if (!apiBase) return failClosed('Pages admin router is missing NIE_SLA_API_BASE');
-  let config;
   try {
     const response = await fetch(`${apiBase}/api/auth/config`, {
       headers: { accept: 'application/json' },
       cf: { cacheTtl: 0 },
     });
     if (!response.ok) return failClosed(`Pages admin router could not read the auth config (HTTP ${response.status})`);
-    config = await response.json();
+    // Parsing only validates that the Worker is reachable and healthy. The
+    // response never carries the admin path and must not influence routing.
+    await response.json();
   } catch (_) {
     return failClosed('Pages admin router could not read the auth config');
   }
 
-  const adminPath = normalizedRemotePath(config?.admin_path);
+  const adminPath = getAdminPath(env);
   if (pathname === `${adminPath}/`) {
     url.pathname = adminPath;
     return Response.redirect(url.toString(), 308);

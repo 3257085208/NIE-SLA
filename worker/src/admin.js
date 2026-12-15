@@ -33,7 +33,7 @@ export { archiveDay, archiveYesterdayOncePerLocalDay, getRecentIncidents, getSta
 export { upsertLatestStatus, latestStatusToD1Enabled, writeIncidentEvent, touchActiveIncident, upsertTargetLastCheckedAt, upsertCheckBucket, readCheckBuckets, readCheckBucketDaySummary, getCheckBucketSummaries, checkBucketSummaryQueryPlan, buildSummaryFallbackOptions, applyProbeWriteBatch, writeProbeBucketsToD1, cleanupOldCheckBuckets, cleanupVolatileHistory, reconcileOpenIncidents } from './admin/check-buckets.js';
 
 
-export { cleanupDebugLogs, debugClientIp, debugSummary, getDebugLogSummary, listDebugLogs, recordDebugLog, sanitizeDebugLogEntry, shouldLogDebugOperation } from './admin/debug-logs.js';
+export { cleanupDebugLogs, debugClientIp, debugSummary, getDebugLogSummary, listDebugLogs, recordDebugLog, sanitizeDebugLogEntry, shouldLogDebugOperation, allowDebugLogWrite } from './admin/debug-logs.js';
 export { createUsageSummaryAccess, getUsageSummaryAccessStatus, revokeUsageSummaryAccess, usageSummaryBearerToken, validateUsageSummaryAccess } from './admin/usage-summary-access.js';
 
 

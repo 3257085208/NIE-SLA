@@ -28,9 +28,9 @@ const TOTP_TICKET_FAILURE_WINDOW_SEC = 300;
 const PASSWORD_ITERATIONS_DEFAULT = 50_000;
 const PASSWORD_ITERATIONS_MIN = 50_000;
 const PASSWORD_ITERATIONS_MAX = 1_000_000;
-const MIN_PASSWORD_LENGTH = 9;
+const MIN_PASSWORD_LENGTH = 12;
 const MAX_PASSWORD_LENGTH = 256;
-const PASSWORD_POLICY_MESSAGE = '密码至少 9 位，且必须包含大写字母、小写字母、数字和特殊符号';
+const PASSWORD_POLICY_MESSAGE = '密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号';
 
 export async function adminAuthConfig(env) {
   const credentials = await resolveAdminCredentials(env);
@@ -304,8 +304,10 @@ export async function finishGitHubOAuth(request, env) {
     return redirect(`${site}${adminPath}#github_ticket=${encodeURIComponent(ticket)}`, { 'set-cookie': clearOAuthCookie() });
   } catch (error) {
     const message = error instanceof ApiError ? error.message : 'GitHub 登录暂时不可用';
-    const adminPath = await getAdminPath(env);
-    return redirect(`${site}${adminPath}#github_error=${encodeURIComponent(message)}`, { 'set-cookie': clearOAuthCookie() });
+    // Error redirects happen before state/identity validation. Never resolve or
+    // include the hidden admin path here: an unauthenticated callback request
+    // used to disclose it via Location.
+    return redirect(`${site}/#github_error=${encodeURIComponent(message)}`, { 'set-cookie': clearOAuthCookie() });
   }
 }
 
@@ -372,6 +374,14 @@ function envAdminUsername(env) {
 
 function envAdminPassword(env) {
   return String(env.ADMIN_PASSWORD || env.ADMIN_TOKEN || '');
+}
+
+// Used by high-risk operations (sensitive backup restore, replace-mode wipe)
+// to re-authenticate the current administrator even though the session is valid.
+export async function verifyCurrentAdminPassword(env, password) {
+  const credentials = await resolveAdminCredentials(env);
+  if (!credentials) return false;
+  return verifyPassword(String(password || ''), credentials);
 }
 
 async function resolveAdminCredentials(env) {

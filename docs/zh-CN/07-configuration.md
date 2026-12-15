@@ -51,7 +51,7 @@
 | `PING_HISTORY_RETENTION_HOURS` | `6` | D1 Ping 临时历史 |
 | `AGENT_CREDENTIAL_TOUCH_SEC` | `21600` | 每节点 Token 最近使用时间的最小写入间隔 |
 | `TRAFFIC_PERSIST_INTERVAL_SEC` | `1800` | 流量周期行最大落盘间隔；页面合并未落盘差值 |
-| `ADMIN_PASSWORD_ITERATIONS` | `50000` | 管理员密码 PBKDF2 迭代次数（50000-1000000，可选）。免费版保持默认以适配 10ms CPU 预算；付费版可提高，旧哈希会在下次成功登录时自动升级 |
+| `ADMIN_PASSWORD_ITERATIONS` | `50000` | 管理员密码 PBKDF2 迭代次数（50000-1000000，可选）。免费版保持默认以适配 10ms CPU 预算；付费版建议提高到 `600000`，旧哈希会在下次成功登录时自动升级 |
 
 `TELEMETRY_BUFFER` Durable Object 绑定属于默认架构必需项。它不改变 Agent 的 5 分钟上传间隔；当前小时直接从缓冲读取，结束后按小时写入 R2。删除绑定会回退到兼容的逐上报 R2 写入，但不再适合 100 台免费额度预算。
 
@@ -84,6 +84,7 @@
 | `NQ_IMGBED_CHANNEL_NAME` | 仅官方服务可选 | 多同类渠道时的固定渠道名 |
 | `NQ_IMGBED_ENCRYPTION_KEY` | 仅旧部署兼容 | 解密旧版 D1 图床 Token 的专用密钥 |
 | `NQ_PUBLIC_BROKER_ENABLED` | 仅官方服务 | 只在维护者生产 Worker 开启公益上传端点，普通部署不要设置 |
+| `NQ_EXTERNAL_BROKER_ENABLED` | 普通部署可选，默认关闭 | 仅非官方实例：显式设为 `true` 或 `1` 才把脱敏后的 `network`/`route` 文本提交到公益 NQ 图片 Broker；不设置或为其他值时不上传任何报告文本 |
 
 写入与查看：
 
@@ -94,7 +95,7 @@ npx wrangler secret put INTERNAL_CRON_SECRET
 npx wrangler secret list
 ```
 
-`NQ_IMGBED_*` 只在设置 `NQ_PUBLIC_BROKER_ENABLED=true` 的官方 Worker 生效。普通部署的 NQ 图片链路固定在代码中，不能通过变量、图床地址或 Token 覆盖，也看不到共享 Token。
+`NQ_IMGBED_*` 只在设置 `NQ_PUBLIC_BROKER_ENABLED=true` 的官方 Worker 生效。普通部署的 NQ 图片链路固定在代码中，不能通过变量、图床地址或 Token 覆盖，也看不到共享 Token。普通部署默认关闭外部 Broker 上传，报告仅以文本保存和展示；只有显式设置 `NQ_EXTERNAL_BROKER_ENABLED=true`（或 `1`）时，才会把有界的 `network`/`route` 文本按公开页面同等级别清理控制序列并脱敏 IP 后提交到该固定公益 Broker，且不携带任何 Token。`NQ_PUBLIC_BROKER_ENABLED` 只控制公益接收端点是否开放，不控制非官方实例是否上传。
 
 ## 认证与告警 vars
 
@@ -111,6 +112,8 @@ npx wrangler secret list
 | `ALERT_EMAIL_REPLY_TO` | 空 | 可选 Reply-To |
 
 GitHub 登录必须同时配置 Client ID、Client Secret 与非空白名单，否则按钮不显示。授权完成后按 `PUBLIC_SITE_ORIGIN` 返回管理页。
+
+> 旧版 Pages + Worker 部署（`frontend/functions/`）：后台入口只读取 Pages 项目自己的环境变量，优先 `ADMIN_PATH`，未设置时接受别名 `NIE_SLA_ADMIN_PATH`，未设置或非法值回退 `/admin`。在 Worker 后台写入 D1 的 `admin_path` 覆盖不会同步到 Pages；修改后需同步更新 Pages 环境变量并重新部署，或迁移到单 Worker 部署。匿名 `/api/auth/config` 不返回后台路径。
 
 ## Agent 环境变量
 

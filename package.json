@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "node scripts/prepare-one-click.mjs",
-    "test": "node tests/public-repo-safety.test.mjs && node tests/one-click-build.test.mjs && node tests/app-update.test.mjs && node tests/deployment-update-sim.test.mjs",
+    "test": "node tests/public-repo-safety.test.mjs && node tests/workflow-action-pins.test.mjs && node tests/one-click-build.test.mjs && node tests/app-update.test.mjs && node tests/deployment-update-sim.test.mjs",
     "test:update": "node scripts/test-application.mjs",
     "predeploy": "npm run build",
     "deploy": "wrangler deploy",
@@ -36,7 +36,7 @@
       "PROBE_HISTORY": { "description": "缓冲探针历史并批量归档的 Durable Object；Cloudflare 会自动配置，无需填写。" },
       "STATUS_STREAM": { "description": "推送公开状态实时更新的 Durable Object；Cloudflare 会自动配置，无需填写。" },
       "ADMIN_USERNAME": { "description": "必填：后台管理员账号，使用 3-64 位字母、数字或 . _ @ -。" },
-      "ADMIN_PASSWORD": { "description": "必填：至少 9 位，并同时包含大写字母、小写字母、数字和特殊符号；请勿与其他服务复用。" },
+      "ADMIN_PASSWORD": { "description": "必填：至少 12 位，并同时包含大写字母、小写字母、数字和特殊符号；请勿与其他服务复用。" },
       "ADMIN_PATH": { "description": "必填：后台入口路径，使用 3-64 位字母、数字、连字符或下划线，例如 /console-7f3a。" },
       "TOTP_ENCRYPTION_KEY": { "description": "必填：独立长期加密密钥，至少 32 位随机字符；不要与管理员密码相同，后续修改密码时保持不变。" }
     }

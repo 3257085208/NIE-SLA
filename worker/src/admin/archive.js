@@ -32,6 +32,9 @@ export async function archiveYesterdayOncePerLocalDay(env) {
 
 export async function archiveDay(env, day) {
   if (!env.ARCHIVE) return { ok: false, error: 'R2 binding ARCHIVE is missing' };
+  const normalizedDay = String(day ?? '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalizedDay)) return { ok: false, error: 'day 必须是 YYYY-MM-DD' };
+  day = normalizedDay;
   const targetRows = await env.DB.prepare(`SELECT * FROM targets WHERE enabled = 1 ORDER BY group_name, name`).all();
   const summaries = [];
   for (const target of targetRows.results || []) {

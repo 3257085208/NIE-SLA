@@ -460,34 +460,95 @@ assert.deepEqual(normalizeLatencySample('external-a', { checked_at: 240, latency
 console.log('SLA summary helpers ok');
 
 const previousFetch = globalThis.fetch;
+const realAuthConfig = { ok: true, password_enabled: true, github_enabled: false };
 globalThis.fetch = async (url) => {
   assert.match(String(url), /\/api\/auth\/config$/);
-  return Response.json({ ok: true, admin_path: '/console-7f3a' });
+  return Response.json(realAuthConfig);
+};
+const pagesAssets = {
+  fetch: async request => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === '/admin.html') return new Response(null, { status: 307, headers: { location: '/admin' } });
+    return new Response(pathname);
+  },
 };
 const pagesEnv = {
   NSTATUS_API_BASE: 'https://api.example',
-  ASSETS: {
-    fetch: async request => {
-      const pathname = new URL(request.url).pathname;
-      if (pathname === '/admin.html') return new Response(null, { status: 307, headers: { location: '/admin' } });
-      return new Response(pathname);
-    },
-  },
+  ADMIN_PATH: '/console-7f3a',
+  ASSETS: pagesAssets,
 };
-const routePage = pathname => routeAdminPage({
+const routePage = (pathname, env = pagesEnv) => routeAdminPage({
   request: new Request(`https://status.example${pathname}`),
-  env: pagesEnv,
+  env,
   next: async request => new Response(request ? new URL(request.url).pathname : 'next'),
 });
+
+// Real /api/auth/config response shape (no admin_path): Pages resolves the
+// custom admin entry from its own ADMIN_PATH env instead of the Worker config.
 const customAdminPage = await routePage('/console-7f3a');
 assert.equal(customAdminPage.status, 200);
 assert.equal(await customAdminPage.text(), '/admin');
 assert.equal(customAdminPage.headers.get('location'), null);
-assert.equal((await routePage('/console-7f3a/')).status, 308);
-assert.equal((await routePage('/admin')).status, 404);
+assert.equal(customAdminPage.headers.get('cache-control'), 'no-store');
+assert.equal(customAdminPage.headers.get('x-frame-options'), 'DENY');
+assert.equal(customAdminPage.headers.get('x-content-type-options'), 'nosniff');
+const trailingAdminPage = await routePage('/console-7f3a/');
+assert.equal(trailingAdminPage.status, 308);
+assert.equal(trailingAdminPage.headers.get('location'), 'https://status.example/console-7f3a');
+assert.equal((await routePage('/admin')).status, 404, 'default /admin must be hidden when Pages ADMIN_PATH is custom');
 assert.equal((await routePage('/admin/')).status, 404);
 assert.equal((await routePage('/admin.html')).status, 404);
 assert.equal(await (await routePage('/unrelated')).text(), 'next');
+
+// Without Pages ADMIN_PATH the router keeps the /admin fallback.
+const defaultPagesEnv = { NSTATUS_API_BASE: 'https://api.example', ASSETS: pagesAssets };
+const defaultAdminPage = await routePage('/admin', defaultPagesEnv);
+assert.equal(defaultAdminPage.status, 200);
+assert.equal(await defaultAdminPage.text(), '/admin');
+assert.equal((await routePage('/admin/', defaultPagesEnv)).status, 308);
+assert.equal(await (await routePage('/admin.html', defaultPagesEnv)).text(), 'next', 'default deployment keeps passing /admin.html to Pages redirects');
+
+// The Pages-specific alias works when ADMIN_PATH is unset and is normalized.
+const aliasEnv = {
+  NSTATUS_API_BASE: 'https://api.example',
+  NIE_SLA_ADMIN_PATH: ' ops-panel/ ',
+  ASSETS: pagesAssets,
+};
+const aliasAdminPage = await routePage('/ops-panel', aliasEnv);
+assert.equal(aliasAdminPage.status, 200);
+assert.equal(await aliasAdminPage.text(), '/admin');
+assert.equal((await routePage('/ops-panel/', aliasEnv)).headers.get('location'), 'https://status.example/ops-panel');
+assert.equal((await routePage('/admin', aliasEnv)).status, 404);
+
+// ADMIN_PATH wins over the alias when both are configured.
+const bothPathsEnv = { ...aliasEnv, ADMIN_PATH: '/primary-panel' };
+assert.equal(await (await routePage('/primary-panel', bothPathsEnv)).text(), '/admin');
+assert.equal(await (await routePage('/ops-panel', bothPathsEnv)).text(), 'next');
+assert.equal((await routePage('/admin', bothPathsEnv)).status, 404);
+
+// Unsafe, reserved, or malformed values fall back to /admin instead of
+// hijacking static routes or the API proxy.
+for (const badPath of ['   ', '/api', 'assets/', '/js', '/favicon', '/a', '/bad.path', 'two/segments', 'https://evil.example/x']) {
+  const badEnv = { ...defaultPagesEnv, ADMIN_PATH: badPath };
+  const fallback = await routePage('/admin', badEnv);
+  assert.equal(fallback.status, 200, `ADMIN_PATH ${JSON.stringify(badPath)} must fall back to /admin`);
+  assert.equal(await fallback.text(), '/admin');
+  assert.equal(await (await routePage('/api', badEnv)).text(), 'next', 'reserved routes must never resolve to admin');
+}
+const badAliasEnv = { ...defaultPagesEnv, ADMIN_PATH: '', NIE_SLA_ADMIN_PATH: '/api' };
+assert.equal(await (await routePage('/admin', badAliasEnv)).text(), '/admin');
+assert.equal(await (await routePage('/api', badAliasEnv)).text(), 'next');
+
+// Even a config response carrying admin_path must not move or reveal the
+// Pages admin entry: the anonymous config is not a routing instruction.
+globalThis.fetch = async () => Response.json({ ...realAuthConfig, admin_path: '/config-redirect' });
+const spoofedConfigPage = await routePage('/config-redirect');
+assert.equal(await spoofedConfigPage.text(), 'next', 'auth config must not redirect the Pages admin path');
+assert.equal(spoofedConfigPage.headers.get('location'), null);
+assert.equal(await (await routePage('/console-7f3a')).text(), '/admin');
+assert.equal((await routePage('/admin')).status, 404);
+assert.equal(await (await routePage('/admin', defaultPagesEnv)).text(), '/admin');
+assert.equal(await (await routePage('/config-redirect', defaultPagesEnv)).text(), 'next');
 
 // A missing or unreachable auth config must fail closed: falling through to
 // context.next() would serve the static default admin page even on deployments
@@ -512,7 +573,10 @@ assert.match(missingBaseBody.error, /NIE_SLA_API_BASE/, 'the failure must name t
 assert.equal(adminRouterNextCalls, 0, 'a candidate admin path must never be passed through');
 
 globalThis.fetch = async () => { throw new Error('network down'); };
-const unreachableConfigPage = await routeAdmin('/console-7f3a', { NIE_SLA_API_BASE: 'https://api.example' });
+const unreachableConfigPage = await routeAdmin('/console-7f3a', {
+  NIE_SLA_API_BASE: 'https://api.example',
+  ADMIN_PATH: '/console-7f3a',
+});
 assert.equal(unreachableConfigPage.status, 503, 'an unreachable auth config must fail closed');
 assert.equal((await unreachableConfigPage.json()).ok, false);
 assert.equal(adminRouterNextCalls, 0, 'a failed config read must never be passed through');
@@ -521,6 +585,15 @@ globalThis.fetch = async () => new Response('upstream error', { status: 500 });
 const badConfigPage = await routeAdmin('/admin.html', { NIE_SLA_API_BASE: 'https://api.example' });
 assert.equal(badConfigPage.status, 503, 'a non-OK auth config must fail closed');
 assert.equal((await badConfigPage.json()).ok, false);
+assert.equal(adminRouterNextCalls, 0);
+
+globalThis.fetch = async () => new Response('not json', { status: 200 });
+const malformedConfigPage = await routeAdmin('/console-7f3a', {
+  NIE_SLA_API_BASE: 'https://api.example',
+  ADMIN_PATH: '/console-7f3a',
+});
+assert.equal(malformedConfigPage.status, 503, 'a malformed auth config must fail closed');
+assert.equal((await malformedConfigPage.json()).ok, false);
 assert.equal(adminRouterNextCalls, 0);
 
 // Single-segment clean URLs are potential custom ADMIN_PATH values, so they fail

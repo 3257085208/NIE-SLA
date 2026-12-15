@@ -26,7 +26,6 @@ run_worker_first = [
   "!/*.sh",
   "!/cftz",
   "!/VERSION",
-  "!/release-build-id.txt",
   "!/_headers",
   "!/.DS_Store",
 ]
@@ -73,7 +72,7 @@ AGENT_METRICS_STATE_TO_D1 = "false"
 AGENT_PINGS_TO_D1 = "false"
 PROBE_LATEST_STATUS_TO_D1 = "false"
 RATE_LIMIT_D1 = "true"
-DEBUG_LOG_CLEANUP_OFF = "true"
+DEBUG_LOG_CLEANUP_OFF = "false"
 R2_S3_ACCOUNT_ID = "00000000000000000000000000000000"
 R2_S3_BUCKET = "nie-sla-archive"
 MISSED_WRITE_BACKFILL_MAX_BUCKETS = "6"

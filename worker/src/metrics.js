@@ -12,6 +12,7 @@ import { getAdaptiveReportInterval } from './adaptive-report.js';
 import { getRetentionHours } from './admin/retention.js';
 import { getTrafficCorrection } from './admin/traffic-corrections.js';
 import { normalizePublicProxyChecks } from './admin/proxy-targets.js';
+import { isPublicTargetVisible, hiddenPublicTargetResponse } from './public-target-visibility.js';
 
 const MAX_AGENT_SAMPLES_PER_REPORT = 910;
 const MAX_AGENT_PINGS_PER_REPORT = 5_000;
@@ -440,9 +441,7 @@ async function isKnownEnabledAgent(env, agentId, bufferedState) {
   if (cachedUntil) cache.delete(agentId);
   let known = false;
   try {
-    const row = bufferedState
-      ? await db.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? AND enabled = 1 LIMIT 1`).bind(agentId).first()
-      : await db.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? AND enabled = 1 UNION SELECT 1 AS ok FROM agent_metrics_state WHERE agent_id = ? LIMIT 1`).bind(agentId, agentId).first();
+    const row = await db.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? AND enabled = 1 AND COALESCE(no_public_ip, 0) = 0 LIMIT 1`).bind(agentId).first();
     known = Boolean(row?.ok);
   } catch (_) {
     known = false;
@@ -457,15 +456,6 @@ async function isKnownEnabledAgent(env, agentId, bufferedState) {
   }
   cache.set(agentId, Date.now() + UNKNOWN_AGENT_CACHE_TTL_MS);
   return false;
-}
-
-function unknownAgentResponse(env, agentId, hours, maxPoints) {
-  return json(
-    { ok: true, agent_id: agentId, latest: null, history: [], source: 'unknown-agent', hours, max_points: maxPoints },
-    200,
-    env,
-    { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' },
-  );
 }
 
 export async function getAgentMetrics(env, url, ctx = null) {
@@ -484,7 +474,7 @@ export async function getAgentMetrics(env, url, ctx = null) {
   // latest-only requests also instantiate the reader path and must not turn an
   // arbitrary ID into backend work.
   if (!await isKnownEnabledAgent(env, agentId, bufferedState)) {
-    return unknownAgentResponse(env, agentId, hours, maxPoints);
+    return hiddenPublicTargetResponse(env);
   }
 
   let latest = null;
@@ -570,6 +560,8 @@ async function metricsEnvWithRetention(env) {
 }
 
 export async function getAgentMetricsCached(request, env, url, ctx = null) {
+  const requestedAgentId = sanitizeAgentId(url.searchParams.get('agent_id') || env.DEFAULT_AGENT_ID || 'vps');
+  if (!await isPublicTargetVisible(env, requestedAgentId)) return hiddenPublicTargetResponse(env);
   if (!globalThis.caches?.default || request.method !== 'GET') return publicAgentMetricsResponse(env, url, ctx);
   const effectiveEnv = await metricsEnvWithRetention(env);
   const cacheUrl = normalizedMetricsCacheUrl(url, effectiveEnv);
@@ -956,6 +948,11 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
 
   if (row) {
     const crossedDay = Boolean(row.active_day && row.active_day !== today);
+    // A replayed/late report can carry an older, lower cumulative counter.
+    // Never move the baseline backwards: otherwise the next genuine report is
+    // counted from the lowered value and its bytes are double-counted.
+    const nextBaselineRx = hasTrafficBaseline(row.last_rx_bytes) ? Math.max(Math.floor(Number(row.last_rx_bytes)), Math.floor(rxRaw)) : Math.floor(rxRaw);
+    const nextBaselineTx = hasTrafficBaseline(row.last_tx_bytes) ? Math.max(Math.floor(Number(row.last_tx_bytes)), Math.floor(txRaw)) : Math.floor(txRaw);
     const statements = [];
     if (crossedDay) {
       const finalize = finalizeTrafficDayStatement(env, agentId, row, ts);
@@ -966,7 +963,7 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
       active_day = ?, day_rx_bytes = ?, day_tx_bytes = ?, updated_at = ?
       WHERE agent_id = ? AND month = ? AND active_day IS ? AND last_rx_bytes IS ? AND last_tx_bytes IS ?`)
       .bind(
-        deltaRx, deltaTx, Math.floor(rxRaw), Math.floor(txRaw), today,
+        deltaRx, deltaTx, nextBaselineRx, nextBaselineTx, today,
         crossedDay || !row.active_day ? deltaRx : Math.max(0, Number(row.day_rx_bytes || 0) || 0) + deltaRx,
         crossedDay || !row.active_day ? deltaTx : Math.max(0, Number(row.day_tx_bytes || 0) || 0) + deltaTx,
         ts, agentId, month,
@@ -990,12 +987,14 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
       if (finalize) statements.push(finalize);
     }
     const updatedAt = Math.max(ts, (Number(latest?.updated_at || 0) || 0) + (latest ? 1 : 0));
+    const nextBaselineRx = hasTrafficBaseline(latest?.last_rx_bytes) ? Math.max(Math.floor(Number(latest.last_rx_bytes)), Math.floor(rxRaw)) : Math.floor(rxRaw);
+    const nextBaselineTx = hasTrafficBaseline(latest?.last_tx_bytes) ? Math.max(Math.floor(Number(latest.last_tx_bytes)), Math.floor(txRaw)) : Math.floor(txRaw);
     statements.push(env.DB.prepare(`INSERT INTO agent_traffic_monthly
       (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .bind(
         agentId, month, Math.floor(daily.rx + carriedRx + deltaRx), Math.floor(daily.tx + carriedTx + deltaTx),
-        Math.floor(rxRaw), Math.floor(txRaw), today, activeRx, activeTx, updatedAt,
+        nextBaselineRx, nextBaselineTx, today, activeRx, activeTx, updatedAt,
       ));
     try {
       await env.DB.batch(statements);
@@ -1062,10 +1061,10 @@ async function loadAgentMetricsR2History(env, agentId, since, until, historyByTs
     const telemetry = await readR2Json(env, agentTelemetryHourKey(env, agentId, hour), null);
     const payload = telemetry?.metrics || await readR2Json(env, agentMetricsHourKey(env, agentId, hour), null);
     if (!telemetry) scheduleMetricPayloadUpgrade(env, agentId, hour, payload, ctx);
-    const points = metricPointsFromPayload(payload, fields);
-    for (const point of points) {
+    const rows = metricPointsFromPayload(payload, fields, (ts) => ts >= since && ts <= until && keepPoint(ts));
+    for (const point of rows) {
       const ts = Number(point?.ts || 0);
-      if (ts >= since && ts <= until && keepPoint(ts)) {
+      if (ts >= since && ts <= until) {
         historyByTs.set(ts, selectMetricFields(point, fields));
         localCount++;
       }
@@ -1464,21 +1463,32 @@ export function metricPointsToColumns(points, fields = null) {
   };
 }
 
-export function metricPointsFromPayload(payload, fields = null) {
+export function metricPointsFromPayload(payload, fields = null, accept = null) {
   if (!payload) return [];
-  if (payload.series && Array.isArray(payload.series.dt)) return metricColumnsToPoints(payload.series, fields);
-  return (Array.isArray(payload.points) ? payload.points : []).map(point => selectMetricFields(point, fields));
+  if (payload.series && Array.isArray(payload.series.dt)) return metricColumnsToPoints(payload.series, fields, accept);
+  const rows = Array.isArray(payload.points) ? payload.points : [];
+  const out = [];
+  for (const row of rows) {
+    const ts = Number(row?.ts || 0);
+    if (accept && !accept(ts)) continue;
+    out.push(selectMetricFields(row, fields));
+  }
+  return out;
 }
 
-function metricColumnsToPoints(series, fields = null) {
+function metricColumnsToPoints(series, fields = null, accept = null) {
   const values = series?.values || {};
   const usedFields = Array.isArray(fields) && fields.length
     ? fields
     : Array.isArray(series?.fields) ? series.fields : Object.keys(values);
   const temperatureSensors = Array.isArray(series?.temperature_sensors) ? series.temperature_sensors : [];
   const t0 = Number(series?.t0 || 0);
-  return (series?.dt || []).map((delta, index) => {
-    const point = { ts: t0 + Number(delta || 0) };
+  const out = [];
+  const dt = series?.dt || [];
+  for (let index = 0; index < dt.length; index += 1) {
+    const ts = t0 + Number(dt[index] || 0);
+    if (accept && !accept(ts)) continue;
+    const point = { ts };
     for (const field of usedFields) point[field] = Number(values?.[field]?.[index] || 0);
     const sensors = temperatureSensors.flatMap((sensor) => {
       const id = String(sensor?.id || '').trim().slice(0, 64);
@@ -1495,8 +1505,9 @@ function metricColumnsToPoints(series, fields = null) {
       }];
     });
     if (sensors.length) point.temperature_sensors = sensors;
-    return point;
-  });
+    out.push(point);
+  }
+  return out;
 }
 
 export function compactMetricPoints(points, maxPoints = 900) {
@@ -1632,33 +1643,73 @@ function pingKey(point) {
   return `${point.target_id}:${point.ts}`;
 }
 
-export async function loadAgentPingsR2History(env, agentId, since, until, out = [], ctx = null) {
-  if (!env.ARCHIVE) return { loaded: false, count: 0, pings: out };
+export async function loadAgentPingsR2History(env, agentId, since, until, out = [], ctx = null, options = {}) {
+  const maxPerTarget = Number(options?.maxPerTarget) > 0 ? Math.floor(Number(options.maxPerTarget)) : 0;
+  if (!env.ARCHIVE) return { loaded: false, count: 0, raw_count: 0, pings: out, stats: null };
   const id = sanitizeAgentId(agentId);
+  const spanSec = Math.max(1, Number(until) - Number(since));
+  const bucketSec = maxPerTarget > 0 ? Math.max(1, Math.ceil(spanSec / maxPerTarget)) : 0;
+  const buckets = new Map();
+  const rawStats = new Map();
+  let rawCount = 0;
+  const accept = (raw) => {
+    const normalized = normalizePingPoint(raw);
+    if (!normalized.target_id || normalized.ts < since || normalized.ts > until) return false;
+    rawCount += 1;
+    const stat = rawStats.get(normalized.target_id) || { target_id: normalized.target_id, total: 0, ok: 0 };
+    stat.total += 1;
+    stat.ok += Number(normalized.ok) === 1 ? 1 : 0;
+    rawStats.set(normalized.target_id, stat);
+    if (!bucketSec) { out.push(normalized); return true; }
+    // Aggregate while reading: dense windows never materialize or return one
+    // object per raw sample. The bucket keeps the success ratio and average
+    // latency so losses remain visible without returning tens of thousands of
+    // points to an anonymous caller.
+    const bucketKey = `${normalized.target_id}|${Math.floor((normalized.ts - since) / bucketSec)}`;
+    const bucket = buckets.get(bucketKey) || {
+      target_id: normalized.target_id, sumTs: 0, count: 0, okCount: 0,
+      latencySum: 0, latencyCount: 0,
+    };
+    bucket.sumTs += normalized.ts;
+    bucket.count += 1;
+    bucket.okCount += Number(normalized.ok) === 1 ? 1 : 0;
+    if (normalized.latency_ms != null) { bucket.latencySum += normalized.latency_ms; bucket.latencyCount += 1; }
+    buckets.set(bucketKey, bucket);
+    return true;
+  };
   await mapWithConcurrency(historyHours(since, until), 24, async (hour) => {
     let localCount = 0;
     const telemetry = await readR2Json(env, agentTelemetryHourKey(env, id, hour), null);
     const payload = telemetry?.pings || await readR2Json(env, agentPingsHourKey(env, id, hour), null);
     if (!telemetry) schedulePingPayloadUpgrade(env, id, hour, payload, ctx);
     for (const ping of pingPointsFromPayload(payload)) {
-      const normalized = normalizePingPoint(ping);
-      if (normalized.target_id && normalized.ts >= since && normalized.ts <= until) {
-        out.push(normalized);
-        localCount++;
-      }
+      const before = rawCount;
+      accept(ping);
+      if (rawCount > before) localCount++;
     }
     return localCount;
   });
   const buffered = await readBufferedAgentTelemetry(env, id, since, until).catch(() => ({ pings: [] }));
-  for (const ping of buffered.pings || []) {
-    const normalized = normalizePingPoint(ping);
-    if (normalized.target_id && normalized.ts >= since && normalized.ts <= until) out.push(normalized);
+  for (const ping of buffered.pings || []) accept(ping);
+  if (bucketSec) {
+    for (const bucket of buckets.values()) {
+      out.push({
+        target_id: bucket.target_id,
+        ts: Math.round(bucket.sumTs / bucket.count),
+        latency_ms: bucket.latencyCount ? Math.round(bucket.latencySum / bucket.latencyCount) : null,
+        ok: bucket.okCount === bucket.count ? 1 : 0,
+      });
+    }
   }
   const unique = new Map();
-  for (const ping of out) unique.set(pingKey(ping), ping);
+  for (const ping of out) unique.set(maxPerTarget > 0 ? `${ping.target_id}|${Math.floor((ping.ts - since) / Math.max(1, bucketSec))}` : pingKey(ping), ping);
   out.splice(0, out.length, ...[...unique.values()].sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id)));
-  const count = out.length;
-  return { loaded: count > 0, count, pings: out };
+  const stats = [...rawStats.values()].sort((a, b) => a.target_id.localeCompare(b.target_id)).map((item) => ({
+    ...item,
+    lost: item.total - item.ok,
+    loss_rate: item.total ? Number((((item.total - item.ok) / item.total) * 100).toFixed(4)) : null,
+  }));
+  return { loaded: rawCount > 0, count: out.length, raw_count: rawCount, pings: out, stats };
 }
 
 export function compactPingPointsByTarget(pings, maxPerTarget = 360) {

@@ -25,7 +25,7 @@ export function resetOnboarding() {
   } catch (_) {}
 }
 
-export function createOnboarding({ apiPublic, nav, toast, autoOpenDelayMs = 3_000 }) {
+export function createOnboarding({ apiPublic, api = null, nav, toast, autoOpenDelayMs = 3_000 }) {
   let step = "mode";
   let check = null;
   let verifying = false;
@@ -213,7 +213,7 @@ export function createOnboarding({ apiPublic, nav, toast, autoOpenDelayMs = 3_00
     render();
     try {
       const [health, status] = await Promise.all([
-        apiPublic("/api/health", 8000),
+        (api || apiPublic)("/api/health?diagnostics=1", 8000),
         apiPublic("/api/status?days=1&lite=1", 15000),
       ]);
       const fleet = Array.isArray(status?.targets) ? status.targets : [];

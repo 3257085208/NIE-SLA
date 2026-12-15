@@ -355,17 +355,40 @@ export class ProbeHistoryBuffer {
   }
 
   async replayDeadLetter(day, targetId = null) {
+    // Dead-letter replay is an R2 read-modify-write of the day archive, so it
+    // must serialize with alarm flushes (and other appends/replays) exactly
+    // like archive writes from the flush path do. Waiting on the shared lock
+    // is preferable to failing: once the in-flight writer finishes, the
+    // replay re-reads the freshly merged archive below.
+    return this.withWriteLock(() => this.replayDeadLetterLocked(day, targetId));
+  }
+
+  // Caller must already hold writeLock (either the public wrapper or a
+  // flush/drain path that owns the lock for its whole batch).
+  async replayDeadLetterLocked(day, targetId = null) {
     const scoped = this.isHub && targetId ? sanitizeId(targetId) : '';
     const key = this.isHub ? hubDeadLetterKey(scoped, day) : `${DEAD_LETTER_PREFIX}${day}`;
+    // Read the entry inside the lock so a replay that waited for another
+    // writer observes a dead-letter already removed by that writer and turns
+    // into a no-op instead of replaying the same points twice.
     const entry = await this.state.storage.get(key);
     if (!entry) return { ok: true, day, replayed: false, reason: 'not_found' };
     const points = Array.isArray(entry.points) ? entry.points : [];
+    // Keep the dead-letter until the merged archive write has been verified;
+    // a thrown merge leaves the source row untouched for a retry.
     await this.mergeArchiveDay(entry.target_id || scoped || '', day, points);
     await this.state.storage.delete(key);
     return { ok: true, day, replayed: true, points: points.length };
   }
 
   async drainDeadLetters(targetId = null, limit = 25) {
+    // Hold the write lock for the whole drain so listing, replaying and
+    // deleting each row is atomic with respect to alarm flushes.
+    return this.withWriteLock(() => this.drainDeadLettersLocked(targetId, limit));
+  }
+
+  // Caller must already hold writeLock.
+  async drainDeadLettersLocked(targetId = null, limit = 25) {
     const boundedLimit = clamp(Number(limit || 25), 1, 25);
     const scoped = this.isHub && targetId ? sanitizeId(targetId) : '';
     const rows = this.isHub
@@ -381,7 +404,7 @@ export class ProbeHistoryBuffer {
       const day = this.isHub ? parsed?.day : String(key).slice(DEAD_LETTER_PREFIX.length);
       if (!isDay(day)) continue;
       try {
-        const result = await this.replayDeadLetter(day, scoped || parsed?.targetId || null);
+        const result = await this.replayDeadLetterLocked(day, scoped || parsed?.targetId || null);
         if (result.replayed) drained.push(result);
       } catch (error) {
         failed.push({ day, error: '重放失败，原记录仍保留' });
@@ -480,7 +503,9 @@ export class ProbeHistoryBuffer {
       // Hub mode stores dead letters under a per-target prefix: drain across all
       // targets (targetId=null) with the per-alarm budget as the limit, and count
       // pending entries with the same prefix the hub actually writes.
-      const replay = await this.drainDeadLetters(null, 3);
+      // flushCompletedDays is invoked through withWriteLock; reuse the locked
+      // drain so the batch stays inside the same serialization section.
+      const replay = await this.drainDeadLettersLocked(null, 3);
       replayed = Array.isArray(replay?.drained) ? replay.drained.length : 0;
       const remaining = await this.state.storage.list({
         prefix: this.isHub ? HUB_DEAD_LETTER_PREFIX : DEAD_LETTER_PREFIX,

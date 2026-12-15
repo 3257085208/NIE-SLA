@@ -18,6 +18,16 @@ const CHANNEL_RETRY_BASE_SEC = 300;
 const CHANNEL_RETRY_MAX_SEC = 3600;
 const CHANNEL_RETRY_MAX_ATTEMPTS = 8;
 const PENDING_DELIVERIES_MAX = 100;
+const ALERT_RUN_LEASE_KEY = 'alerts:run:lease';
+const ALERT_RUN_LEASE_DEFAULT_SEC = 180;
+const ALERT_RUN_LEASE_MIN_SEC = 30;
+const ALERT_RUN_LEASE_MAX_SEC = 900;
+const ALERT_DELIVERY_STATE_CAS_ATTEMPTS = 4;
+// In-process single-flight guard keyed by DB binding. D1's conditional upsert
+// is the cross-isolate lease; this local guard also keeps simple test doubles
+// (and runtimes that cannot persist the lease row) from running concurrently
+// inside one isolate. Entries expire with the same bounded TTL.
+const localAlertRunLeases = new WeakMap();
 const DEFAULT_TELEGRAM_TEMPLATE = '{{title}}\n{{message}}\n\n{{site_name}} · {{time}}';
 const DEFAULT_EMAIL_SUBJECT_TEMPLATE = '{{site_name}} · {{title}}';
 const DEFAULT_EMAIL_TEMPLATE = '{{message}}\n\n站点：{{site_name}}\n时间：{{time}}';
@@ -188,6 +198,19 @@ export async function runAlertChecks(env, options = {}) {
   if (!settings.enabled && !options.force) return finishAlertRun(env, { ok: true, skipped: true, reason: 'disabled' });
   const channels = configuredAlertChannels(env, settings);
   if (!channels.length) return finishAlertRun(env, { ok: true, skipped: true, reason: 'channels_not_configured' });
+  // Single-flight: cron and the admin /api/alerts/check endpoint can race.
+  // The lease is bounded by a TTL so a crashed run cannot pin alert checks
+  // forever; an overlapping live run is skipped without sending anything.
+  const lease = await acquireAlertRunLease(env);
+  if (!lease) return { ok: true, skipped: true, reason: 'alert_run_in_progress' };
+  try {
+    return await runAlertChecksLocked(env, options, settings, channels, lease);
+  } finally {
+    await releaseAlertRunLease(env, lease);
+  }
+}
+
+async function runAlertChecksLocked(env, options, settings, channels, lease) {
   await ensureAlertStateTable(env);
 
   const [targetRows, metricRows, trafficRows, latestRows, stateRows, bufferedSnapshot] = await Promise.all([
@@ -270,17 +293,37 @@ export async function runAlertChecks(env, options = {}) {
   const retried = [];
   const errors = [];
   const channelStatus = {};
-  const batches = buildAlertBatches(messages);
   const channelCounts = {};
 
   // Per-channel delivery state: a failing channel backs off (and its payload is
   // queued for a later retry) without blocking healthy channels, and a healthy
   // channel never receives duplicates of an alert that is queued elsewhere.
-  const backoff = await readChannelBackoff(env);
-  const pendingDeliveries = await readPendingDeliveries(env);
-  const drain = await drainPendingDeliveries(env, settings, channels, pendingDeliveries, backoff, now);
+  // The state is persisted with compare-and-swap + operation replay so an
+  // overlapping/expired run cannot erase queue entries or backoff written by
+  // another run (previously these were last-write-wins JSON blobs).
+  const backoffRaw = await readMetaRawValue(env, CHANNEL_BACKOFF_KEY);
+  const pendingRaw = await readMetaRawValue(env, PENDING_DELIVERIES_KEY);
+  const backoff = parseChannelBackoff(backoffRaw);
+  const pendingDeliveries = parsePendingDeliveries(pendingRaw);
+  const backoffOps = [];
+  const pendingOps = [];
+  const deliveryContext = { lease, backoffOps, pendingOps };
+  const drain = await drainPendingDeliveries(env, settings, channels, pendingDeliveries, backoff, now, deliveryContext);
   errors.push(...drain.errors);
   let deliveryStateChanged = drain.changed;
+
+  // Claim alert-state transitions atomically before sending. Even if this
+  // run's lease expired mid-flight and a second run started, only the run
+  // whose conditional claim changes the row may emit the notification.
+  if (!lease.lost && !(await touchAlertRunLease(env, lease))) lease.lost = true;
+  const claimedMessages = [];
+  if (!lease.lost) {
+    for (const item of messages) {
+      const claimed = typeof item.claim === 'function' ? await item.claim() : true;
+      if (claimed) claimedMessages.push(item);
+    }
+  }
+  const batches = buildAlertBatches(claimedMessages);
 
   for (const batch of batches) {
     const results = [];
@@ -291,7 +334,7 @@ export async function runAlertChecks(env, options = {}) {
       if (state && Number(state.next_at || 0) > now) {
         const error = `渠道退避中，${formatDuration(Number(state.next_at) - now)}后重试`;
         results.push({ channel, ok: false, deferred: true, queued: true, error });
-        if (enqueuePendingDelivery(pendingDeliveries, pendingDeliveryEntry(channel, batch, title, targets, now, Number(state.next_at)))) {
+        if (enqueuePendingDelivery(pendingDeliveries, pendingDeliveryEntry(channel, batch, title, targets, now, Number(state.next_at)), pendingOps)) {
           deliveryStateChanged = true;
         }
         continue;
@@ -308,24 +351,24 @@ export async function runAlertChecks(env, options = {}) {
         channelCounts[channel] = (channelCounts[channel] || 0) + 1;
         if (backoff[channel]) {
           delete backoff[channel];
+          backoffOps.push({ type: 'delete', channel, at: now });
           deliveryStateChanged = true;
         }
         continue;
       }
-      recordChannelFailure(backoff, channel, result.error, now);
+      recordChannelFailure(backoff, channel, result.error, now, backoffOps);
       deliveryStateChanged = true;
-      if (enqueuePendingDelivery(pendingDeliveries, pendingDeliveryEntry(channel, batch, title, targets, now, backoff[channel].next_at))) {
+      if (enqueuePendingDelivery(pendingDeliveries, pendingDeliveryEntry(channel, batch, title, targets, now, backoff[channel].next_at), pendingOps)) {
         deliveryStateChanged = true;
       }
     }
     const delivered = results.some((result) => result.ok);
-    // The state machine must advance exactly once per batch; when nothing was
-    // delivered the queued retry owns delivery, so committing here prevents the
-    // every-minute regeneration storm.
+    // The alert state was already advanced by the atomic claim above. When
+    // nothing was delivered the queued retry owns delivery, so it is reported
+    // as retried instead of sent.
     const queuedAll = results.every((result) => result.ok || result.queued);
     if (delivered || queuedAll) {
       for (const item of batch.items) {
-        await item.commit();
         if (delivered) sent.push({ target_id: item.targetId, rule_key: item.ruleKey });
         else retried.push({ target_id: item.targetId, rule_key: item.ruleKey });
       }
@@ -345,14 +388,13 @@ export async function runAlertChecks(env, options = {}) {
       channelStatus[result.channel] = status;
     }
   }
-  if (deliveryStateChanged) {
-    await writeChannelBackoff(env, backoff);
-    await writePendingDeliveries(env, pendingDeliveries);
+  if (deliveryStateChanged || backoffOps.length || pendingOps.length) {
+    await persistAlertDeliveryOps(env, backoffOps, pendingOps);
   }
-  return finishAlertRun(env, {
+  const result = {
     ok: errors.length === 0,
     checked: (targetRows.results || []).length,
-    queued: messages.length,
+    queued: claimedMessages.length,
     sent: sent.length,
     retried: retried.length,
     cleared,
@@ -362,7 +404,9 @@ export async function runAlertChecks(env, options = {}) {
     channel_messages: channelCounts,
     channel_status: channelStatus,
     errors,
-  });
+  };
+  if (lease.lost) result.lease_lost = true;
+  return finishAlertRun(env, result);
 }
 
 function buildAlertBatches(messages, maxChars = 2400) {
@@ -420,7 +464,7 @@ async function collectProbeStaleAlert(env, settings, target, latest, now, messag
         targetId: target.id,
         ruleKey,
         text,
-        commit: () => markResolved(env, target.id, ruleKey, now),
+        claim: () => claimResolvedAlert(env, target.id, ruleKey, now),
       });
     } else {
       await markResolved(env, target.id, ruleKey, now);
@@ -458,7 +502,7 @@ async function collectProbeDownAlert(env, settings, target, latest, now, message
         targetId: target.id,
         ruleKey,
         text,
-        commit: () => markResolved(env, target.id, ruleKey, now),
+        claim: () => claimResolvedAlert(env, target.id, ruleKey, now),
       });
     } else {
       await markResolved(env, target.id, ruleKey, now);
@@ -506,7 +550,7 @@ async function collectOfflineAlert(env, settings, target, metric, heartbeatAt, n
         targetId: target.id,
         ruleKey,
         text,
-        commit: () => markResolved(env, target.id, ruleKey, now),
+        claim: () => claimResolvedAlert(env, target.id, ruleKey, now),
       });
     } else {
       await markResolved(env, target.id, ruleKey, now);
@@ -622,7 +666,7 @@ async function enqueueActiveAlert(env, settings, messages, maxMessages, targetId
     targetId,
     ruleKey,
     text,
-    commit: () => markActive(env, targetId, ruleKey, now, extra.value),
+    claim: () => claimActiveAlert(env, targetId, ruleKey, now, extra.value, repeatSec),
   });
 }
 
@@ -690,8 +734,15 @@ async function getAlertState(env, targetId, ruleKey) {
   }
 }
 
-async function markActive(env, targetId, ruleKey, now, value = null) {
-  await env.DB.prepare(`
+// Idempotent claim of an active alert transition. The conditional upsert only
+// advances the row when the alert is new/resolved, has never been sent, or its
+// repeat window elapsed. D1 reports changed rows; overlapping runs get 0 and
+// must not send. The bound parameter order matches the historical markActive
+// statement so the lightweight alert test doubles keep working.
+async function claimActiveAlert(env, targetId, ruleKey, now, value = null, repeatSec = 0) {
+  const normalizedValue = value == null ? null : Number(value);
+  const repeat = Math.max(0, Number(repeatSec) || 0);
+  const result = await env.DB.prepare(`
     INSERT INTO alert_state (target_id, rule_key, status, last_value, opened_at, resolved_at, last_sent_at, updated_at)
     VALUES (?, ?, 'active', ?, ?, NULL, ?, ?)
     ON CONFLICT(target_id, rule_key) DO UPDATE SET
@@ -701,17 +752,76 @@ async function markActive(env, targetId, ruleKey, now, value = null) {
       resolved_at=NULL,
       last_sent_at=excluded.last_sent_at,
       updated_at=excluded.updated_at
-  `).bind(targetId, ruleKey, value == null ? null : Number(value), now, now, now).run();
+    WHERE alert_state.status != 'active'
+       OR alert_state.last_sent_at IS NULL
+       OR (? > 0 AND alert_state.last_sent_at <= ?)
+  `).bind(targetId, ruleKey, normalizedValue, now, now, now, repeat, now - repeat).run();
+  const changes = statementChanges(result);
+  let claimed;
+  if (changes != null) {
+    claimed = changes > 0;
+  } else {
+    // Test doubles without D1 changes metadata: verify by readback. A row
+    // already active with a recent last_sent_at belongs to another run.
+    let row = null;
+    try {
+      row = await env.DB.prepare(`SELECT * FROM alert_state WHERE target_id = ? AND rule_key = ?`).bind(targetId, ruleKey).first();
+    } catch (_) {}
+    if (!row) claimed = true;
+    else if (row.status !== 'active' || !row.last_sent_at) claimed = true;
+    else if (Number(row.last_sent_at) === Number(now) && Number(row.updated_at) === Number(now)) claimed = true;
+    else claimed = repeat > 0 && now - Number(row.last_sent_at) >= repeat;
+  }
+  if (!claimed) return false;
   env[ALERT_STATE_CACHE]?.set(alertStateKey(targetId, ruleKey), {
     target_id: targetId,
     rule_key: ruleKey,
     status: 'active',
-    last_value: value == null ? null : Number(value),
+    last_value: normalizedValue,
     opened_at: now,
     resolved_at: null,
     last_sent_at: now,
     updated_at: now,
   });
+  return true;
+}
+
+// Atomically claim the active -> ok recovery transition. Only the run whose
+// conditional upsert flips an active row may emit the recovery notification.
+async function claimResolvedAlert(env, targetId, ruleKey, now) {
+  const result = await env.DB.prepare(`
+    INSERT INTO alert_state (target_id, rule_key, status, opened_at, resolved_at, last_sent_at, updated_at)
+    VALUES (?, ?, 'ok', NULL, ?, NULL, ?)
+    ON CONFLICT(target_id, rule_key) DO UPDATE SET
+      status='ok',
+      resolved_at=excluded.resolved_at,
+      updated_at=excluded.updated_at
+    WHERE alert_state.status = 'active'
+  `).bind(targetId, ruleKey, now, now).run();
+  const changes = statementChanges(result);
+  let claimed;
+  if (changes != null) {
+    claimed = changes > 0;
+  } else {
+    let row = null;
+    try {
+      row = await env.DB.prepare(`SELECT * FROM alert_state WHERE target_id = ? AND rule_key = ?`).bind(targetId, ruleKey).first();
+    } catch (_) {}
+    // Without changes metadata a just-applied write and a concurrent claim
+    // look identical; degrade to allowing the claim (the run lease still
+    // serializes real runs, and D1 always reports changes).
+    claimed = true;
+  }
+  if (!claimed) return false;
+  env[ALERT_STATE_CACHE]?.set(alertStateKey(targetId, ruleKey), {
+    ...(env[ALERT_STATE_CACHE]?.get(alertStateKey(targetId, ruleKey)) || {}),
+    target_id: targetId,
+    rule_key: ruleKey,
+    status: 'ok',
+    resolved_at: now,
+    updated_at: now,
+  });
+  return true;
 }
 
 async function markResolved(env, targetId, ruleKey, now) {
@@ -1142,18 +1252,35 @@ function channelRetryDelaySec(failures) {
   return Math.min(CHANNEL_RETRY_MAX_SEC, CHANNEL_RETRY_BASE_SEC * (2 ** (attempt - 1)));
 }
 
-async function readChannelBackoff(env) {
+function statementChanges(result) {
+  const raw = result?.meta?.changes ?? result?.changes;
+  if (raw === undefined || raw === null) return null;
+  const changes = Number(raw);
+  return Number.isFinite(changes) ? changes : null;
+}
+
+async function readMetaRawValue(env, key) {
+  if (!env.DB) return null;
   try {
-    const parsed = JSON.parse(await getMeta(env, CHANNEL_BACKOFF_KEY) || '{}');
+    const row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(key).first();
+    return row?.value == null ? null : String(row.value);
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseChannelBackoff(raw) {
+  try {
+    const parsed = JSON.parse(raw || '{}');
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch (_) {
     return {};
   }
 }
 
-async function readPendingDeliveries(env) {
+function parsePendingDeliveries(raw) {
   try {
-    const parsed = JSON.parse(await getMeta(env, PENDING_DELIVERIES_KEY) || '[]');
+    const parsed = JSON.parse(raw || '[]');
     return Array.isArray(parsed) ? parsed.filter((entry) => (
       entry && typeof entry === 'object'
       && typeof entry.channel === 'string'
@@ -1164,15 +1291,143 @@ async function readPendingDeliveries(env) {
   }
 }
 
-async function writeChannelBackoff(env, backoff) {
-  await setMeta(env, CHANNEL_BACKOFF_KEY, JSON.stringify(backoff));
+function alertRunLeaseTtlSec(env) {
+  const configured = Number(env?.ALERT_RUN_LEASE_SEC);
+  const ttl = Number.isFinite(configured) && configured > 0 ? configured : ALERT_RUN_LEASE_DEFAULT_SEC;
+  return clamp(ttl, ALERT_RUN_LEASE_MIN_SEC, ALERT_RUN_LEASE_MAX_SEC);
 }
 
-async function writePendingDeliveries(env, queue) {
-  await setMeta(env, PENDING_DELIVERIES_KEY, JSON.stringify(queue.slice(0, PENDING_DELIVERIES_MAX)));
+function leaseExpiryFromValue(value) {
+  const text = String(value ?? '');
+  const separator = text.indexOf(':');
+  if (separator <= 0) return NaN;
+  const expiry = Number(text.slice(0, separator));
+  return Number.isFinite(expiry) ? expiry : NaN;
 }
 
-function recordChannelFailure(backoff, channel, error, now) {
+function localLeaseKeyOf(env) {
+  const db = env?.DB;
+  return db && (typeof db === 'object' || typeof db === 'function') ? db : null;
+}
+
+function clearLocalAlertLease(lease) {
+  if (!lease?.localKey) return;
+  const current = localAlertRunLeases.get(lease.localKey);
+  if (current && current.token === lease.token) localAlertRunLeases.delete(lease.localKey);
+}
+
+async function acquireAlertRunLease(env) {
+  const ttlSec = alertRunLeaseTtlSec(env);
+  const now = nowSec();
+  const expiresAt = now + ttlSec;
+  const token = crypto.randomUUID();
+  const leaseValue = `${expiresAt}:${token}`;
+  const localKey = localLeaseKeyOf(env);
+  if (localKey) {
+    const current = localAlertRunLeases.get(localKey);
+    if (current && current.expiresAt > now) return null;
+    localAlertRunLeases.set(localKey, { token, expiresAt });
+  }
+  const lease = {
+    key: ALERT_RUN_LEASE_KEY,
+    token,
+    value: leaseValue,
+    expiresAt,
+    ttlSec,
+    localKey,
+    d1: false,
+    lost: false,
+  };
+  try {
+    const result = await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+      WHERE CAST(substr(app_meta.value, 1, instr(app_meta.value, ':') - 1) AS INTEGER) <= ?`)
+      .bind(ALERT_RUN_LEASE_KEY, leaseValue, now, now).run();
+    const changes = statementChanges(result);
+    if (changes != null && changes > 0) {
+      lease.d1 = true;
+      return lease;
+    }
+    // Either a live lease won the conditional upsert, or this DB/test double
+    // does not report changes metadata. Read the row to tell them apart.
+    let row = null;
+    try {
+      row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(ALERT_RUN_LEASE_KEY).first();
+    } catch (_) {}
+    if (row?.value != null) {
+      const stored = String(row.value);
+      if (stored === leaseValue) {
+        lease.d1 = true;
+        return lease;
+      }
+      const storedExpiry = leaseExpiryFromValue(stored);
+      if (Number.isFinite(storedExpiry) && storedExpiry > now) {
+        clearLocalAlertLease(lease);
+        return null;
+      }
+    }
+    // No persisted lease row or no changes metadata: degrade safely to the
+    // in-process single-flight guard rather than blocking every alert run.
+    return lease;
+  } catch (error) {
+    console.error('acquire alert run lease failed, degrading to in-process lock:', String(error?.message || error));
+    return lease;
+  }
+}
+
+async function touchAlertRunLease(env, lease) {
+  if (!lease) return true;
+  const now = nowSec();
+  const nextExpiry = now + lease.ttlSec;
+  const nextValue = `${nextExpiry}:${lease.token}`;
+  if (!lease.d1) {
+    lease.expiresAt = nextExpiry;
+    if (lease.localKey) localAlertRunLeases.set(lease.localKey, { token: lease.token, expiresAt: nextExpiry });
+    return true;
+  }
+  try {
+    const result = await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+      WHERE app_meta.value = ?`)
+      .bind(lease.key, nextValue, now, lease.value).run();
+    const changes = statementChanges(result);
+    let ok = false;
+    let row = null;
+    if (changes == null || changes <= 0) {
+      try {
+        row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(lease.key).first();
+      } catch (_) {}
+    }
+    if (changes != null) {
+      if (changes > 0) ok = true;
+      else if (!row) ok = true; // test double without a persisted lease row
+      else ok = String(row.value) === nextValue;
+    } else if (!row) {
+      ok = true;
+    } else {
+      ok = String(row.value) === nextValue;
+    }
+    if (!ok) return false;
+    lease.value = nextValue;
+    lease.expiresAt = nextExpiry;
+    if (lease.localKey) localAlertRunLeases.set(lease.localKey, { token: lease.token, expiresAt: nextExpiry });
+    return true;
+  } catch (error) {
+    console.error('renew alert run lease failed:', String(error?.message || error));
+    return false;
+  }
+}
+
+async function releaseAlertRunLease(env, lease) {
+  if (!lease) return;
+  clearLocalAlertLease(lease);
+  if (!lease.d1 || !env.DB) return;
+  await env.DB.prepare(`DELETE FROM app_meta WHERE key = ? AND value = ?`).bind(lease.key, lease.value).run().catch((error) => {
+    console.error('release alert run lease failed:', String(error?.message || error));
+  });
+}
+
+function recordChannelFailure(backoff, channel, error, now, ops = null) {
   const previous = backoff[channel] || {};
   const failures = Math.max(1, Math.floor(Number(previous.failures) || 0) + 1);
   backoff[channel] = {
@@ -1181,6 +1436,7 @@ function recordChannelFailure(backoff, channel, error, now) {
     error: sanitizeAlertError(error),
     updated_at: now,
   };
+  if (ops) ops.push({ type: 'set', channel, state: { ...backoff[channel] } });
 }
 
 function pendingDeliveryKey(entry) {
@@ -1204,30 +1460,152 @@ function pendingDeliveryEntry(channel, batch, title, targets, now, nextAt) {
 // Idempotent append: a regenerated alert (e.g. every-minute retries while a
 // channel is down) must reuse the existing scheduled retry instead of adding
 // duplicates or resetting the backoff.
-function enqueuePendingDelivery(queue, entry) {
+function enqueuePendingDelivery(queue, entry, ops = null) {
   const key = pendingDeliveryKey(entry);
   if (queue.some((item) => pendingDeliveryKey(item) === key)) return false;
   queue.push(entry);
-  if (queue.length > PENDING_DELIVERIES_MAX) queue.splice(0, queue.length - PENDING_DELIVERIES_MAX);
+  if (queue.length > PENDING_DELIVERIES_MAX) {
+    const evicted = queue.splice(0, queue.length - PENDING_DELIVERIES_MAX);
+    if (ops) {
+      for (const item of evicted) ops.push({ type: 'remove', key: pendingDeliveryKey(item), created_at: item.created_at });
+    }
+  }
+  if (ops) ops.push({ type: 'add', key, entry: { ...entry } });
   return true;
+}
+
+function finiteNumber(value, fallback = 0) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function applyBackoffOps(base, ops) {
+  const out = {};
+  for (const [channel, state] of Object.entries(base || {})) {
+    out[channel] = state && typeof state === 'object' ? { ...state } : state;
+  }
+  for (const op of ops || []) {
+    if (!op) continue;
+    if (op.type === 'delete') {
+      const current = out[op.channel];
+      const at = op.at == null ? Infinity : finiteNumber(op.at);
+      if (!current || finiteNumber(current.updated_at) <= at) delete out[op.channel];
+    } else if (op.type === 'set') {
+      const current = out[op.channel] && typeof out[op.channel] === 'object' ? out[op.channel] : {};
+      const incoming = op.state && typeof op.state === 'object' ? op.state : {};
+      // Merge conservatively when another run already advanced the same
+      // channel: keep the larger failure count and the later retry time.
+      out[op.channel] = {
+        ...incoming,
+        failures: Math.max(Math.floor(finiteNumber(current.failures)), Math.floor(finiteNumber(incoming.failures))),
+        next_at: Math.max(finiteNumber(current.next_at), finiteNumber(incoming.next_at)),
+        updated_at: Math.max(finiteNumber(current.updated_at), finiteNumber(incoming.updated_at)),
+      };
+    }
+  }
+  return out;
+}
+
+function applyPendingOps(base, ops) {
+  let out = (Array.isArray(base) ? base : []).filter((entry) => (
+    entry && typeof entry === 'object'
+    && typeof entry.channel === 'string'
+    && typeof entry.text === 'string'
+  )).map((entry) => ({ ...entry }));
+  for (const op of ops || []) {
+    if (!op) continue;
+    if (op.type === 'remove') {
+      out = out.filter((item) => {
+        if (pendingDeliveryKey(item) !== op.key) return true;
+        if (op.created_at == null || item.created_at == null) return false;
+        return Number(item.created_at) !== Number(op.created_at);
+      });
+    } else if (op.type === 'add') {
+      if (!out.some((item) => pendingDeliveryKey(item) === op.key)) out.push({ ...op.entry });
+    } else if (op.type === 'update') {
+      const index = out.findIndex((item) => pendingDeliveryKey(item) === op.key);
+      if (index < 0) continue;
+      const current = out[index];
+      const incoming = op.entry;
+      if (op.created_at != null && current.created_at != null
+        && Number(current.created_at) > Number(op.created_at)) continue;
+      const currentAttempts = Math.max(0, Math.floor(finiteNumber(current.attempts)));
+      const incomingAttempts = Math.max(0, Math.floor(finiteNumber(incoming.attempts)));
+      if (currentAttempts > incomingAttempts) continue;
+      out[index] = {
+        ...incoming,
+        attempts: Math.max(currentAttempts, incomingAttempts),
+        next_at: Math.max(finiteNumber(current.next_at), finiteNumber(incoming.next_at)),
+      };
+    }
+  }
+  if (out.length > PENDING_DELIVERIES_MAX) out.splice(0, out.length - PENDING_DELIVERIES_MAX);
+  return out;
+}
+
+async function persistAlertStateMeta(env, key, kind, ops) {
+  let raw = await readMetaRawValue(env, key);
+  for (let attempt = 0; attempt < ALERT_DELIVERY_STATE_CAS_ATTEMPTS; attempt += 1) {
+    const base = kind === 'backoff' ? parseChannelBackoff(raw) : parsePendingDeliveries(raw);
+    const next = kind === 'backoff' ? applyBackoffOps(base, ops) : applyPendingOps(base, ops);
+    const nextRaw = JSON.stringify(kind === 'backoff' ? next : next.slice(0, PENDING_DELIVERIES_MAX));
+    const now = nowSec();
+    if (attempt === ALERT_DELIVERY_STATE_CAS_ATTEMPTS - 1) {
+      // Bounded CAS retries exhausted: the value was just recomputed from the
+      // latest row, so persist it unconditionally instead of dropping ours.
+      await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
+        .bind(key, nextRaw, now).run();
+      return;
+    }
+    const result = await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+      WHERE app_meta.value = ?`)
+      .bind(key, nextRaw, now, raw).run();
+    const changes = statementChanges(result);
+    if (changes != null) {
+      if (changes > 0) return;
+    } else {
+      let row = null;
+      try {
+        row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(key).first();
+      } catch (_) {}
+      if (!row || String(row.value) === nextRaw) return;
+    }
+    raw = await readMetaRawValue(env, key);
+  }
+}
+
+async function persistAlertDeliveryOps(env, backoffOps, pendingOps) {
+  if (backoffOps?.length) await persistAlertStateMeta(env, CHANNEL_BACKOFF_KEY, 'backoff', backoffOps);
+  if (pendingOps?.length) await persistAlertStateMeta(env, PENDING_DELIVERIES_KEY, 'pending', pendingOps);
 }
 
 // Retry queued per-channel deliveries whose backoff has elapsed. Entries for
 // channels that are no longer configured are dropped; entries that keep failing
 // are kept until CHANNEL_RETRY_MAX_ATTEMPTS, then dropped with an error.
-async function drainPendingDeliveries(env, settings, channels, queue, backoff, now) {
+async function drainPendingDeliveries(env, settings, channels, queue, backoff, now, context = {}) {
   let delivered = 0;
   let changed = false;
-  let writeIndex = 0;
   const errors = [];
+  const kept = [];
+  const backoffOps = context.backoffOps || null;
+  const pendingOps = context.pendingOps || null;
+  const lease = context.lease || null;
   for (const entry of queue) {
     if (!channels.includes(entry.channel)) {
       changed = true;
+      pendingOps?.push({ type: 'remove', key: pendingDeliveryKey(entry), created_at: entry.created_at });
       continue;
     }
     if (Number(entry.next_at || 0) > now) {
-      queue[writeIndex] = entry;
-      writeIndex += 1;
+      kept.push(entry);
+      continue;
+    }
+    if (lease && (lease.lost || !(await touchAlertRunLease(env, lease)))) {
+      lease.lost = true;
+      // Another run owns the lease now; leave remaining retries untouched.
+      kept.push(entry);
       continue;
     }
     const result = await sendAlertToChannel(entry.channel, env, settings, {
@@ -1241,10 +1619,12 @@ async function drainPendingDeliveries(env, settings, channels, queue, backoff, n
     if (result.ok) {
       delivered += 1;
       delete backoff[entry.channel];
+      backoffOps?.push({ type: 'delete', channel: entry.channel, at: now });
+      pendingOps?.push({ type: 'remove', key: pendingDeliveryKey(entry), created_at: entry.created_at });
       continue;
     }
     const attempts = Math.max(1, Math.floor(Number(entry.attempts) || 0) + 1);
-    recordChannelFailure(backoff, entry.channel, result.error, now);
+    recordChannelFailure(backoff, entry.channel, result.error, now, backoffOps);
     const exhausted = attempts >= CHANNEL_RETRY_MAX_ATTEMPTS;
     errors.push({
       target_id: '',
@@ -1252,11 +1632,16 @@ async function drainPendingDeliveries(env, settings, channels, queue, backoff, n
       channel: entry.channel,
       error: `第 ${attempts} 次重试失败：${String(result.error || '')}${exhausted ? '（已达重试上限，停止投递）' : ''}`,
     });
-    if (exhausted) continue;
-    queue[writeIndex] = { ...entry, attempts, next_at: now + channelRetryDelaySec(attempts), last_error: sanitizeAlertError(result.error) };
-    writeIndex += 1;
+    if (exhausted) {
+      pendingOps?.push({ type: 'remove', key: pendingDeliveryKey(entry), created_at: entry.created_at });
+      continue;
+    }
+    const updated = { ...entry, attempts, next_at: now + channelRetryDelaySec(attempts), last_error: sanitizeAlertError(result.error) };
+    kept.push(updated);
+    pendingOps?.push({ type: 'update', key: pendingDeliveryKey(entry), created_at: entry.created_at, entry: { ...updated } });
   }
-  queue.length = writeIndex;
+  queue.length = 0;
+  queue.push(...kept);
   return { delivered, errors, changed };
 }
 

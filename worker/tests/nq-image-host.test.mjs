@@ -238,25 +238,114 @@ const migratedFallback = await uploadNodeQualityReportImages(fallbackEnv, oneIma
 assert.equal(migratedFallback.status.uploaded, 1, 'lazy migration must survive removal of the previous key');
 globalThis.fetch = originalFetch;
 
-let brokerRequest = null;
-globalThis.fetch = async (url, options) => {
-  brokerRequest = { url: String(url), options, body: JSON.parse(options.body) };
-  return Response.json({ ok: true, images: [{ id: 'network', url: 'https://img.example.com/public/from-broker.svg' }] });
-};
-const brokerFallback = await uploadNodeQualityReportImages({
+// External broker uploads are opt-in for non-official instances. By default
+// the report stays local and no external request is made.
+const externalBrokerDisabledEnv = {
   DB: memoryDb(),
   NQ_PUBLIC_BROKER_URL: 'https://must-be-ignored.example/api/nq/image-broker',
   NQ_IMGBED_URL: 'https://must-be-ignored.example/upload',
   NQ_IMGBED_TOKEN: 'must_be_ignored_for_non_official_instances',
-}, oneImageReport, { agentId: 'vps-a', targetName: 'VPS A' });
+};
+let externalFetchCount = 0;
+globalThis.fetch = async () => {
+  externalFetchCount += 1;
+  throw new Error('external broker must not be contacted without explicit opt-in');
+};
+for (const optInValue of [undefined, '', 'false', 'FALSE', '0', 'yes', 'on', false]) {
+  externalFetchCount = 0;
+  const disabled = await uploadNodeQualityReportImages(
+    { ...externalBrokerDisabledEnv, NQ_EXTERNAL_BROKER_ENABLED: optInValue },
+    oneImageReport,
+    { agentId: 'vps-a', targetName: 'VPS A' },
+  );
+  assert.equal(externalFetchCount, 0, `NQ_EXTERNAL_BROKER_ENABLED=${String(optInValue)} must not contact the external broker`);
+  assert.equal(disabled.status.enabled, false);
+  assert.equal(disabled.status.uploaded, 0);
+  assert.equal(disabled.status.skipped, true);
+  assert.equal(disabled.status.reason, 'external_broker_disabled');
+  assert.equal(disabled.status.channel, undefined);
+  assert.equal(disabled.normalized, oneImageReport, 'skipped uploads must leave the locally stored report untouched');
+}
+externalFetchCount = 0;
+const noEnvAtAll = await uploadNodeQualityReportImages({ DB: memoryDb() }, oneImageReport, { agentId: 'vps-a', targetName: 'VPS A' });
+assert.equal(externalFetchCount, 0);
+assert.equal(noEnvAtAll.status.reason, 'external_broker_disabled');
+globalThis.fetch = originalFetch;
+
+const sensitiveReport = normalizeNodeQualityReport({
+  link: 'https://nodequality.com/r/sensitive-report',
+  tabs: [
+    { id: 'network', title: '网络质量', content: '\u001b]0;report-title\u0007\u001b[36mIPv4 203.0.113.42\u001b[0m\nIPv6 2001:db8:85a3:0:0:8a2e:370:7334\n' },
+    { id: 'route', title: '回程路由', content: '1 1.2ms 198.51.100.7 AS64500 [Test] CN\n2 3.4ms 203.0.113.9 AS64500 [Test] US' },
+  ],
+}, { now: 125 });
+
+let brokerRequest = null;
+globalThis.fetch = async (url, options) => {
+  brokerRequest = {
+    url: String(url),
+    options,
+    body: JSON.parse(options.body),
+    rawBody: String(options.body),
+    headers: JSON.stringify(options.headers || {}),
+  };
+  return Response.json({
+    ok: true,
+    images: [
+      { id: 'network', url: 'https://img.example.com/public/from-broker-network.svg' },
+      { id: 'route', url: 'https://img.example.com/public/from-broker-route.svg' },
+    ],
+  });
+};
+const brokerOptInEnv = {
+  ...externalBrokerDisabledEnv,
+  NQ_EXTERNAL_BROKER_ENABLED: 'true',
+  AGENT_TOKEN: 'agent_token_must_not_be_sent_to_broker',
+  TOTP_ENCRYPTION_KEY: 'totp_encryption_key_must_not_be_sent_to_broker',
+  ADMIN_PASSWORD: 'admin_password_must_not_be_sent_to_broker',
+};
+const brokerFallback = await uploadNodeQualityReportImages(brokerOptInEnv, sensitiveReport, { agentId: 'vps-a', targetName: 'VPS A' });
 assert.equal(brokerFallback.status.channel, 'public_broker');
-assert.equal(brokerFallback.status.uploaded, 1);
+assert.equal(brokerFallback.status.enabled, true);
+assert.equal(brokerFallback.status.uploaded, 2);
+assert.deepEqual(brokerFallback.status.errors, []);
 assert.equal(brokerRequest.url, 'https://api-sla.niekaixiang.com/api/nq/image-broker');
 assert.equal(brokerRequest.options.headers.authorization, undefined, 'the shared image-host token must never be sent by user instances');
 assert.equal(brokerRequest.url.includes('must-be-ignored'), false, 'non-official instances must not override the fixed broker with local image-host settings');
 assert.equal(brokerRequest.options.redirect, 'error');
 assert.deepEqual(Object.keys(brokerRequest.body).sort(), ['agent_id', 'report_id', 'tabs', 'target_name']);
-assert.deepEqual(brokerRequest.body.tabs.map((tab) => Object.keys(tab).sort()), [['content', 'id']]);
+assert.deepEqual(brokerRequest.body.tabs.map((tab) => Object.keys(tab).sort()), [['content', 'id'], ['content', 'id']]);
+const brokerTabs = Object.fromEntries(brokerRequest.body.tabs.map((tab) => [tab.id, tab.content]));
+assert.match(brokerTabs.network, /203\.0\.\*\.\*/);
+assert.match(brokerTabs.route, /198\.51\.\*\.\*/);
+assert.match(brokerTabs.route, /203\.0\.\*\.\*/);
+assert.doesNotMatch(brokerTabs.network + '\n' + brokerTabs.route, /\b(?:\d{1,3}\.){3}\d{1,3}\b/, 'raw IPv4 addresses must be masked before broker upload');
+assert.doesNotMatch(brokerTabs.network, /2001:db8:85a3:0:0:8a2e:370:7334/, 'raw IPv6 addresses must be masked before broker upload');
+assert.match(brokerTabs.network, /2001:db8::\*/);
+assert.doesNotMatch(brokerTabs.network, /\u001b\]|\u0007|report-title/, 'OSC/control sequences must be removed before broker upload');
+const publicBrokerReport = publicNodeQualityReport({ id: 'vps-a', name: 'VPS A', nq_report: brokerFallback.normalized.report, nq_updated_at: 125 });
+for (const tabId of ['network', 'route']) {
+  assert.equal(
+    brokerTabs[tabId],
+    publicBrokerReport.tabs.find((tab) => tab.id === tabId).content,
+    `broker upload must use the same masking level as the public page for ${tabId}`,
+  );
+}
+const joinedBrokerRequest = [brokerRequest.url, brokerRequest.headers, brokerRequest.rawBody].join('\n');
+for (const secret of [brokerOptInEnv.NQ_IMGBED_TOKEN, brokerOptInEnv.AGENT_TOKEN, brokerOptInEnv.TOTP_ENCRYPTION_KEY, brokerOptInEnv.ADMIN_PASSWORD]) {
+  assert.equal(joinedBrokerRequest.includes(secret), false, 'broker requests must not carry Worker or Agent tokens');
+}
+
+// '1' is accepted as an explicit opt-in alongside 'true'.
+brokerRequest = null;
+const brokerNumericOptIn = await uploadNodeQualityReportImages(
+  { ...brokerOptInEnv, NQ_EXTERNAL_BROKER_ENABLED: '1' },
+  sensitiveReport,
+  { agentId: 'vps-a', targetName: 'VPS A' },
+);
+assert.equal(brokerNumericOptIn.status.channel, 'public_broker');
+assert.equal(brokerNumericOptIn.status.uploaded, 2);
+assert.match(brokerRequest.body.tabs[0].content, /203\.0\.\*\.\*/);
 globalThis.fetch = originalFetch;
 
 let unexpectedFetch = false;

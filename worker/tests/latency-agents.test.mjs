@@ -25,6 +25,7 @@ assert.ok(latencyInstallerSource.includes(`latency-agent.py?v=\${LATENCY_SCRIPT_
 const database = new DatabaseSync(':memory:');
 const env = {
   AGENT_TOKEN: 'test-agent-secret',
+  TOTP_ENCRYPTION_KEY: 'latency-test-key-that-is-long-enough',
   PUBLIC_SITE_ORIGIN: 'https://status.example.test',
   PUBLIC_AGENT_API_BASE: 'https://api.example.test',
   DB: d1(database),
@@ -89,7 +90,7 @@ const installScript = await getLatencyAgentInstallScript(env, new Request('https
 assert.equal(installScript.status, 200);
 assert.equal(installScript.headers.get('content-type'), 'text/x-shellscript; charset=utf-8');
 const installScriptText = await installScript.text();
-assert.match(installScriptText, /NIE_SLA_LATENCY_TOKEN='nst_[a-f0-9]{48}'/);
+assert.match(installScriptText, /NIE_SLA_LATENCY_TOKEN='nst_[a-f0-9]{48}(?:[a-f0-9]{16})?'/);
 assert.ok(installScriptText.includes(`install-latency.sh?v=${latencyScriptVersion}`), 'installer wrapper must fetch the pinned script version');
 assert.ok(installScriptText.includes(`NIE_SLA_LATENCY_SCRIPT_SHA256='${latencyScriptSha256}'`), 'wrapper must pass the actual script SHA-256');
 assert.ok(installScriptText.includes(latencyInstallerSha256), 'wrapper must verify the actual install-latency.sh SHA-256');
