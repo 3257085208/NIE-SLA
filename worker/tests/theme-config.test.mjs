@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { strToU8, zipSync } from 'fflate';
 import { getPublicTheme, getThemeConfig, updateThemeConfig, updateTheme, uploadTheme } from '../src/themes.js';
 
-function d1(){ const m=new Map(); return { prepare(q){ return { bind(...a){ return { first: async()=>{ const k=a[0]; return m.has(k)?{value:m.get(k)}:null; }, run: async()=>{ m.set(a[0], a[1]); return {success:true}; }, all: async()=>({results:[]}) }; } } } }; }
+function d1(){ const m=new Map(); return { m, prepare(q){ return { bind(...a){ return { first: async()=>{ const k=a[0]; return m.has(k)?{value:m.get(k)}:null; }, run: async()=>{ m.set(a[0], a[1]); return {success:true}; }, all: async()=>({results:[]}) }; } } } }; }
 function r2(){ const s=new Map(); return { put: async(k,v)=>s.set(k,v), get: async(k)=> s.has(k)?{body:s.get(k)}:null, list: async(o)=>({objects:[...s.keys()].filter(k=>k.startsWith(o.prefix)).map(k=>({key:k}))}), delete: async(ks)=>{ for(const k of (Array.isArray(ks)?ks:[ks])) s.delete(k); } }; }
 const env={ DB: d1(), ARCHIVE: r2(), PUBLIC_SITE_ORIGIN:'https://status.example.test' };
 function themeZip(manifest, files){
@@ -42,4 +42,22 @@ await updateTheme('cfg-demo', jsonReq({enabled:true}), env);
 const pub2=await getPublicTheme(env);
 assert.equal(pub2.active_theme.config.hero_title, 'Hello');
 assert.equal(pub2.active_theme.config.accent, '#ff0000');
+
+// A package upgrade may drop a setting key or tighten a value constraint.
+// Legacy stored config must not make the admin config endpoint return 400 or
+// discard unrelated valid values from the public theme config.
+const stored = JSON.parse(env.DB.m.get('themes:config:cfg-demo'));
+stored.legacy_banner = 'removed in manifest v2';
+stored.accent = 'not-a-color';
+env.DB.m.set('themes:config:cfg-demo', JSON.stringify(stored));
+const afterUpgrade = await getThemeConfig('cfg-demo', env);
+assert.equal(afterUpgrade.values.hero_title, 'Hello', 'valid setting must survive a theme upgrade');
+assert.equal(afterUpgrade.values.show_banner, false);
+assert.equal(afterUpgrade.values.layout, 'compact');
+assert.equal(afterUpgrade.values.accent, '#2ea36d', 'now-invalid stored value falls back only for that key');
+assert.equal('legacy_banner' in afterUpgrade.values, false, 'unknown legacy keys must not reach the admin response');
+const pubAfterUpgrade = await getPublicTheme(env);
+assert.equal(pubAfterUpgrade.active_theme.config.hero_title, 'Hello');
+assert.equal(pubAfterUpgrade.active_theme.config.accent, '#2ea36d');
+assert.equal('legacy_banner' in pubAfterUpgrade.active_theme.config, false);
 console.log('PASS theme-config');

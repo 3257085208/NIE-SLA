@@ -37,6 +37,7 @@ assert.match(routesSource, /createTarget\(request, env\)[\s\S]{0,160}clearStatus
 assert.match(routesSource, /updateTarget\(pathParam\(targetMatch\[1\]\), request, env\)[\s\S]{0,160}clearStatusCaches\(url, env, ctx\)/, 'target updates must invalidate status caches');
 assert.match(routesSource, /deleteTarget\(pathParam\(targetMatch\[1\]\), env\)[\s\S]{0,160}clearStatusCaches\(url, env, ctx\)/, 'target deletion must invalidate status caches');
 assert.match(routesSource, /ctx\?\.waitUntil[\s\S]{0,120}writeStatusSnapshot\(env, \{ force: true \}\)/, 'cache clearing must prewarm the snapshot in the background');
+assert.match(routesSource, /probeNow\(env[\s\S]{0,800}?result\?\.count[\s\S]{0,160}clearStatusCaches\(url, env, ctx\)/, 'manual probing must invalidate cached status before the admin reloads target rows');
 const statusSource = readFileSync(new URL('../src/status.js', import.meta.url), 'utf8');
 assert.match(statusSource, /writeStatusSnapshot\(env, \{ force = false \} = \{\}\)/, 'the snapshot writer must support a forced rebuild');
 

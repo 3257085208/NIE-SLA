@@ -320,6 +320,10 @@ window.addEventListener('nie-sla:chartjs-ready', () => {
     if (state.selectedId) updateChartForCurrentRange();
   }
 });
+window.addEventListener('nie-sla:chartjs-failed', () => {
+  if (state.chart) return;
+  if (els.chartMeta) els.chartMeta.textContent = 'Chart.js 加载失败，服务状态仍可正常查看。';
+});
 window.addEventListener('nstatus:chartjs-ready', () => {
   window.dispatchEvent(new Event('nie-sla:chartjs-ready'));
 });
@@ -2582,16 +2586,11 @@ function initChart() {
   const ctx = document.getElementById('latencyChart');
   if (state.chart) return;
 
-  if (!window.Chart || !ctx) {
-    console.warn('Chart.js 未加载，响应时间图表已停用。');
-    state.chart = null;
-
-    if (els.chartMeta) {
-      els.chartMeta.textContent = 'Chart.js 加载失败，服务状态仍可正常查看。';
-    }
-
-    return;
-  }
+  if (!ctx) return;
+  // The deferred loader may still be downloading Chart.js; readiness or a
+  // real load failure arrives through the events below instead of logging a
+  // misleading failure warning on every healthy page load.
+  if (!window.Chart) return;
 
   registerChartNearestTimeMode();
 

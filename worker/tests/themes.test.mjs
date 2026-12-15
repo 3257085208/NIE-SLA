@@ -80,7 +80,7 @@ assert.equal(activeCanvas.entry, 'index.html');
 assert.equal((await listManagedThemes(env)).themes.find(theme => theme.id === 'clean-green').enabled, false);
 const canvasEntry = await getThemeFile(env, 'dashboard-canvas', 'index.html');
 assert.match(canvasEntry.headers.get('content-security-policy'), /^sandbox allow-scripts;/);
-assert.match(canvasEntry.headers.get('content-security-policy'), /connect-src 'none'/);
+assert.match(canvasEntry.headers.get('content-security-policy'), /connect-src 'self'/, 'sandboxed themes may fetch only their own same-origin packaged assets but no external hosts');
 assert.match(canvasEntry.headers.get('permissions-policy'), /camera=\(\)/);
 
 const pluginZip = themeZip({

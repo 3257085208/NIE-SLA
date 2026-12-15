@@ -270,18 +270,19 @@ export async function submitLatencyAgentResults(request, env, body = null) {
         deferred = flushed.deferred;
       } else {
         // Another request is already merging this node's archive/pending row.
-        // Do not perform an unserialized read-modify-write; use the idempotent
-        // D1 fallback until that writer finishes.
-        await writeLatencyD1Fallback(env, nodeId, accepted);
+        // Do not perform an unserialized read-modify-write. Persist the raw
+        // points in D1 staging; every lock-holder promotes staged rows into the
+        // archive/pending queue during its next flush, preserving 1s precision.
+        await writeLatencyD1Fallback(env, nodeId, accepted, { raw: true });
         deferred = true;
       }
     } catch (error) {
       console.error('latency archive write failed:', String(error?.message || error));
       await withLatencyFlushLock(env, nodeId, () => retainLatencyPending(env, nodeId, accepted)).catch(() => null);
-      // Keep the D1 fallback even when pending was updated: it preserves the
-      // previous safety behavior and makes the accepted point visible through
-      // legacy readers while the primary archive is unavailable.
-      await writeLatencyD1Fallback(env, nodeId, accepted);
+      // Keep raw D1 staging even when pending was updated: it makes the
+      // accepted points visible immediately and survives a failed lock retry.
+      // The next successful flush promotes staged rows into the archive.
+      await writeLatencyD1Fallback(env, nodeId, accepted, { raw: true });
     }
   }
   if (!env.ARCHIVE && accepted.length) await writeLatencyD1Fallback(env, nodeId, accepted);
@@ -440,9 +441,23 @@ async function mergeLatestLatencyResults(env, nodeId, accepted, now) {
 async function flushLatencyArchive(env, nodeId, points) {
   const row = await env.DB.prepare(`SELECT pending_results FROM latency_agents WHERE id = ?`).bind(nodeId).first().catch(() => null);
   const pending = parsePendingResults(row?.pending_results);
+  // D1 fallback/staging rows are not an endpoint: promote them whenever the
+  // archive lock is available. Raw rows keep their original checked_at; older
+  // 5-minute overflow rows are promoted at their stored bucket time.
+  const stagedResult = await env.DB.prepare(`SELECT target_id, checked_at, latency_ms, ok, error FROM latency_results WHERE node_id = ? ORDER BY checked_at ASC LIMIT 10000`).bind(nodeId).all();
+  const stagedRows = stagedResult?.results || [];
+  const stagedPoints = stagedRows.map(point => ({
+    target_id: String(point.target_id || ''),
+    checked_at: Number(point.checked_at || 0),
+    latency_ms: point.latency_ms == null ? null : Number(point.latency_ms),
+    ok: Number(point.ok) === 1 ? 1 : 0,
+    error: point.error == null ? null : String(point.error),
+  })).filter(point => point.target_id && Number.isFinite(point.checked_at) && point.checked_at > 0);
+  const stagedKeys = new Set(stagedPoints.map(latencyPointKey));
+  const archivedStagedKeys = new Set();
   const flushMinSec = clamp(Number(env.LATENCY_ARCHIVE_FLUSH_MIN_SEC || ARCHIVE_FLUSH_MIN_SEC), 15, 300);
   const groups = new Map();
-  for (const point of [...pending, ...points]) {
+  for (const point of [...pending, ...stagedPoints, ...points]) {
     const start = latencySegmentStart(point.checked_at);
     const list = groups.get(start) || [];
     list.push(point);
@@ -470,6 +485,10 @@ async function flushLatencyArchive(env, nodeId, points) {
     };
     await writeR2Json(env, key, payload, { schema: ARCHIVE_SCHEMA });
     archived = true;
+    for (const point of additions) {
+      const pointKey = latencyPointKey(point);
+      if (stagedKeys.has(pointKey)) archivedStagedKeys.add(pointKey);
+    }
   }
   const { keep, overflow } = capPendingResults(remaining);
   if (overflow.length) await writeLatencyD1Fallback(env, nodeId, overflow);
@@ -477,6 +496,14 @@ async function flushLatencyArchive(env, nodeId, points) {
     await env.DB.prepare(`UPDATE latency_agents SET pending_results = ? WHERE id = ?`)
       .bind(JSON.stringify(keep), nodeId)
       .run();
+  }
+  // Delete only staged rows whose exact point key was successfully written to
+  // R2 (or has just been superseded in the archive). Staged rows waiting for a
+  // closed segment remain in D1 and are promoted on a later flush.
+  const promotedRows = stagedRows.filter(row => archivedStagedKeys.has(latencyPointKey({ target_id: row.target_id, checked_at: row.checked_at })));
+  for (let offset = 0; offset < promotedRows.length; offset += 80) {
+    const statements = promotedRows.slice(offset, offset + 80).map(row => env.DB.prepare(`DELETE FROM latency_results WHERE node_id = ? AND target_id = ? AND checked_at = ?`).bind(nodeId, String(row.target_id), Number(row.checked_at)));
+    await env.DB.batch(statements);
   }
   return { archived, deferred: keep.length > 0, pending: keep.length };
 }
@@ -559,11 +586,13 @@ async function readArchiveObjectStrict(bucket, key) {
   return result.value;
 }
 
-async function writeLatencyD1Fallback(env, nodeId, points) {
+async function writeLatencyD1Fallback(env, nodeId, points, { raw = false } = {}) {
   if (!points.length) return;
   const candidates = new Map();
   for (const point of points) {
-    const checkedAt = Math.floor(Number(point.checked_at) / D1_FALLBACK_BUCKET_SEC) * D1_FALLBACK_BUCKET_SEC;
+    const checkedAt = raw
+      ? Math.floor(Number(point.checked_at))
+      : Math.floor(Number(point.checked_at) / D1_FALLBACK_BUCKET_SEC) * D1_FALLBACK_BUCKET_SEC;
     candidates.set(`${point.target_id}:${checkedAt}`, { ...point, checked_at: checkedAt });
   }
   const candidateRows = [...candidates.values()];
@@ -622,6 +651,10 @@ function groupLatencySeries(rows) {
     sources.set(id, source);
   }
   return [...sources.values()].map(source => ({ ...source, points: source.points.sort((a, b) => a.checked_at - b.checked_at) }));
+}
+
+function latencyPointKey(point) {
+  return `${String(point?.target_id || '')}:${Math.floor(Number(point?.checked_at || 0))}`;
 }
 
 async function cleanupLatencyResults(env, now) {

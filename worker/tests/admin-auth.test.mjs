@@ -32,7 +32,12 @@ function memoryDb() {
             meta.set(String(key), String(value));
             return { success: true, meta: { changes: 1 } };
           }
-          if (/INSERT INTO app_meta/i.test(sql)) meta.set(String(this.values[0]), String(this.values[1]));
+          if (/INSERT INTO app_meta/i.test(sql)) {
+            const key = String(this.values[0]);
+            if (/ON CONFLICT\(key\) DO NOTHING/i.test(sql) && meta.has(key)) return { success: true, meta: { changes: 0 } };
+            meta.set(key, String(this.values[1]));
+            return { success: true, meta: { changes: 1 } };
+          }
           if (/DELETE FROM app_meta/i.test(sql)) meta.delete(String(this.values[0]));
           if (/DELETE FROM rate_limits WHERE key = \? AND ts < \?/i.test(sql)) {
             const [key, cutoff] = this.values;
@@ -471,6 +476,42 @@ async function encryptLegacySecret(secret, material) {
   // Out-of-range or malformed overrides fall back to the 50k default.
   const fallback = await createAdminCredentialRecord('owner', 'Abcdef1!x', { iterations: 1 });
   assert.equal(fallback.iterations, 50_000);
+}
+
+{
+  // An in-flight login must never write an old password back over a concurrent
+  // credential change while performing the transparent PBKDF2 upgrade.
+  const oldPassword = 'Abcdef1!x';
+  const newPassword = 'Zyxwvu9!y';
+  const legacy = await createAdminCredentialRecord('owner', oldPassword, { iterations: 50_000 });
+  const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000' };
+  env.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
+  const [loginResult, updateResult] = await Promise.allSettled([
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'owner',
+      password: oldPassword,
+    }), env),
+    updateAdminAccount(jsonRequest('https://status.example/api/auth/account', {
+      current_password: oldPassword,
+      username: 'owner',
+      new_password: newPassword,
+      confirm_password: newPassword,
+    }), env),
+  ]);
+  if (updateResult.status === 'fulfilled') {
+    assert.equal(loginResult.status, 'rejected', 'a login that lost the credential race must not issue a session');
+    await assert.rejects(
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: oldPassword }), env),
+      /账号或密码错误/,
+      'the old password must not be restored by the in-flight login upgrade',
+    );
+    const relogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: newPassword }), env);
+    assert.equal(relogin.session_valid, true, 'the concurrently saved new password must remain valid');
+  } else {
+    assert.equal(updateResult.reason?.status, 409, 'a losing concurrent credential update must report a conflict');
+    assert.equal(loginResult.status, 'fulfilled');
+    assert.equal(loginResult.value.session_valid, true);
+  }
 }
 
 

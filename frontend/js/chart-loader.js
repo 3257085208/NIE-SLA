@@ -12,7 +12,10 @@
     script.src = './vendor/chart.umd.min.js?v=4.4.9';
     script.async = true;
     script.onload = ready;
-    script.onerror = () => console.warn('Chart.js 加载失败，响应时间图表已停用。');
+    script.onerror = () => {
+      console.warn('Chart.js 加载失败，响应时间图表已停用。');
+      window.dispatchEvent(new Event('nie-sla:chartjs-failed'));
+    };
     document.head.appendChild(script);
   };
   if (document.readyState === 'complete') inject();

@@ -646,6 +646,42 @@ assert.equal(legacyReadRequests.length, 1);
 await append(migrationBuffer, { agent_id: 'vps-migrate', points: [{ ts: currentHour + 50, cpu: 45 }], pings: [] });
 assert.equal(legacyReadRequests.length, 1, 'migration runs once per Agent');
 
+// A slow completed-hour archive must not delete points appended to the same
+// chunk while flushHour is waiting on R2. Both writes are serialized by the
+// per-instance buffer lock and the late point is archived on the next flush.
+{
+  const raceStorage = memoryStorage();
+  const raceArchive = memoryR2();
+  let readStartedResolve;
+  const readStarted = new Promise((resolve) => { readStartedResolve = resolve; });
+  let releaseRead;
+  const gate = new Promise((resolve) => { releaseRead = resolve; });
+  const realGet = raceArchive.get.bind(raceArchive);
+  let gated = false;
+  raceArchive.get = async (key) => {
+    if (!gated) {
+      gated = true;
+      readStartedResolve();
+      await gate;
+    }
+    return realGet(key);
+  };
+  const raceBuffer = new TelemetryBuffer({ storage: raceStorage }, testEnv({ ARCHIVE: raceArchive }));
+  await raceBuffer.appendLocal({ agent_id: 'vps-race', points: [{ ts: completedHour + 10, cpu: 1 }] });
+  const firstFlush = raceBuffer.flushCompletedHours(currentHour);
+  await readStarted;
+  const lateAppend = raceBuffer.appendLocal({ agent_id: 'vps-race', points: [{ ts: completedHour + 20, cpu: 99 }] });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  releaseRead();
+  await Promise.all([firstFlush, lateAppend]);
+  const liveAfterFlush = await raceBuffer.read(completedHour, completedHour + 3599, 'vps-race');
+  assert.deepEqual(liveAfterFlush.points.map(point => point.cpu), [99], 'a point appended during R2 flush must remain buffered');
+  await raceBuffer.flushCompletedHours(currentHour + 3600);
+  const archived = JSON.parse([...raceArchive.objects.values()].at(-1));
+  assert.deepEqual(archived.metrics.series.values.cpu, [1, 99], 'both the original and concurrently appended points must reach the archive');
+  assert.equal((await raceStorage.list({ prefix: 'chunk:' })).size, 0, 'the flushed chunk is removed only after archiving both points');
+}
+
 console.log('durable telemetry buffer tests passed');
 
 function testEnv(extra = {}) {

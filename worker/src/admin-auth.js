@@ -1,6 +1,6 @@
 import { ApiError, constantTimeEqual, safeJson } from './auth.js';
 import { nowSec, sha256Hex, bytesToBase64, base64ToBytes } from './utils.js';
-import { checkTOTP, createAdminSession, revokeAllAdminSessions, verifyActiveTOTPDetailed } from './totp.js';
+import { checkTOTP, createAdminSession, revokeAdminSession, revokeAllAdminSessions, verifyActiveTOTPDetailed } from './totp.js';
 import { revokeUsageSummaryAccess } from './admin/usage-summary-access.js';
 import { getAdminPath } from './admin-path.js';
 import { clearRateLimitD1, rateLimitD1, rateLimitStatusD1 } from './ratelimit.js';
@@ -80,8 +80,24 @@ export async function passwordLogin(request, env) {
     }
   }
 
-  await upgradePasswordHashIfNeeded(env, credentials, password);
+  if (!await upgradePasswordHashIfNeeded(env, credentials, password)) {
+    throw new ApiError(409, '管理员账号已发生变化，请重新登录');
+  }
   const session = await createAdminSession(env, { provider: 'password', subject: username });
+  if (credentials.source === 'db') {
+    // Close the last race window: a password change may have committed while
+    // this session was being inserted. Never leave an old-password session
+    // behind after the credential row no longer matches what was verified.
+    let stillCurrent = true;
+    try {
+      const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(ADMIN_CREDENTIALS_KEY).first();
+      stillCurrent = (row?.value == null ? '' : String(row.value)) === credentials._storedRaw;
+    } catch (_) { stillCurrent = false; }
+    if (!stillCurrent) {
+      await revokeAdminSession(env, session.session_id).catch(() => {});
+      throw new ApiError(409, '管理员账号已发生变化，请重新登录');
+    }
+  }
   await clearRateLimitD1(env, accountKey);
   return loginResult(session, totp.totp_enabled, 'password', username);
 }
@@ -133,7 +149,29 @@ export async function updateAdminAccount(request, env) {
   }
 
   const record = await createAdminCredentialRecord(username, password, { env });
-  await setMeta(env, ADMIN_CREDENTIALS_KEY, JSON.stringify(record));
+  // Compare-and-swap against the exact credential row that was verified above.
+  // An unconditional upsert could silently overwrite a concurrent password
+  // change (or let two simultaneous updates both report success).
+  const nextRaw = JSON.stringify(record);
+  const now = nowSec();
+  if (current.source === 'db') {
+    const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+      .bind(nextRaw, now, ADMIN_CREDENTIALS_KEY, current._storedRaw).run();
+    if (Number(updated?.meta?.changes || 0) !== 1) throw new ApiError(409, '管理员账号已发生变化，请刷新页面后重试');
+  } else {
+    const existingRow = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(ADMIN_CREDENTIALS_KEY).first().catch(() => null);
+    if (existingRow?.value != null) {
+      // An unreadable/corrupt legacy row made resolveAdminCredentials fall back
+      // to env credentials; replace that exact value without racing another edit.
+      const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+        .bind(nextRaw, now, ADMIN_CREDENTIALS_KEY, String(existingRow.value)).run();
+      if (Number(updated?.meta?.changes || 0) !== 1) throw new ApiError(409, '管理员账号已发生变化，请刷新页面后重试');
+    } else {
+      const inserted = await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING')
+        .bind(ADMIN_CREDENTIALS_KEY, nextRaw, now).run();
+      if (Number(inserted?.meta?.changes || 0) !== 1) throw new ApiError(409, '管理员账号已发生变化，请刷新页面后重试');
+    }
+  }
   const stored = await resolveAdminCredentials(env);
   if (!stored
     || stored.source !== 'db'
@@ -342,7 +380,7 @@ async function resolveAdminCredentials(env) {
     if (row?.value) {
       try {
         const record = JSON.parse(row.value);
-        if (validCredentialRecord(record)) return { ...record, source: 'db' };
+        if (validCredentialRecord(record)) return { ...record, source: 'db', _storedRaw: String(row.value) };
       } catch (_) {}
     }
   }
@@ -376,15 +414,33 @@ function passwordIterations(options = {}) {
 // Best-effort upgrade of an older hash after the operator raised
 // ADMIN_PASSWORD_ITERATIONS. A failure must never block a valid login.
 async function upgradePasswordHashIfNeeded(env, credentials, password) {
-  if (!env?.DB || credentials?.source !== 'db') return;
+  if (!env?.DB || credentials?.source !== 'db') return true;
+  // Revalidate the exact row after the (potentially slow) password/TOTP checks.
+  // A concurrent password or username update must reject this in-flight login
+  // instead of creating a session for credentials that are no longer current.
+  let currentRaw;
+  try {
+    const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(ADMIN_CREDENTIALS_KEY).first();
+    currentRaw = row?.value == null ? '' : String(row.value);
+  } catch (error) {
+    console.error('admin credential recheck failed:', String(error?.message || error));
+    return true;
+  }
+  if (currentRaw !== credentials._storedRaw) return false;
   const stored = Math.floor(Number(credentials.iterations || 0));
   const target = passwordIterations({ env });
-  if (!Number.isFinite(stored) || stored <= 0 || stored >= target) return;
+  if (!Number.isFinite(stored) || stored <= 0 || stored >= target) return true;
   try {
     const record = await createAdminCredentialRecord(credentials.username, password, { env });
-    await setMeta(env, ADMIN_CREDENTIALS_KEY, JSON.stringify(record));
+    const upgradedRaw = JSON.stringify(record);
+    const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+      .bind(upgradedRaw, nowSec(), ADMIN_CREDENTIALS_KEY, credentials._storedRaw).run();
+    if (Number(updated?.meta?.changes || 0) !== 1) return false;
+    credentials._storedRaw = upgradedRaw;
+    return true;
   } catch (error) {
     console.error('admin password hash upgrade failed:', String(error?.message || error));
+    return true;
   }
 }
 
@@ -626,12 +682,6 @@ async function updatePending(env, key, mutate) {
     if (String(check?.value || '') === next) return resultValue;
   }
   throw new ApiError(503, '登录状态更新失败，请稍后重试');
-}
-
-async function setMeta(env, key, value) {
-  await env.DB.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at')
-    .bind(key, String(value), nowSec())
-    .run();
 }
 
 async function deleteMeta(env, key) {

@@ -94,6 +94,7 @@ export class TelemetryBuffer {
     this.pendingBytes = 0;
     this.pendingSeq = 0;
     this.pendingLock = Promise.resolve();
+    this.bufferLock = Promise.resolve();
     this.duplicateSweepAt = 0;
   }
 
@@ -111,6 +112,22 @@ export class TelemetryBuffer {
     let release;
     const previous = this.pendingLock;
     this.pendingLock = new Promise((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await callback();
+    } finally {
+      release();
+    }
+  }
+
+  // Serialize chunk mutations (append, hour archive + delete, Agent purge) in
+  // this Durable Object instance. Storage transactions alone do not stop a
+  // long-running flush from deleting a chunk after a concurrent append merged
+  // a newer point into that same chunk.
+  async withBufferLock(callback) {
+    let release;
+    const previous = this.bufferLock;
+    this.bufferLock = new Promise((resolve) => { release = resolve; });
     await previous;
     try {
       return await callback();
@@ -887,6 +904,10 @@ export class TelemetryBuffer {
   // by Agent, so this local write replaces the former per-Agent DO fetch while
   // keeping the same five-minute merge semantics.
   async appendLocal(body) {
+    return this.withBufferLock(() => this.appendLocalLocked(body));
+  }
+
+  async appendLocalLocked(body) {
     const agentId = sanitizeAgentId(body?.agent_id);
     if (!agentId) throw new Error('Agent ID 无效');
     const grouped = groupByChunk(body?.points, body?.pings, body?.proxy_checks);
@@ -958,7 +979,7 @@ export class TelemetryBuffer {
   async deleteAgentBuffer(rawAgentId) {
     const agentId = sanitizeAgentId(rawAgentId);
     if (!agentId) return { ok: false, error: 'Agent ID 无效' };
-    return this.withPendingLock(async () => {
+    return this.withPendingLock(() => this.withBufferLock(async () => {
     let deleted = 0;
     const prefix = `${CHUNK_PREFIX}${agentId}:`;
     for (const [key] of await this.listStorageEntries(prefix)) {
@@ -978,7 +999,7 @@ export class TelemetryBuffer {
     this.recountMemReportsBytes();
     await this.purgePendingAgentLocked(agentId);
     return { ok: true, agent_id: agentId, deleted };
-    });
+    }));
   }
 
   async readFleetLatestStates() {
@@ -1106,6 +1127,10 @@ export class TelemetryBuffer {
   }
 
   async flushCompletedHours(currentAt) {
+    return this.withBufferLock(() => this.flushCompletedHoursLocked(currentAt));
+  }
+
+  async flushCompletedHoursLocked(currentAt) {
     const flushInterval = telemetryFlushIntervalSec(this.env);
     const flushBefore = Number(currentAt) - FLUSH_GRACE_SEC;
     const rows = await this.bufferRows();

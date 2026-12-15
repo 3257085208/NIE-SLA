@@ -228,6 +228,56 @@ const sameBucketSubmission = await submitLatencyAgentResults(jsonRequest({}), { 
 assert.equal(sameBucketSubmission.storage, 'd1_fallback');
 assert.equal(database.prepare(`SELECT COUNT(*) AS count FROM latency_results WHERE node_id = ? AND target_id = 'second-public-vps'`).get(created.id).count, 1, 'one existing target in a fallback bucket must not suppress another target');
 
+// Lock contention must not downgrade accepted points into a temporary D1
+// bucket that never reaches the archive. The busy request stages raw points in
+// D1 and the next successful lock holder promotes them into the 6h archive.
+{
+  const raceDatabase = database;
+  const raceArchive = memoryR2();
+  let putStartedResolve;
+  const putStarted = new Promise((resolve) => { putStartedResolve = resolve; });
+  let releasePut;
+  const putGate = new Promise((resolve) => { releasePut = resolve; });
+  const realPut = raceArchive.put.bind(raceArchive);
+  let firstPut = true;
+  raceArchive.put = async (...args) => {
+    if (firstPut) {
+      firstPut = false;
+      putStartedResolve();
+      await putGate;
+    }
+    return realPut(...args);
+  };
+  const raceEnv = {
+    DB: d1(raceDatabase),
+    ARCHIVE: raceArchive,
+    PUBLIC_SITE_ORIGIN: 'https://status.example.test',
+    PUBLIC_AGENT_API_BASE: 'https://api.example.test',
+    LATENCY_ARCHIVE_FLUSH_MIN_SEC: '45',
+  };
+  const raceNode = await createLatencyAgent(jsonRequest({ name: 'Race Node' }), raceEnv);
+  const first = submitLatencyAgentResults(jsonRequest({}), raceEnv, { node_id: raceNode.id, results: [{ target_id: 'public-vps', checked_at: checkedAt, latency_ms: 31, ok: true }] });
+  await putStarted;
+  const second = submitLatencyAgentResults(jsonRequest({}), raceEnv, { node_id: raceNode.id, results: [{ target_id: 'public-vps', checked_at: checkedAt + 1, latency_ms: 99, ok: true }] });
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  releasePut();
+  const [firstResult, secondResult] = await Promise.all([first, second]);
+  assert.equal(firstResult.storage, 'r2');
+  assert.equal(secondResult.storage, 'd1_pending', 'lock contention must report durable pending staging');
+  assert.equal(secondResult.pending, true);
+  const staged = raceDatabase.prepare(`SELECT checked_at, latency_ms FROM latency_results WHERE node_id = ?`).all(raceNode.id);
+  assert.deepEqual(staged.map(row => ({ checked_at: row.checked_at, latency_ms: row.latency_ms })), [{ checked_at: checkedAt + 1, latency_ms: 99 }], 'busy fallback must preserve the raw second-level point');
+  const segmentKey = [...raceArchive.objects.keys()][0];
+  const segment = JSON.parse(raceArchive.objects.get(segmentKey).value);
+  segment.updated_at = Math.floor(Date.now() / 1000) - 60;
+  raceArchive.objects.set(segmentKey, { value: JSON.stringify(segment), options: {} });
+  const third = await submitLatencyAgentResults(jsonRequest({}), raceEnv, { node_id: raceNode.id, results: [{ target_id: 'public-vps', checked_at: checkedAt + 2, latency_ms: 77, ok: true }] });
+  assert.equal(third.storage, 'r2');
+  const archivedRace = JSON.parse(raceArchive.objects.get(segmentKey).value);
+  assert.deepEqual(archivedRace.points.map(point => [point.checked_at, point.latency_ms]), [[checkedAt, 31], [checkedAt + 1, 99], [checkedAt + 2, 77]], 'staged points must be promoted into the archive by the next successful flush');
+  assert.equal(raceDatabase.prepare(`SELECT COUNT(*) AS count FROM latency_results WHERE node_id = ?`).get(raceNode.id).count, 0, 'promoted staging rows must be removed after archival');
+}
+
 console.log('external Latency agent tests passed');
 
 function jsonRequest(body) {

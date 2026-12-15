@@ -825,7 +825,7 @@ async function applyThemeAction(theme, action) {
         method: "PATCH",
         body: JSON.stringify({ enabled: !theme.enabled }),
       }, 30_000);
-      toast(theme.enabled ? "已恢复原版主题" : "第三方主题已启用", "ok");
+      toast(theme.enabled ? "已恢复原版主题" : theme.builtin ? "官方内置主题已启用" : "第三方主题已启用", "ok");
     }
     closeModal();
     await loadThemes();

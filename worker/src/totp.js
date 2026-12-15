@@ -219,6 +219,33 @@ export async function validateAdminSession(env, sessionId) {
   return { valid: false, expires_at: null };
 }
 
+export async function revokeAdminSession(env, sessionId) {
+  const presented = String(sessionId || '').trim();
+  if (!env?.DB || !presented) return false;
+  const targetHash = HASHED_SESSION_PREFIX + await sha256Hex(presented);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const row = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(SESSIONS_KEY).first().catch(() => null);
+    if (row?.value == null) return false;
+    const raw = String(row.value);
+    let sessions;
+    try {
+      const parsed = JSON.parse(raw);
+      sessions = Array.isArray(parsed) ? parsed.filter((entry) => entry && entry.token_hash) : [];
+    } catch (_) {
+      return false;
+    }
+    const remaining = sessions.filter((entry) => String(entry.token_hash || '') !== targetHash);
+    if (remaining.length === sessions.length) return false;
+    const next = JSON.stringify(remaining);
+    const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
+      .bind(next, nowSec(), SESSIONS_KEY, raw).run();
+    if (Number(updated?.meta?.changes || 0) === 1) return true;
+    const check = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(SESSIONS_KEY).first().catch(() => null);
+    if (String(check?.value || '') === next) return true;
+  }
+  return false;
+}
+
 export async function revokeAllAdminSessions(env) {
   if (!env.DB) return;
   await Promise.all([

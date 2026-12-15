@@ -506,7 +506,16 @@ async function dispatchStatic(env, url, request, ctx) {
   if (path === '/api/fleet-versions' && m === 'GET') { await withAdmin(request, env); return json(await getFleetVersions(env), 200, env, { 'cache-control': 'no-store' }); }
   if (path === '/api/usage-estimate' && m === 'GET') { await withAdmin(request, env); const hours = clamp(Number(url.searchParams.get('hours') || 24), 1, 168); return json(await estimateUsageFromEnv(env, hours), 200, env, { 'cache-control': 'no-store' }); }
   if (path === '/api/admin/usage-storage' && m === 'GET') { await withAdmin(request, env); await ensureV6Schema(env); if (!await rateLimitD1(env, 'usage-storage', 6, 300)) return deny(300); return json(await getStorageUsage(env), 200, env, { 'cache-control': 'no-store' }); }
-  if (path === '/api/probe-now' && m === 'POST') { await withAdmin(request, env); if (!await rateLimitD1(env, 'probe-now', 5, 60)) return deny(); return json(await probeNow(env, (await safeJson(request))?.id || null), 200, env); }
+  if (path === '/api/probe-now' && m === 'POST') {
+    await withAdmin(request, env);
+    if (!await rateLimitD1(env, 'probe-now', 5, 60)) return deny();
+    const result = await probeNow(env, (await safeJson(request))?.id || null);
+    // A manual probe writes fresh check history and R2 state, so cached public
+    // status and the R2 snapshot must be invalidated before the admin page
+    // reloads its target rows (otherwise the UI keeps showing the old state).
+    if (result?.count) await clearStatusCaches(url, env, ctx);
+    return json(result, 200, env);
+  }
   if (path === '/api/archive' && m === 'POST') { await withAdmin(request, env); return json(await archiveDay(env, (await safeJson(request))?.day || archiveYesterdayLocal(env)), 200, env); }
   if (path === '/api/ping-targets' && m === 'POST') { await withAdmin(request, env); return json(await createPingTarget(request, env), 201, env); }
   if (path === '/api/ping-targets' && m === 'GET') { await withAdmin(request, env); return json(await getPingTargets(env, { enabledOnly: false }), 200, env); }

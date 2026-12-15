@@ -61,15 +61,11 @@ export async function getPublicTheme(env) {
     const raw = await getMeta(env, configKey(activeTheme.id));
     if (raw) config = JSON.parse(raw);
   } catch (_) {}
-  // A config written by an older theme package (keys the current manifest no
-  // longer declares) must degrade to defaults here, not 400: the public
-  // endpoint has no admin to fix it and the whole page silently falls back.
-  let merged;
-  try {
-    merged = validateThemeConfigValues(activeTheme, { ...themeSettingsDefaults(activeTheme), ...config });
-  } catch (_) {
-    merged = validateThemeConfigValues(activeTheme, themeSettingsDefaults(activeTheme));
-  }
+  // A config written by an older theme package can contain keys the current
+  // manifest no longer declares, or values that no longer pass validation.
+  // Ignore unusable entries individually and keep every still-valid setting
+  // instead of falling back the whole public/admin config to defaults.
+  const merged = sanitizeStoredThemeConfigValues(activeTheme, config);
   return {
     ok: true,
     schema: 'nie-sla-themes-v1',
@@ -101,8 +97,7 @@ export async function getThemeConfig(id, env) {
     try { values = JSON.parse(raw); } catch (_) { values = {}; }
   }
   const defaults = themeSettingsDefaults(theme);
-  const merged = { ...defaults, ...values };
-  const validated = validateThemeConfigValues(theme, merged);
+  const validated = sanitizeStoredThemeConfigValues(theme, values);
   return { ok: true, theme_id: themeId, settings: theme.settings || [], values: validated, defaults };
 }
 
@@ -122,6 +117,20 @@ function themeSettingsDefaults(theme) {
   const out = {};
   for (const s of (theme.settings || [])) {
     out[s.key] = s.default;
+  }
+  return out;
+}
+
+function sanitizeStoredThemeConfigValues(theme, values) {
+  const out = {};
+  const stored = values && typeof values === 'object' && !Array.isArray(values) ? values : {};
+  for (const setting of (theme.settings || [])) {
+    const raw = Object.prototype.hasOwnProperty.call(stored, setting.key) ? stored[setting.key] : undefined;
+    try {
+      out[setting.key] = coerceSettingValue(setting, raw);
+    } catch (_) {
+      out[setting.key] = setting.default;
+    }
   }
   return out;
 }
@@ -428,7 +437,7 @@ function themeFileHeaders(cleanPath, revision, env) {
   });
   if (cleanPath.endsWith('.html')) {
     const frameOrigin = resolveCorsOrigin(env);
-    headers.set('content-security-policy', `sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; child-src 'none'; worker-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'${frameOrigin ? ` ${frameOrigin}` : ''}`);
+    headers.set('content-security-policy', `sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; child-src 'none'; worker-src 'none'; media-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'${frameOrigin ? ` ${frameOrigin}` : ''}`);
     headers.set('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), fullscreen=()');
   } else if (cleanPath.endsWith('.svg')) {
     headers.set('content-security-policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");

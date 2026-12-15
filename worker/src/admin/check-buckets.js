@@ -475,22 +475,58 @@ export async function getCheckBucketSummaries(env, startDay, options = {}) {
       // concurrency budget (and the Worker's subrequest quota) at once; read in
       // bounded shards instead.
       const concurrency = clamp(Number(env?.CHECK_BUCKET_SUMMARY_CONCURRENCY || 8), 1, 16);
-      const bufferedRows = [];
+      const bufferedResults = [];
       for (let offset = 0; offset < bufferedTargetIds.length; offset += concurrency) {
         const shard = bufferedTargetIds.slice(offset, offset + concurrency);
-        const rows = await Promise.all(shard.map(async targetId => {
+        const results = await Promise.all(shard.map(async targetId => {
           try {
             const points = await readBufferedProbeHistory(env, targetId, dayStartSec(startDay, env), nowSec(), startDay, untilDay);
-            return summaryRowsFromChecks(targetId, points, env);
+            return { targetId, points, rows: summaryRowsFromChecks(targetId, points, env) };
           } catch (error) {
             console.error(`read buffered probe summaries failed (${targetId}):`, String(error?.message || error));
-            return [];
+            return { targetId, points: [], rows: [] };
           }
         }));
-        bufferedRows.push(...rows);
+        bufferedResults.push(...results);
       }
-      for (const rows of bufferedRows) {
-        for (const row of rows) {
+      // A failed/ambiguous hub write can leave the same bucket in D1 fallback
+      // and later in ProbeHistory after a retry. Additive merging alone would
+      // count that probe twice, so subtract the D1 contribution of every
+      // overlapping bucket_at before adding the buffered summaries.
+      const bufferedBuckets = new Map();
+      for (const result of bufferedResults) {
+        for (const point of result.points || []) {
+          const checkedAt = Math.floor(Number(point?.checked_at || 0));
+          const pointDay = dayFromSec(checkedAt, env);
+          if (!checkedAt || !pointDay) continue;
+          const key = `${result.targetId}|${pointDay}`;
+          let bucketSet = bufferedBuckets.get(key);
+          if (!bucketSet) bufferedBuckets.set(key, bucketSet = new Set());
+          bucketSet.add(checkedAt);
+        }
+      }
+      for (const [key, bucketSet] of bufferedBuckets) {
+        const existing = byKey.get(key);
+        if (!existing) continue;
+        const separator = key.lastIndexOf('|');
+        const targetId = key.slice(0, separator);
+        const pointDay = key.slice(separator + 1);
+        const d1Buckets = await env.DB.prepare(
+          `SELECT bucket_at,
+            CASE WHEN last_error LIKE '%monitor missed this 5-minute check%' THEN 0 ELSE total END AS total,
+            CASE WHEN last_error LIKE '%monitor missed this 5-minute check%' THEN 0 ELSE ok_count END AS ok_count,
+            CASE WHEN last_error LIKE '%monitor missed this 5-minute check%' THEN 0 ELSE sum_latency_ms END AS sum_latency_ms
+           FROM check_buckets WHERE target_id = ? AND day = ?`
+        ).bind(targetId, pointDay).all().catch(() => ({ results: [] }));
+        for (const row of d1Buckets.results || []) {
+          if (!bucketSet.has(Math.floor(Number(row.bucket_at || 0)))) continue;
+          existing.total = Math.max(0, existing.total - Number(row.total || 0));
+          existing.ok_count = Math.max(0, existing.ok_count - Number(row.ok_count || 0));
+          existing.sum_latency_ms = Math.max(0, existing.sum_latency_ms - Number(row.sum_latency_ms || 0));
+        }
+      }
+      for (const result of bufferedResults) {
+        for (const row of result.rows) {
           if (String(row.day) < String(startDay)) continue;
           const key = `${row.target_id}|${row.day}`;
           const existing = byKey.get(key);
@@ -498,9 +534,8 @@ export async function getCheckBucketSummaries(env, startDay, options = {}) {
             byKey.set(key, row);
             continue;
           }
-          // The buffer is enabled during a rolling migration.  D1 contains
-          // the prefix written before the switch, while the buffer contains
-          // the suffix written after it; additive merge preserves both.
+          // D1 may also hold a non-overlapping prefix from the pre-buffer
+          // period; after subtract-only-overlap, additive merge keeps it.
           existing.total += Number(row.total || 0);
           existing.ok_count += Number(row.ok_count || 0);
           existing.sum_latency_ms += Number(row.sum_latency_ms || 0);
