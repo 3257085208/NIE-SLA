@@ -933,9 +933,10 @@ export async function rebuildAgentTrafficPeriod(env, agentId, target = null, ts 
   }, settings);
 }
 
-export async function persistAgentTraffic(env, agentId, metrics, ts) {
-  const settings = await agentTrafficSettings(env, agentId, ts);
-  if (!settings.enabled || !env.DB || !agentId) return;
+export async function persistAgentTraffic(env, agentId, metrics, ts, options = {}) {
+  const settings = options?.settings || await agentTrafficSettings(env, agentId, ts);
+  if (!settings.enabled) return { persisted: false, reason: 'disabled' };
+  if (!env.DB || !agentId) return;
   const rxRaw = Number(metrics?.net?.rx_bytes);
   const txRaw = Number(metrics?.net?.tx_bytes);
   if (!Number.isFinite(rxRaw) || !Number.isFinite(txRaw) || rxRaw < 0 || txRaw < 0) return;

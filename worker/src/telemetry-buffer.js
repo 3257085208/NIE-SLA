@@ -10,6 +10,7 @@ import { exportTelemetryHour, maxExportAttempts, normalizeExportAttempt, timeser
 import { getPingIntervalSec } from './ping-config.js';
 import { getAdaptiveReportInterval } from './adaptive-report.js';
 import { listTrafficCorrections } from './admin/traffic-corrections.js';
+import { trafficSettingsFromTarget } from './traffic.js';
 import { pingTargetProtocol } from './ping-target-protocol.js';
 import { getCachedProxyControl, getProxyControlRows } from './admin/proxy-targets.js';
 import { decodeAgentMetricsProtobuf } from './telemetry-protobuf.js';
@@ -668,6 +669,9 @@ export class TelemetryBuffer {
         groups.set(id, group);
       }
       const noPublicIpAgents = await this.loadNoPublicIpAgents([...groups.keys()]);
+      const trafficSettingsByAgent = reports.some(report => report?.net)
+        ? await this.loadTrafficSettingsMap([...groups.keys()])
+        : new Map();
       const failures = [];
       let drained = 0;
       const removeRecord = async (item) => {
@@ -744,11 +748,17 @@ export class TelemetryBuffer {
             console.error('record agent availability failed:', String(error?.message || error));
           }
         }
+        const trafficSettings = trafficSettingsByAgent.get(agentId) || null;
         for (const item of group) {
           if (item.net && !drainState(item).trafficPersisted) {
             try {
-              await persistAgentTraffic(this.env, agentId, { net: item.net }, item.ts);
+              const outcome = await persistAgentTraffic(this.env, agentId, { net: item.net }, item.ts, trafficSettings ? { settings: trafficSettings } : {});
               drainState(item).trafficPersisted = true;
+              // Traffic is disabled for this target: there is no non-idempotent
+              // D1 effect to checkpoint, so avoid rewriting the whole report just
+              // to remember a no-op. Enabled/throttled writes keep their old
+              // durable progress semantics.
+              if (outcome?.reason === 'disabled') continue;
               await saveProgress(item);
             } catch (error) {
               groupFailed = true;
@@ -897,6 +907,33 @@ export class TelemetryBuffer {
     if (!epoch) return null;
     if (expectedEpoch != null && Number(expectedEpoch) > 0 && epoch !== Number(expectedEpoch)) return null;
     return epoch;
+  }
+
+  // One bounded target query per drain batch replaces one D1 SELECT per report
+  // when computing traffic_enabled settings. Missing/deleted targets simply
+  // fall back to persistAgentTraffic's existing lookup.
+  async loadTrafficSettingsMap(agentIds) {
+    const map = new Map();
+    const ids = [...new Set((agentIds || []).map(id => sanitizeAgentId(id)).filter(Boolean))];
+    if (!this.env?.DB || !ids.length) return map;
+    const at = nowSec();
+    for (let offset = 0; offset < ids.length; offset += 80) {
+      const chunk = ids.slice(offset, offset + 80);
+      const marks = chunk.map(() => '?').join(',');
+      let rows = null;
+      try {
+        rows = await this.env.DB.prepare(`SELECT id, traffic_enabled, traffic_quota_gb, traffic_mode, traffic_reset_day, expires_at FROM targets WHERE id IN (${marks})`).bind(...chunk).all();
+      } catch (_) {
+        try {
+          rows = await this.env.DB.prepare(`SELECT id, traffic_enabled, traffic_quota_gb, expires_at FROM targets WHERE id IN (${marks})`).bind(...chunk).all();
+        } catch (_) {}
+      }
+      for (const row of rows?.results || []) {
+        const id = sanitizeAgentId(row?.id);
+        if (id) map.set(id, trafficSettingsFromTarget(row, this.env, at));
+      }
+    }
+    return map;
   }
 
   async loadNoPublicIpAgents(agentIds) {
