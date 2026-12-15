@@ -103,6 +103,11 @@ export class TelemetryBuffer {
     this.pendingLock = Promise.resolve();
     this.bufferLock = Promise.resolve();
     this.duplicateSweepAt = 0;
+    // In-memory scheduling hints. They are intentionally not persisted:
+    // after hibernation the first alarm performs one authoritative scan, then
+    // subsequent drain alarms skip buffer scans until the next hour is due.
+    this.nextBufferFlushAtSec = 0;
+    this.exportsPending = false;
   }
 
   maxStagedReports() {
@@ -181,7 +186,12 @@ export class TelemetryBuffer {
 
   async sweepDuplicateMarkersLocked() {
     const now = Date.now();
-    if (now - this.duplicateSweepAt < 60_000) return;
+    // The dedup TTL (900s) still rejects every expired marker. Sweeping active
+    // markers every minute was pure row-read overhead; default to five minutes
+    // while allowing deployments/tests to tune within a bounded range.
+    const rawInterval = Number(this.env?.TELEMETRY_DEDUP_SWEEP_SEC ?? 300);
+    const sweepIntervalSec = Number.isFinite(rawInterval) ? Math.min(3600, Math.max(60, Math.floor(rawInterval))) : 300;
+    if (now - this.duplicateSweepAt < sweepIntervalSec * 1000) return;
     this.duplicateSweepAt = now;
     const rows = await this.listStorageEntries(PENDING_REPORT_DEDUP_PREFIX);
     const nowSeconds = nowSec();
@@ -587,13 +597,31 @@ export class TelemetryBuffer {
       const retryAt = Date.now() + 60_000;
       if (existing == null || existing > retryAt) await this.state.storage.setAlarm(retryAt).catch(() => {});
     }
-    try {
-      await this.flushCompletedHours(nowSec());
-    } catch (error) {
-      console.error('flush completed hours failed:', String(error?.message || error));
-      const existing = await this.state.storage.getAlarm();
-      const retryAt = Date.now() + 5 * 60 * 1000;
-      if (existing == null || existing > retryAt) await this.state.storage.setAlarm(retryAt).catch(() => {});
+    const now = nowSec();
+    // Drain alarms normally fire every TELEMETRY_REPORT_DRAIN_SEC (often 300s)
+    // while completed-hour chunks only become eligible on the next archive
+    // boundary. Do not list/deserialize every live chunk on those early alarms.
+    // Pending timeseries exports keep their own retry cadence and bypass this.
+    if (this.exportsPending || !this.nextBufferFlushAtSec || now >= this.nextBufferFlushAtSec) {
+      try {
+        await this.flushCompletedHours(now);
+      } catch (error) {
+        this.nextBufferFlushAtSec = 0;
+        console.error('flush completed hours failed:', String(error?.message || error));
+        const existing = await this.state.storage.getAlarm();
+        const retryAt = Date.now() + 5 * 60 * 1000;
+        if (existing == null || existing > retryAt) await this.state.storage.setAlarm(retryAt).catch(() => {});
+      }
+    } else {
+      // A consumed drain alarm is gone even when the buffer archive is not due
+      // yet. Persist the next boundary so the last chunks still flush when no
+      // further reports arrive.
+      try {
+        await this.scheduleAlarmIfSooner(Math.max(1000, this.nextBufferFlushAtSec * 1000 - Date.now()));
+      } catch (error) {
+        this.nextBufferFlushAtSec = 0;
+        console.error('reschedule buffer flush failed:', String(error?.message || error));
+      }
     }
   }
 
@@ -1217,6 +1245,7 @@ export class TelemetryBuffer {
       completed.set(groupKey, item);
     }
     let retry = false;
+    let remainingRows = rows.size;
     for (const item of completed.values()) {
       try {
         let merged = emptyBuffer(item.agentId, item.hour);
@@ -1224,18 +1253,27 @@ export class TelemetryBuffer {
         await flushHour(this.env, merged);
         await this.queueExport(item.agentId, item.hour);
         for (const key of item.keys) await this.state.storage.delete(key);
+        remainingRows = Math.max(0, remainingRows - item.keys.length);
       } catch (error) {
         retry = true;
         console.error('telemetry buffer flush failed:', String(error?.message || error));
       }
     }
     await this.flushPendingExports(currentAt);
-    if (retry) await this.scheduleAlarmIfSooner(5 * 60 * 1000);
-    else if ((await this.bufferRows(1)).size) await this.scheduleFlush();
+    if (retry) {
+      this.nextBufferFlushAtSec = 0;
+      await this.scheduleAlarmIfSooner(5 * 60 * 1000);
+    } else if (remainingRows > 0) {
+      this.nextBufferFlushAtSec = hourStart(currentAt) + flushInterval + FLUSH_GRACE_SEC + 30;
+      await this.scheduleFlush();
+    } else {
+      this.nextBufferFlushAtSec = 0;
+    }
   }
 
   async queueExport(rawAgentId, hour) {
     if (!timeseriesExportEnabled(this.env)) return;
+    this.exportsPending = true;
     const agentId = sanitizeAgentId(rawAgentId);
     const key = `${EXPORT_PREFIX}${agentId}:${hourStart(hour)}`;
     const current = normalizeExportAttempt(await this.state.storage.get(key));
@@ -1243,7 +1281,7 @@ export class TelemetryBuffer {
   }
 
   async flushPendingExports(currentAt) {
-    if (!timeseriesExportEnabled(this.env)) return;
+    if (!timeseriesExportEnabled(this.env)) { this.exportsPending = false; return; }
     const rows = await this.listStorageEntries(EXPORT_PREFIX);
     let retry = false;
     for (const [key, value] of rows) {
@@ -1274,6 +1312,7 @@ export class TelemetryBuffer {
         retry = true;
       }
     }
+    this.exportsPending = retry;
     if (retry) await this.scheduleAlarmIfSooner(5 * 60 * 1000);
   }
 

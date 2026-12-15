@@ -682,6 +682,42 @@ assert.equal(legacyReadRequests.length, 1, 'migration runs once per Agent');
   assert.equal((await raceStorage.list({ prefix: 'chunk:' })).size, 0, 'the flushed chunk is removed only after archiving both points');
 }
 
+// Drain alarms happen every few minutes while completed-hour chunks only become
+// eligible on the archive boundary. Early alarms must not list every live chunk.
+{
+  const storage = memoryStorage();
+  const alarmBuffer = new TelemetryBuffer({ storage }, testEnv({ TELEMETRY_FLUSH_INTERVAL_SEC: '3600' }));
+  const now = nowSec();
+  await append(alarmBuffer, { agent_id: 'alarm-gate-a', points: [{ ts: now, cpu: 1 }], pings: [], proxy_checks: [] });
+  assert.ok(alarmBuffer.nextBufferFlushAtSec > now, 'current-hour chunk schedules the next archive boundary');
+  let scans = 0;
+  const originalBufferRows = alarmBuffer.bufferRows.bind(alarmBuffer);
+  alarmBuffer.bufferRows = async (...args) => { scans += 1; return originalBufferRows(...args); };
+  await alarmBuffer.alarm();
+  assert.equal(scans, 0, 'early drain alarm must not scan live chunks');
+  assert.equal(await storage.getAlarm(), alarmBuffer.nextBufferFlushAtSec * 1000, 'skipped alarm must preserve the next archive boundary');
+  alarmBuffer.nextBufferFlushAtSec = now - 1;
+  scans = 0;
+  await alarmBuffer.alarm();
+  assert.equal(scans, 1, 'due alarm scans once and avoids the redundant bufferRows(1) probe');
+}
+
+// Expired duplicate markers still stop matching immediately via expires_at;
+// cleanup itself is rate-limited to the configured sweep interval.
+{
+  const storage = memoryStorage();
+  const sweepBuffer = new TelemetryBuffer({ storage }, testEnv({ TELEMETRY_DEDUP_SWEEP_SEC: '300' }));
+  await storage.put('pending:report-idem:expired-a', { expires_at: nowSec() - 10 });
+  await sweepBuffer.sweepDuplicateMarkersLocked();
+  assert.equal(await storage.get('pending:report-idem:expired-a'), undefined, 'first sweep removes expired markers');
+  await storage.put('pending:report-idem:expired-b', { expires_at: nowSec() - 10 });
+  await sweepBuffer.sweepDuplicateMarkersLocked();
+  assert.ok(await storage.get('pending:report-idem:expired-b'), 'default five-minute sweep window suppresses immediate rescans');
+  sweepBuffer.duplicateSweepAt = Date.now() - 301000;
+  await sweepBuffer.sweepDuplicateMarkersLocked();
+  assert.equal(await storage.get('pending:report-idem:expired-b'), undefined, 'markers are cleaned once the interval elapses');
+}
+
 console.log('durable telemetry buffer tests passed');
 
 function testEnv(extra = {}) {
