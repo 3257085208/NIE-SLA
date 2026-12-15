@@ -14,7 +14,7 @@ const SOCKET_SWEEP_MS = 60 * 1000;
 // attachment for every message turns the public read path into a write
 // amplifier, so persist last_seen_at at this bounded cadence instead.  The
 // persisted value is always younger than the 90s default idle lease.
-const DEFAULT_ATTACHMENT_TOUCH_INTERVAL_MS = 30 * 1000;
+const DEFAULT_ATTACHMENT_TOUCH_INTERVAL_MS = 60 * 1000;
 
 /**
  * Public status updates use a separate hibernating WebSocket Durable Object.
@@ -122,7 +122,9 @@ export class StatusStream {
     if (!attachment) return;
     const now = Date.now();
     const lastSeenAt = Number(attachment.last_seen_at || 0);
-    const interval = envNumber(this.env, 'STATUS_STREAM_ATTACHMENT_TOUCH_SEC', DEFAULT_ATTACHMENT_TOUCH_INTERVAL_MS / 1000, 5, 60) * 1000;
+    const configuredInterval = envNumber(this.env, 'STATUS_STREAM_ATTACHMENT_TOUCH_SEC', DEFAULT_ATTACHMENT_TOUCH_INTERVAL_MS / 1000, 5, 60) * 1000;
+    const maxIdleMs = envNumber(this.env, 'STATUS_STREAM_MAX_IDLE_SEC', DEFAULT_MAX_IDLE_MS / 1000, 30, 3_600) * 1000;
+    const interval = Math.max(1000, Math.min(configuredInterval, maxIdleMs / 2));
     // Keep the first touch after a long idle period (last_seen_at is stale),
     // but do not serialize an identical attachment for every ping.
     if (lastSeenAt && now - lastSeenAt < interval) return;

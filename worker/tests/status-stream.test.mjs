@@ -56,7 +56,7 @@ assert.deepEqual(await response.json(), { ok: true, skipped: true, reason: 'no_e
 const writes = { count: 0 };
 const liveSocket = {
   sent: [],
-  attachment: { channel: 'public-status', protocol: 1, ip: '203.0.113.9', opened_at: Date.now() - 40_000, last_seen_at: Date.now() - 40_000 },
+  attachment: { channel: 'public-status', protocol: 1, ip: '203.0.113.9', opened_at: Date.now() - 70_000, last_seen_at: Date.now() - 70_000 },
   send(value) { this.sent.push(JSON.parse(value)); },
   deserializeAttachment() { return structuredClone(this.attachment); },
   serializeAttachment(value) { writes.count += 1; this.attachment = structuredClone(value); },

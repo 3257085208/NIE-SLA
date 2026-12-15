@@ -81,7 +81,15 @@ export async function onRequest(context) {
   if (!apiBase) return failClosed(500, 'Pages API proxy is missing NIE_SLA_API_BASE');
 
   const sourceUrl = new URL(context.request.url);
-  const targetUrl = new URL(sourceUrl.pathname + sourceUrl.search, apiBase);
+  let baseUrl;
+  try { baseUrl = new URL(apiBase); } catch (_) { return failClosed(500, 'Pages API proxy has an invalid NIE_SLA_API_BASE'); }
+  // A protocol-relative path (`//evil.example/x`) would override the base host
+  // when resolved by WHATWG URL. Keep exactly one leading slash and verify the
+  // origin again after resolution so this proxy can never become an open relay.
+  if (sourceUrl.pathname.startsWith('//')) return failClosed(400, 'Pages API proxy path escapes the configured API origin');
+  const relativePath = `/${sourceUrl.pathname.replace(/^\/+/, '')}`;
+  const targetUrl = new URL(relativePath + sourceUrl.search, baseUrl);
+  if (targetUrl.origin !== baseUrl.origin) return failClosed(400, 'Pages API proxy path escapes the configured API origin');
   const headers = new Headers(context.request.headers);
   headers.set('Host', targetUrl.host);
 

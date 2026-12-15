@@ -559,6 +559,12 @@ const missingProxyBody = await missingProxyBase.json();
 assert.equal(missingProxyBody.ok, false);
 assert.match(missingProxyBody.error, /NIE_SLA_API_BASE/);
 assert.equal(proxyUpstreamCalls, 0, 'the proxy must not attempt an upstream call while unconfigured');
+const hostEscape = await apiProxyRequest({
+  request: new Request('https://status.example//evil.example/steal'),
+  env: { NIE_SLA_API_BASE: 'https://api.example' },
+});
+assert.equal(hostEscape.status, 400, 'protocol-relative paths must not escape the configured API origin');
+assert.equal(proxyUpstreamCalls, 0, 'a host-escape path must not be fetched');
 
 let proxiedRequest = null;
 globalThis.fetch = async (input, init = {}) => {
