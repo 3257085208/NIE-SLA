@@ -963,7 +963,7 @@ async function sendWebhook(env, settings, payload = {}) {
       const contentTypeKey = Object.keys(headers).find((key) => key.toLowerCase() === 'content-type');
       if (!contentTypeKey) headers['content-type'] = 'application/json';
       const contentType = String(contentTypeKey ? headers[contentTypeKey] : 'application/json');
-      if (contentType.includes('json')) {
+      if (contentType.toLowerCase().includes('json')) {
         // Escape placeholder values for JSON bodies: a target name containing
         // a quote or newline previously produced invalid JSON.
         for (const key of Object.keys(context)) {
@@ -1178,7 +1178,7 @@ function recordChannelFailure(backoff, channel, error, now) {
   backoff[channel] = {
     failures,
     next_at: now + channelRetryDelaySec(failures),
-    error: String(error || '').slice(0, 200),
+    error: sanitizeAlertError(error),
     updated_at: now,
   };
 }
@@ -1253,7 +1253,7 @@ async function drainPendingDeliveries(env, settings, channels, queue, backoff, n
       error: `第 ${attempts} 次重试失败：${String(result.error || '')}${exhausted ? '（已达重试上限，停止投递）' : ''}`,
     });
     if (exhausted) continue;
-    queue[writeIndex] = { ...entry, attempts, next_at: now + channelRetryDelaySec(attempts), last_error: String(result.error || '').slice(0, 200) };
+    queue[writeIndex] = { ...entry, attempts, next_at: now + channelRetryDelaySec(attempts), last_error: sanitizeAlertError(result.error) };
     writeIndex += 1;
   }
   queue.length = writeIndex;
@@ -1271,9 +1271,17 @@ async function finishAlertRun(env, result) {
     await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
       WHERE app_meta.updated_at <= ?`)
-      .bind('alert_last_result', value, now, now - 300).run();
+      .bind('alert_last_result', value, now, now - 60).run();
   } catch (_) {}
   return result;
+}
+
+export function sanitizeAlertError(value) {
+  return String(value || '')
+    .replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>')
+    .replace(/re_[A-Za-z0-9_-]+/g, 're_<redacted>')
+    .replace(/([?&](?:key|token|access_token|secret|sendkey|device_key)=)[^&\s"']+/gi, '$1<redacted>')
+    .slice(0, 200);
 }
 
 function sanitizeAlertErrors(errors) {
@@ -1281,11 +1289,7 @@ function sanitizeAlertErrors(errors) {
     target_id: item?.target_id || '',
     rule_key: item?.rule_key || '',
     channel: item?.channel || '',
-    error: String(item?.error || '')
-      .replace(/bot\d+:[A-Za-z0-9_-]+/g, 'bot<redacted>')
-      .replace(/re_[A-Za-z0-9_-]+/g, 're_<redacted>')
-      .replace(/([?&](?:key|token|access_token|secret|sendkey|device_key)=)[^&\s"']+/gi, '$1<redacted>')
-      .slice(0, 300),
+    error: sanitizeAlertError(item?.error),
   }));
 }
 

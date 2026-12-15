@@ -67,13 +67,34 @@ export class ProbeHistoryBuffer {
     this.memMetaPut = false;
     this.isHub = String(state?.id?.name || '') === PROBE_HISTORY_HUB_INSTANCE;
     this.migratedTargets = new Set();
+    // Appends and alarm flushes share one serialization point so a read-modify-
+    // write of a daily row can never overwrite a concurrent append, and a
+    // running flush cannot validate and delete a row that just changed.
+    this.writeLock = Promise.resolve();
+  }
+
+  async withWriteLock(callback) {
+    let release;
+    const previous = this.writeLock;
+    this.writeLock = new Promise((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await callback();
+    } finally {
+      release();
+    }
   }
 
   async fetch(request) {
     if (!internalRequestAuthorized(request, this.env)) return json({ ok: false, error: '未授权' }, 401);
     const url = new URL(request.url);
     if (request.method === 'POST' && url.pathname === '/append') {
-      return json(await this.append(await request.json()));
+      try {
+        return json(await this.append(await request.json()));
+      } catch (error) {
+        console.error('persist probe history append failed:', String(error?.message || error));
+        return json({ ok: false, error: 'SLA 历史缓冲写入失败，请稍后重试', retryable: true }, 503);
+      }
     }
     if (request.method === 'GET' && url.pathname === '/read') {
       return json(await this.read({
@@ -119,7 +140,14 @@ export class ProbeHistoryBuffer {
       return json(await this.exportLegacyBuffers());
     }
     if (request.method === 'POST' && url.pathname === '/delete') {
-      await this.state.storage.deleteAll();
+      await this.withWriteLock(async () => {
+        await this.state.storage.deleteAll();
+        this.memDays.clear();
+        this.memDayAttempts.clear();
+        this.archiveAttempts.clear();
+        this.migratedTargets.clear();
+        this.memMetaPut = false;
+      });
       return json({ ok: true });
     }
     return new Response(null, { status: 404 });
@@ -185,6 +213,10 @@ export class ProbeHistoryBuffer {
   }
 
   async appendLocal(targetId, writes) {
+    return this.withWriteLock(() => this.appendLocalLocked(targetId, writes));
+  }
+
+  async appendLocalLocked(targetId, writes) {
     if (!this.memMetaPut && !this.isHub) {
       await this.state.storage.put('meta', { target_id: targetId, schema: SCHEMA });
       this.memMetaPut = true;
@@ -199,18 +231,37 @@ export class ProbeHistoryBuffer {
       incoming.set(day, list);
     }
     if (!incoming.size) return { accepted: false, days: 0, points: 0 };
-    const configuredLimit = Number(this.env.PROBE_HISTORY_MAX_POINTS_PER_DAY || 10_000);
-    const perKeyLimit = Number.isFinite(configuredLimit)
-      ? Math.min(100_000, Math.max(100, Math.floor(configuredLimit)))
-      : 10_000;
+    const storage = this.state.storage;
     for (const [day, points] of incoming) {
-      const key = `${targetId}|${day}`;
-      const merged = (this.memDays.get(key) || []).concat(points);
-      // The per-day point cap was previously only applied at flush time, so
-      // the in-memory day buffer could grow without bound between alarms.
-      this.memDays.set(key, merged.length > perKeyLimit ? merged.slice(-perKeyLimit) : merged);
+      const storageKey = this.isHub ? hubDayKey(targetId, day) : `${DAY_PREFIX}${day}`;
+      const existing = await storage.get(storageKey);
+      const before = mergeDay(existing, targetId, day, [], this.env).points;
+      const merged = mergeDay(existing, targetId, day, points, this.env);
+      const beforeByTs = new Map(before.map(point => [point.checked_at, JSON.stringify(point)]));
+      const changed = merged.points.some(point => beforeByTs.get(point.checked_at) !== JSON.stringify(point));
+      if (!changed && existing) {
+        // A retry of an already durable append is accepted idempotently. It
+        // must not clear an archive confirmation marker and force a rewrite.
+        this.rememberMemDay(targetId, day, points);
+        continue;
+      }
+      const next = { ...(existing || {}), ...merged };
+      // New points invalidate any previous archive confirmation so the merged
+      // day is uploaded again instead of being treated as already archived.
+      next.archived_at = null;
+      next.confirm_fails = 0;
+      await storage.put(storageKey, next);
+      this.memDayAttempts.delete(`${targetId}|${day}`);
+      this.archiveAttempts.delete(`${targetId}|${day}`);
+      this.rememberMemDay(targetId, day, points);
     }
     return { accepted: true, days: incoming.size, points: [...incoming.values()].reduce((sum, rows) => sum + rows.length, 0) };
+  }
+
+  rememberMemDay(targetId, day, points) {
+    const memoryKey = `${targetId}|${day}`;
+    const merged = mergeDay(null, targetId, day, [...(this.memDays.get(memoryKey) || []), ...points], this.env);
+    this.memDays.set(memoryKey, merged.points);
   }
 
   async read({ targetId = null, fromDay, toDay, since = 0, until = nowSec() } = {}) {
@@ -341,6 +392,10 @@ export class ProbeHistoryBuffer {
   }
 
   async flushCompletedDays(currentDay = dayFromSec(nowSec(), this.env)) {
+    return this.withWriteLock(() => this.flushCompletedDaysLocked(currentDay));
+  }
+
+  async flushCompletedDaysLocked(currentDay = dayFromSec(nowSec(), this.env)) {
     if (!this.env.ARCHIVE) return { ok: true, skipped: true, reason: 'missing_archive' };
     const rows = await this.state.storage.list({ prefix: this.isHub ? HUB_DAY_PREFIX : DAY_PREFIX });
     let flushed = 0;
@@ -475,6 +530,10 @@ export class ProbeHistoryBuffer {
   }
 
   async flushMemDays() {
+    return this.withWriteLock(() => this.flushMemDaysLocked());
+  }
+
+  async flushMemDaysLocked() {
     if (!this.memDays.size) return;
     const currentDay = dayFromSec(nowSec(), this.env);
     const failed = new Map();

@@ -54,6 +54,7 @@ const REPORT_MAX_PINGS: usize = 5_000;
 // ping/proxy targets in one plan.
 const MAX_CONTROL_PING_TARGETS: usize = 500;
 const MAX_CONTROL_PROXY_TARGETS: usize = 200;
+const MAX_CONTROL_RESPONSE_BYTES: usize = 2_000_000;
 const REPORT_MAX_PROXY_CHECKS: usize = 100;
 const MAX_PROXY_QUEUE_CAPACITY: usize = 1_000;
 const UPLOAD_STALL_SEC: u64 = 180;
@@ -66,6 +67,9 @@ const MAX_PING_QUEUE_CAPACITY: usize = 10_000;
 const TCP_PING_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_PING_RESOLVED_ADDRESSES: usize = 8;
 const WS_READ_TIMEOUT: Duration = Duration::from_secs(45);
+const WS_SUBMIT_DEADLINE: Duration = Duration::from_secs(15);
+const WS_MAX_CONTROL_FRAMES: usize = 32;
+const WS_COMMAND_CHANNEL_CAPACITY: usize = 1;
 const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_RETRY_MIN_DELAY: Duration = Duration::from_secs(60);
 const WS_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
@@ -108,7 +112,7 @@ struct HttpClient {
 
 #[derive(Clone)]
 struct WsUploader {
-    tx: mpsc::Sender<WsCommand>,
+    tx: mpsc::SyncSender<WsCommand>,
 }
 
 enum WsCommand {
@@ -1378,7 +1382,7 @@ fn disk_info(total: u64, avail: u64) -> DiskInfo {
 }
 
 fn spawn_ws_uploader(cfg: Config) -> WsUploader {
-    let (tx, rx) = mpsc::channel::<WsCommand>();
+    let (tx, rx) = mpsc::sync_channel::<WsCommand>(WS_COMMAND_CHANNEL_CAPACITY);
     let rx = Arc::new(Mutex::new(rx));
     supervisor::respawn_loop("ws-uploader", move || run_ws_uploader(&cfg, &rx));
     WsUploader { tx }
@@ -1466,24 +1470,50 @@ fn submit_ws_payload(
             .send(Message::Text(body.into()))
             .context("send metrics WebSocket frame")?,
     }
+    let deadline = Instant::now() + WS_SUBMIT_DEADLINE;
+    let mut control_frames = 0usize;
     loop {
-        match ws.read().context("read metrics WebSocket response")? {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(anyhow!("metrics WebSocket response deadline exceeded"));
+        }
+        let remaining = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(100));
+        set_ws_read_timeout(ws, Some(remaining))?;
+        let message = ws.read().context("read metrics WebSocket response")?;
+        match message {
             Message::Text(text) => {
                 let value: serde_json::Value = serde_json::from_str(text.as_ref())
                     .context("parse metrics WebSocket response")?;
                 if value.get("type").and_then(serde_json::Value::as_str) == Some("ready") {
+                    control_frames += 1;
+                    if control_frames > WS_MAX_CONTROL_FRAMES {
+                        return Err(anyhow!("too many metrics WebSocket control frames"));
+                    }
                     continue;
                 }
-                return parse_submit_response(text.as_ref());
+                let parsed = parse_submit_response(text.as_ref());
+                let _ = set_ws_read_timeout(ws, Some(WS_READ_TIMEOUT));
+                return parsed;
             }
             Message::Ping(payload) => {
+                control_frames += 1;
+                if control_frames > WS_MAX_CONTROL_FRAMES {
+                    return Err(anyhow!("too many metrics WebSocket control frames"));
+                }
                 ws.send(Message::Pong(payload))
                     .context("send metrics WebSocket pong")?;
             }
             Message::Close(frame) => {
                 return Err(anyhow!("metrics WebSocket closed: {:?}", frame));
             }
-            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
+            Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {
+                control_frames += 1;
+                if control_frames > WS_MAX_CONTROL_FRAMES {
+                    return Err(anyhow!("too many metrics WebSocket control frames"));
+                }
+            }
         }
     }
 }
@@ -1559,25 +1589,40 @@ fn connect_ws_with_timeout<Req: IntoClientRequest>(
     ))
 }
 
+fn set_ws_read_timeout(
+    ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
+    timeout: Option<Duration>,
+) -> Result<()> {
+    match ws.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+            stream
+                .set_read_timeout(timeout)
+                .context("set metrics WebSocket read timeout")?;
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            stream
+                .sock
+                .set_read_timeout(timeout)
+                .context("set metrics WebSocket TLS read timeout")?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn set_ws_io_timeout(
     ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
 ) -> Result<()> {
     let read_timeout = Some(WS_READ_TIMEOUT);
     let write_timeout = Some(WS_READ_TIMEOUT);
+    set_ws_read_timeout(ws, read_timeout)?;
     match ws.get_mut() {
         tungstenite::stream::MaybeTlsStream::Plain(stream) => {
-            stream
-                .set_read_timeout(read_timeout)
-                .context("set metrics WebSocket read timeout")?;
             stream
                 .set_write_timeout(write_timeout)
                 .context("set metrics WebSocket write timeout")?;
         }
         tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
-            stream
-                .sock
-                .set_read_timeout(read_timeout)
-                .context("set metrics WebSocket TLS read timeout")?;
             stream
                 .sock
                 .set_write_timeout(write_timeout)
@@ -1623,7 +1668,7 @@ fn submit(
         let (response_tx, response_rx) = mpsc::channel();
         if uploader
             .tx
-            .send(WsCommand::Submit {
+            .try_send(WsCommand::Submit {
                 body: ws_body,
                 binary,
                 response: response_tx,
@@ -1664,6 +1709,11 @@ fn submit(
 fn parse_submit_response(response: &str) -> Result<WsSubmitResponse> {
     let value: serde_json::Value =
         serde_json::from_str(response).context("parse metrics response JSON")?;
+    if value.get("dropped").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(anyhow!(
+            "Worker dropped only part of the metrics batch; retaining local samples"
+        ));
+    }
     if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         let message = value
             .get("error")
@@ -1812,6 +1862,11 @@ fn fetch_ping_targets(cfg: &Config, http: &HttpClient) -> Result<PingPlan> {
         percent_encode_query(&cfg.agent_id)
     );
     let text = http.get(&url, &cfg.token)?;
+    if text.len() > MAX_CONTROL_RESPONSE_BYTES {
+        return Err(anyhow!(
+            "ping target response exceeds {MAX_CONTROL_RESPONSE_BYTES} bytes"
+        ));
+    }
     let value: serde_json::Value = serde_json::from_str(&text)?;
     if !value.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         let error = value
@@ -1825,9 +1880,13 @@ fn fetch_ping_targets(cfg: &Config, http: &HttpClient) -> Result<PingPlan> {
         .and_then(|v| v.as_array())
         .into_iter()
         .flatten()
+        .take(MAX_CONTROL_PING_TARGETS)
         .filter_map(|item| {
-            let id = item.get("id")?.as_str()?.to_string();
-            let target = item.get("target")?.as_str()?.to_string();
+            let id: String = item.get("id")?.as_str()?.chars().take(64).collect();
+            if id.is_empty() {
+                return None;
+            }
+            let target: String = item.get("target")?.as_str()?.chars().take(255).collect();
             let enabled = item
                 .get("enabled")
                 .and_then(|v| v.as_bool())
@@ -1879,6 +1938,11 @@ fn fetch_proxy_targets(
         percent_encode_query(&cfg.agent_id)
     );
     let text = http.get(&url, &cfg.token)?;
+    if text.len() > MAX_CONTROL_RESPONSE_BYTES {
+        return Err(anyhow!(
+            "proxy target response exceeds {MAX_CONTROL_RESPONSE_BYTES} bytes"
+        ));
+    }
     let value: serde_json::Value = serde_json::from_str(&text)?;
     if !value
         .get("ok")
@@ -1896,6 +1960,7 @@ fn fetch_proxy_targets(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
+        .take(MAX_CONTROL_PROXY_TARGETS)
         .filter_map(|item| match proxy::ProxyTarget::from_json(item) {
             Ok(target) if target.is_enabled() => Some(target),
             _ => None,
@@ -3706,6 +3771,10 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("D1 unavailable")
+        );
+        assert!(
+            parse_submit_response(r#"{"ok":true,"dropped":true}"#).is_err(),
+            "a dropped report must never be acknowledged as locally consumed"
         );
         assert!(parse_submit_response("not-json").is_err());
     }

@@ -1,6 +1,23 @@
 import { MAX_AGENT_PAYLOAD_BYTES } from './utils.js';
 
 const MAX_FRAME_BYTES = MAX_AGENT_PAYLOAD_BYTES;
+// Keep decoded cardinality aligned with the business limits enforced later by
+// metrics.js.  Without these checks a 1 MB frame containing thousands of empty
+// repeated messages expands into tens of MB of JavaScript objects before the
+// normalizers get a chance to reject it.
+const MAX_SAMPLES = 910;
+const MAX_PING_POINTS = 5_000;
+const MAX_PING_SERIES = 5_000;
+const MAX_PROXY_CHECKS = 100;
+const MAX_VPS_TEMPERATURE_SENSORS = 128;
+const MAX_VPS_DISKS = 16;
+const MAX_NESTING_DEPTH = 8;
+const MAX_STRING_BYTES = 64 * 1024;
+const MAX_TOTAL_STRING_BYTES = 512 * 1024;
+const MAX_CAPABILITIES_BYTES = 64 * 1024;
+// Fixed-schema messages are small; this bounds the total number of objects a
+// frame can make the decoder allocate even if a future schema adds nesting.
+const MAX_DECODED_ITEMS = 50_000;
 
 // This decoder mirrors agent/src/telemetry_proto.rs.  It deliberately accepts
 // only the fields used by the Agent telemetry schema and skips unknown fields
@@ -33,7 +50,7 @@ export function decodeAgentMetricsProtobuf(input) {
         body.agent_version = reader.string();
         break;
       case 5:
-        body.capabilities = parseJson(reader.bytes());
+        body.capabilities = parseJson(reader.bytes(MAX_CAPABILITIES_BYTES), reader);
         break;
       case 6:
         body.metrics = decodeMetrics(reader.message());
@@ -77,10 +94,22 @@ function decodeMetrics(reader) {
       case 9: value.diskio = decodeDiskio(reader.message()); break;
       case 10: value.uptime_sec = reader.varint(); break;
       case 11: value.stats = decodeAggStats(reader.message()); break;
-      case 12: samples.push(decodeSample(reader.message())); break;
+      case 12:
+        if (reader.budget.samples >= MAX_SAMPLES) throw new Error(`Agent Protobuf samples 数量超限（上限 ${MAX_SAMPLES}）`);
+        reader.budget.samples += 1;
+        samples.push(decodeSample(reader.message()));
+        break;
       case 13: value.vps_info = decodeVpsInfo(reader.message()); break;
-      case 14: pingSeries.push(decodePingSeries(reader.message())); break;
-      case 15: proxyChecks.push(decodeProxyCheck(reader.message())); break;
+      case 14:
+        if (reader.budget.pingSeries >= MAX_PING_SERIES) throw new Error(`Agent Protobuf ping series 数量超限（上限 ${MAX_PING_SERIES}）`);
+        reader.budget.pingSeries += 1;
+        pingSeries.push(decodePingSeries(reader.message()));
+        break;
+      case 15:
+        if (reader.budget.proxyChecks >= MAX_PROXY_CHECKS) throw new Error(`Agent Protobuf proxy checks 数量超限（上限 ${MAX_PROXY_CHECKS}）`);
+        reader.budget.proxyChecks += 1;
+        proxyChecks.push(decodeProxyCheck(reader.message()));
+        break;
       default: reader.skip(wire);
     }
   }
@@ -213,6 +242,7 @@ function decodeSample(reader) {
 }
 
 function decodeVpsInfo(reader) {
+  reader.meterItems();
   const value = {
     cpu_model: '', cpu_cores: 0, physical_cores: 0, arch: '', total_mem_mb: 0,
     total_swap_mb: 0, total_disk_gb: 0, os: '', kernel: '', virtualization: '',
@@ -235,9 +265,11 @@ function decodeVpsInfo(reader) {
     else if (field === 13) value.gpu_accessible = reader.varint() === 1;
     else if (field >= 14 && field <= 19) value[optional[field - 14]] = reader.fixed64();
     else if (field === 20) {
+      if ((value.temperature_sensors?.length || 0) >= MAX_VPS_TEMPERATURE_SENSORS) throw new Error('Agent Protobuf 温度传感器数量超限');
       const sensor = decodeSensor(reader.message());
       (value.temperature_sensors ||= []).push(sensor);
     } else if (field === 21) {
+      if ((value.disk_list?.length || 0) >= MAX_VPS_DISKS) throw new Error('Agent Protobuf 磁盘列表数量超限');
       const entry = decodeDiskEntry(reader.message());
       (value.disk_list ||= []).push(entry);
     } else reader.skip(wire);
@@ -272,12 +304,15 @@ function decodeSensor(reader) {
 }
 
 function decodePingSeries(reader) {
+  reader.meterItems();
   const value = { target_id: '', t0: 0, dt: [], latency_ms: [], ok: [] };
   while (!reader.done()) {
     const [field, wire] = reader.key();
     if (field === 1) value.target_id = reader.string();
     else if (field === 2) value.t0 = reader.varint();
     else if (field === 3) {
+      if (reader.budget.pingPoints >= MAX_PING_POINTS) throw new Error(`Agent Protobuf ping 点数量超限（上限 ${MAX_PING_POINTS}）`);
+      reader.budget.pingPoints += 1;
       const point = decodePingPoint(reader.message());
       value.dt.push(point.dt);
       value.latency_ms.push(point.latency_ms);
@@ -300,6 +335,7 @@ function decodePingPoint(reader) {
 }
 
 function decodeProxyCheck(reader) {
+  reader.meterItems();
   const value = {
     target_id: '', name: '', protocol: '', ts: 0, latency_ms: null,
     handshake_ms: null, first_byte_ms: null, total_ms: null,
@@ -323,8 +359,9 @@ function decodeProxyCheck(reader) {
   return value;
 }
 
-function parseJson(bytes) {
+function parseJson(bytes, reader = null) {
   try {
+    reader?.meterStringBytes(bytes.byteLength);
     const value = JSON.parse(new TextDecoder().decode(bytes));
     return value && typeof value === 'object' ? value : null;
   } catch (_) {
@@ -339,10 +376,27 @@ function toBytes(input) {
 }
 
 class ProtoReader {
-  constructor(bytes) {
+  constructor(bytes, depth = 0, budget = null) {
     this.data = bytes;
     this.offset = 0;
     this.currentWire = null;
+    this.depth = depth;
+    this.budget = budget || { stringBytes: 0, samples: 0, pingSeries: 0, pingPoints: 0, proxyChecks: 0, items: 0 };
+  }
+
+  meterStringBytes(length) {
+    if (!Number.isSafeInteger(length) || length < 0 || length > MAX_STRING_BYTES) {
+      throw new Error(`Agent Protobuf 字符串过大（上限 ${MAX_STRING_BYTES} 字节）`);
+    }
+    this.budget.stringBytes += length;
+    if (this.budget.stringBytes > MAX_TOTAL_STRING_BYTES) {
+      throw new Error(`Agent Protobuf 字符串预算超限（上限 ${MAX_TOTAL_STRING_BYTES} 字节）`);
+    }
+  }
+
+  meterItems(count = 1) {
+    this.budget.items += count;
+    if (this.budget.items > MAX_DECODED_ITEMS) throw new Error('Agent Protobuf 解码对象数量超限');
   }
 
   done() { return this.offset >= this.data.length; }
@@ -384,18 +438,30 @@ class ProtoReader {
     return value;
   }
 
-  bytes() {
+  bytes(maxBytes = Infinity) {
     this.expectWire(2);
     const length = this.rawVarint();
+    if (Number.isFinite(maxBytes) && length > maxBytes) throw new Error('Agent Protobuf 字节字段过大');
     this.ensure(length);
     const value = this.data.subarray(this.offset, this.offset + length);
     this.offset += length;
     return value;
   }
 
-  string() { return new TextDecoder('utf-8', { fatal: true }).decode(this.bytes()); }
+  string() {
+    this.expectWire(2);
+    const length = this.rawVarint();
+    this.meterStringBytes(length);
+    this.ensure(length);
+    const bytes = this.data.subarray(this.offset, this.offset + length);
+    this.offset += length;
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  }
 
-  message() { return new ProtoReader(this.bytes()); }
+  message() {
+    if (this.depth + 1 > MAX_NESTING_DEPTH) throw new Error('Agent Protobuf 嵌套层级超限');
+    return new ProtoReader(this.bytes(), this.depth + 1, this.budget);
+  }
 
   skip(wire) {
     if (wire === 0) this.rawVarint();

@@ -3,7 +3,7 @@ set -eu
 
 BASE_URL="${NIE_SLA_AGENT_BASE_URL:-${NSTATUS_AGENT_BASE_URL:-https://status.example.com}}"
 BASE_URL="${BASE_URL%/}"
-DEFAULT_SETUP_SHA256="040149a51995756e2f100fd4e4c910f8300137f27cc5d0c1d78e989f004e7263"
+DEFAULT_SETUP_SHA256="05e9db40c89120b89bc6fd747c1b41ef06175461b94e286ea2030c05354addb4"
 
 need_root() {
   if [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then

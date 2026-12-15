@@ -262,8 +262,11 @@ function isSafeImageUrl(value) {
   if (!isSafeHttpUrl(value)) return false;
   let u;
   try { u = assertPublicHttpUrl(value); } catch (_) { return false; }
-
-  return !/[<>"']/.test(value) && u.pathname.length < 1024;
+  // The image broker and the /api/nq/:id/image proxy only fetch HTTPS URLs.
+  // Accepting http: here would expose a URL that the server later rejects and
+  // would let a report advertise a cleartext image target; keep the stored
+  // policy aligned with the actual fetch boundary.
+  return u.protocol === 'https:' && !/[<>"']/.test(value) && u.pathname.length < 1024;
 }
 
 

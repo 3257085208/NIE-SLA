@@ -117,24 +117,41 @@ shell_quote() {
 
 write_env_file() {
     local api="$1" tok="$2" aid="$3" label="$4" interval="$5" ping_targets="${6:-}" ping_sec="${7:-}"
+    local agent_group env_tmp
     mkdir -p "$WORK_DIR"
-    {
-        printf 'NIE_SLA_API_BASE=%s\n' "$(shell_quote "$api")"
-        printf 'NIE_SLA_AGENT_TOKEN=%s\n' "$(shell_quote "$tok")"
-        printf 'NIE_SLA_AGENT_ID=%s\n' "$(shell_quote "$aid")"
-        printf 'NIE_SLA_AGENT_LABEL=%s\n' "$(shell_quote "$label")"
-        printf 'NIE_SLA_INTERVAL_SEC=%s\n' "$(shell_quote "$interval")"
-        printf 'NIE_SLA_SAMPLE_SEC=1\n'
-        printf 'NIE_SLA_QUEUE_FILE=%s\n' "$(shell_quote "${STATE_DIR}/samples-queue.json")"
-        printf 'NIE_SLA_PRIVILEGED_UPDATER=1\n'
-        if [[ -n "${ping_targets}" ]]; then
-            printf 'NIE_SLA_PING_TARGETS=%s\n' "$(shell_quote "$ping_targets")"
-        fi
-        if [[ -n "${ping_sec}" ]]; then
-            printf 'NIE_SLA_PING_SEC=%s\n' "$(shell_quote "$ping_sec")"
-        fi
-    } > "$ENV_FILE"
-    chmod 0600 "$ENV_FILE"
+    agent_group="$(id -gn "$AGENT_USER" 2>/dev/null || printf '%s' "$AGENT_USER")"
+    # Create the staging file under umask 077 so the token is never readable by
+    # other local users, even for the first install. Permissions are tightened
+    # to the final root:<agent group> 0640 before the atomic rename, so there
+    # is no loose window and a crash never leaves a half-written env file.
+    env_tmp="$(umask 077; mktemp "${ENV_FILE}.tmp.XXXXXX")" || return 1
+    if ! (
+        umask 077
+        {
+            printf 'NIE_SLA_API_BASE=%s\n' "$(shell_quote "$api")"
+            printf 'NIE_SLA_AGENT_TOKEN=%s\n' "$(shell_quote "$tok")"
+            printf 'NIE_SLA_AGENT_ID=%s\n' "$(shell_quote "$aid")"
+            printf 'NIE_SLA_AGENT_LABEL=%s\n' "$(shell_quote "$label")"
+            printf 'NIE_SLA_INTERVAL_SEC=%s\n' "$(shell_quote "$interval")"
+            printf 'NIE_SLA_SAMPLE_SEC=1\n'
+            printf 'NIE_SLA_QUEUE_FILE=%s\n' "$(shell_quote "${STATE_DIR}/samples-queue.json")"
+            printf 'NIE_SLA_PRIVILEGED_UPDATER=1\n'
+            if [[ -n "${ping_targets}" ]]; then
+                printf 'NIE_SLA_PING_TARGETS=%s\n' "$(shell_quote "$ping_targets")"
+            fi
+            if [[ -n "${ping_sec}" ]]; then
+                printf 'NIE_SLA_PING_SEC=%s\n' "$(shell_quote "$ping_sec")"
+            fi
+        } > "$env_tmp"
+    ); then
+        rm -f "$env_tmp"
+        return 1
+    fi
+    if ! chown "root:${agent_group}" "$env_tmp" || ! chmod 0640 "$env_tmp" || ! mv -f "$env_tmp" "$ENV_FILE"; then
+        rm -f "$env_tmp"
+        err "无法安全写入环境文件: $ENV_FILE"
+        return 1
+    fi
 }
 
 assert_safe_install_paths() {
@@ -166,11 +183,25 @@ secure_install_permissions() {
     chown root:root "$WORK_DIR"
     chmod 0755 "$WORK_DIR"
     if [[ -f "$ENV_FILE" ]]; then
+        local env_append="" env_tmp
         if ! grep -q '^NIE_SLA_QUEUE_FILE=' "$ENV_FILE"; then
-            printf 'NIE_SLA_QUEUE_FILE=%s\n' "$(shell_quote "${STATE_DIR}/samples-queue.json")" >> "$ENV_FILE"
+            env_append="${env_append}NIE_SLA_QUEUE_FILE=$(shell_quote "${STATE_DIR}/samples-queue.json")"$'\n'
         fi
         if ! grep -q '^NIE_SLA_PRIVILEGED_UPDATER=' "$ENV_FILE"; then
-            printf 'NIE_SLA_PRIVILEGED_UPDATER=1\n' >> "$ENV_FILE"
+            env_append="${env_append}"$'NIE_SLA_PRIVILEGED_UPDATER=1\n'
+        fi
+        if [[ -n "$env_append" ]]; then
+            # Migrate old env files through the same 0600 staging + atomic
+            # replace path instead of appending in place.
+            env_tmp="$(umask 077; mktemp "${ENV_FILE}.tmp.XXXXXX")" || return 1
+            if ! ( umask 077; { cat "$ENV_FILE"; printf '%s' "$env_append"; } > "$env_tmp" ) \
+                || ! chown "root:${agent_group}" "$env_tmp" \
+                || ! chmod 0640 "$env_tmp" \
+                || ! mv -f "$env_tmp" "$ENV_FILE"; then
+                rm -f "$env_tmp"
+                err "无法安全更新环境文件: $ENV_FILE"
+                return 1
+            fi
         fi
         chown "root:${agent_group}" "$ENV_FILE"
         chmod 0640 "$ENV_FILE"
@@ -919,7 +950,7 @@ do_admin() {
     session=$(admin_login "$api" "$username" "$password" "$totp") || return 1
     password=""
     local check
-    check=$(curl_admin_api "$session" "" -sS --max-time 10 "${api}/api/targets" -H "Accept: application/json" 2>&1) || true
+    check=$(curl_admin_api "$session" -sS --max-time 10 "${api}/api/targets" -H "Accept: application/json" 2>&1) || true
     if [[ -z "$check" ]]; then
         err "API 不可达: ${api}"
         return 1
@@ -938,8 +969,8 @@ do_admin() {
         echo
         read -rp "  选择: " sel </dev/tty
         case "${sel:-q}" in
-            1) do_admin_targets "$api" "$session" "" ;;
-            2) do_admin_pings "$api" "$session" "" ;;
+            1) do_admin_targets "$api" "$session" ;;
+            2) do_admin_pings "$api" "$session" ;;
             q|Q) break ;;
             *) warn "无效选择" ;;
         esac
@@ -947,17 +978,13 @@ do_admin() {
 }
 
 do_admin_targets() {
-    local api="$1" tok="$2" totp="$3"
+    local api="$1" tok="$2"
     while true; do
         local list_json
-        if [[ -n "$totp" ]]; then
-            list_json=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets" \
-                    -H "Accept: application/json" \
-                    2>/dev/null) || true
-        else
-            list_json=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets" \
-                    -H "Accept: application/json" 2>/dev/null) || true
-        fi
+        # TOTP is verified during admin_login and bound to the session; curl
+        # receives only options after the session header has been consumed.
+        list_json=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets" \
+                -H "Accept: application/json" 2>/dev/null) || true
 
         local ol=$(echo "$list_json" | tr -d '\r\n\t ')
         local pr="${ol//'{"id"'/${NL}{\"id\"}}"
@@ -1006,7 +1033,7 @@ do_admin_targets() {
                     read -rp "  区域 [auto]: " re </dev/tty
                     local body="{\"name\":\"$n\",\"group_name\":\"$gr\",\"type\":\"tcp\",\"target_host\":\"${ho:-0.0.0.0}\",\"target_port\":${po:-1},\"probe_region\":\"${re:-auto}\"}"
                 fi
-                local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets" -X POST \
+                local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets" -X POST \
                     -H "Content-Type: application/json" \
                     -d "$body" 2>/dev/null)
                 echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "添加成功" || err "失败: $result"
@@ -1034,17 +1061,11 @@ do_admin_targets() {
                         body="$body,\"target_host\":\"$ho\",\"target_port\":$po"
                     fi
                     body="$body,\"type\":\"$tt\"}"
-                    curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets/$tid" -X DELETE \
+                    curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets/$tid" -X DELETE \
                     2>/dev/null
-                    if [[ -n "$totp" ]]; then
-                        local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets" -X POST \
-                    -H "Content-Type: application/json" \
-                             -d "$body" 2>/dev/null)
-                    else
-                        local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets" -X POST \
-                    -H "Content-Type: application/json" \
-                            -d "$body" 2>/dev/null)
-                    fi
+                    local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets" -X POST \
+                        -H "Content-Type: application/json" \
+                        -d "$body" 2>/dev/null)
                     echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "已迁移至 $nid" || err "失败"
                 else
                     local body="{\"name\":\"$name\",\"group_name\":\"$group\""
@@ -1055,15 +1076,9 @@ do_admin_targets() {
                         read -rp "  端口 [${tports[$idx]}]: " po </dev/tty; [[ -n "$po" ]] && body="$body,\"target_port\":$po"
                     fi
                     body="$body}"
-                    if [[ -n "$totp" ]]; then
-                        local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets/$tid" -X PATCH \
-                    -H "Content-Type: application/json" \
-                             -d "$body" 2>/dev/null)
-                    else
-                        local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets/$tid" -X PATCH \
-                    -H "Content-Type: application/json" \
-                            -d "$body" 2>/dev/null)
-                    fi
+                    local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets/$tid" -X PATCH \
+                        -H "Content-Type: application/json" \
+                        -d "$body" 2>/dev/null)
                     echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "已更新" || err "失败"
                 fi
                 ;;
@@ -1071,7 +1086,7 @@ do_admin_targets() {
                 read -rp "  删除编号: " num </dev/tty
                 [[ "$num" =~ ^[0-9]+$ && "$num" -ge 1 && "$num" -le $tc ]] || { warn "无效"; continue; }
                 local idx=$((num - 1))
-                local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets/${tids[$idx]}" -X DELETE \
+                local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets/${tids[$idx]}" -X DELETE \
                     2>/dev/null)
                 echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "已删除 ${tids[$idx]}" || err "失败"
                 ;;
@@ -1080,7 +1095,7 @@ do_admin_targets() {
                 [[ "$num" =~ ^[0-9]+$ && "$num" -ge 1 && "$num" -le $tc ]] || { warn "无效"; continue; }
                 local idx=$((num - 1)); local nv=1
                 [[ "${tenabled[$idx]}" == "1" ]] && nv=0
-                local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/targets/${tids[$idx]}" -X PATCH \
+                local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/targets/${tids[$idx]}" -X PATCH \
                     -H "Content-Type: application/json" \
                     -d "{\"enabled\":$nv}" 2>/dev/null)
                 echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "已切换 ${tids[$idx]}" || err "失败"
@@ -1091,17 +1106,11 @@ do_admin_targets() {
 }
 
 do_admin_pings() {
-    local api="$1" tok="$2" totp="$3"
+    local api="$1" tok="$2"
     while true; do
         local list_json
-        if [[ -n "$totp" ]]; then
-            list_json=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/ping-targets" \
-                    -H "Accept: application/json" \
-                    2>/dev/null) || true
-        else
-            list_json=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/ping-targets" \
-                    -H "Accept: application/json" 2>/dev/null) || true
-        fi
+        list_json=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/ping-targets" \
+                -H "Accept: application/json" 2>/dev/null) || true
         local ol=$(echo "$list_json" | tr -d '\r\n\t ')
         local pr="${ol//'{"id"'/${NL}{\"id\"}}"
         local pc=0
@@ -1132,7 +1141,7 @@ do_admin_pings() {
                 IFS= read -rp "  名称: " nname </dev/tty
                 IFS= read -rp "  目标 (主机:端口): " ntarget </dev/tty
                 [[ -z "$nname" || -z "$ntarget" ]] && { warn "名称和目标不能为空"; continue; }
-                local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/ping-targets" -X POST \
+                local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/ping-targets" -X POST \
                     -H "Content-Type: application/json" \
                     -d "{\"id\":\"${nid:-$nname}\",\"name\":\"$nname\",\"target\":\"$ntarget\"}" 2>/dev/null)
                 echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "添加成功" || err "失败"
@@ -1141,7 +1150,7 @@ do_admin_pings() {
                 read -rp "  删除编号: " num </dev/tty
                 [[ "$num" =~ ^[0-9]+$ && "$num" -ge 1 && "$num" -le $pc ]] || { warn "无效"; continue; }
                 local idx=$((num - 1))
-                local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/ping-targets/${pids[$idx]}" -X DELETE \
+                local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/ping-targets/${pids[$idx]}" -X DELETE \
                     2>/dev/null)
                 echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "已删除 ${pids[$idx]}" || err "失败"
                 ;;
@@ -1150,7 +1159,7 @@ do_admin_pings() {
                 [[ "$num" =~ ^[0-9]+$ && "$num" -ge 1 && "$num" -le $pc ]] || { warn "无效"; continue; }
                 local idx=$((num - 1)); local nv=1
                 [[ "${penabled[$idx]}" == "1" ]] && nv=0
-                local result=$(curl_admin_api "$tok" "${totp:-}" -sL --max-time 10 "${api}/api/ping-targets/${pids[$idx]}" -X PATCH \
+                local result=$(curl_admin_api "$tok" -sL --max-time 10 "${api}/api/ping-targets/${pids[$idx]}" -X PATCH \
                     -H "Content-Type: application/json" \
                     -d "{\"enabled\":$nv}" 2>/dev/null)
                 echo "$result" | grep -Eq '"ok"[: ] ?true' && ok "已切换 ${pids[$idx]}" || err "失败"
@@ -1172,7 +1181,7 @@ do_totp_setup() {
     session=$(admin_login "$api" "$username" "$password" "") || return 1
     password=""
 
-    local result=$(curl_admin_api "$session" "" -sS --max-time 10 "${api}/api/totp/setup" \
+    local result=$(curl_admin_api "$session" -sS --max-time 10 "${api}/api/totp/setup" \
         -X POST 2>&1) || true
 
     if ! echo "$result" | grep -Eq '"ok"[: ] ?true'; then
@@ -1197,7 +1206,7 @@ do_totp_setup() {
     read -rp "  输入当前验证码确认: " code </dev/tty
     [[ -z "$code" ]] && { err "验证码不能为空"; return 1; }
 
-    local verify=$(curl_admin_api "$session" "" -sS --max-time 10 "${api}/api/totp/verify" \
+    local verify=$(curl_admin_api "$session" -sS --max-time 10 "${api}/api/totp/verify" \
         -X POST  \
         -H "Content-Type: application/json" \
         -d "{\"code\":\"$code\"}" 2>&1) || true

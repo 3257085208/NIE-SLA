@@ -41,6 +41,7 @@ const MAX_PING_FUTURE_SEC = 300;
 // One anonymous batch request fans out to up to 50 agents; keep the window
 // bounded so a single call cannot pull a full retention span for every agent.
 const PINGS_BATCH_MAX_HOURS = 24;
+const MAX_PING_TARGETS = 500;
 
 
 
@@ -48,7 +49,7 @@ export async function getPingTargets(env, options = {}) {
   const enabledOnly = options.enabledOnly !== false;
   const protocols = normalizeProbeProtocols(options.protocols);
   const [rows, interval] = await Promise.all([
-    env.DB.prepare(`SELECT * FROM ping_targets ${enabledOnly ? 'WHERE enabled = 1 ' : ''}ORDER BY name`).all(),
+    env.DB.prepare(`SELECT * FROM ping_targets ${enabledOnly ? 'WHERE enabled = 1 ' : ''}ORDER BY name LIMIT ?`).bind(MAX_PING_TARGETS).all(),
     getPingIntervalSec(env),
   ]);
   const targets = (rows.results || [])
@@ -59,9 +60,11 @@ export async function getPingTargets(env, options = {}) {
 
 export async function createPingTarget(request, env) {
   const body = await safeJson(request);
-  const name = String(body?.name || '').trim();
+  const name = String(body?.name || '').trim().slice(0, 120);
   const rawTarget = String(body?.target || '').trim();
   if (!name || !rawTarget) return { ok: false, error: '名称和目标不能为空' };
+  const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM ping_targets').first().catch(() => null);
+  if (Number(count?.count || 0) >= MAX_PING_TARGETS) throw new ApiError(400, `Ping 目标最多 ${MAX_PING_TARGETS} 个`);
   const { target } = normalizePingTarget(rawTarget);
   const id = sanitizeAgentId(body?.id || name);
   const color = normalizeChartColor(body?.color, '#159754');
@@ -76,7 +79,7 @@ export async function updatePingTarget(id, request, env) {
   const existing = await env.DB.prepare(`SELECT * FROM ping_targets WHERE id = ?`).bind(id).first();
   if (!existing) return { ok: false, error: 'Ping target not found' };
   const body = await safeJson(request);
-  const name = body?.name !== undefined ? String(body.name || '').trim() : existing.name;
+  const name = body?.name !== undefined ? String(body.name || '').trim().slice(0, 120) : existing.name;
   const rawTarget = body?.target !== undefined ? String(body.target || '').trim() : existing.target;
   const { target } = normalizePingTarget(rawTarget);
   const color = body?.color !== undefined ? normalizeChartColor(body.color, '') : normalizeChartColor(existing.color, '#159754');

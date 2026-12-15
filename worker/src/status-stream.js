@@ -9,6 +9,12 @@ const DEFAULT_MAX_ACTIVE_PER_IP = 10;
 const DEFAULT_MAX_SOCKET_AGE_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_IDLE_MS = 90 * 1000;
 const SOCKET_SWEEP_MS = 60 * 1000;
+// A read-only client can send a heartbeat (or any small message) much more
+// often than the sweep needs a fresh timestamp.  Writing the Durable Object
+// attachment for every message turns the public read path into a write
+// amplifier, so persist last_seen_at at this bounded cadence instead.  The
+// persisted value is always younger than the 90s default idle lease.
+const DEFAULT_ATTACHMENT_TOUCH_INTERVAL_MS = 30 * 1000;
 
 /**
  * Public status updates use a separate hibernating WebSocket Durable Object.
@@ -114,7 +120,13 @@ export class StatusStream {
   touchSocket(socket) {
     const attachment = readAttachment(socket);
     if (!attachment) return;
-    try { socket.serializeAttachment({ ...attachment, last_seen_at: Date.now() }); } catch (_) {}
+    const now = Date.now();
+    const lastSeenAt = Number(attachment.last_seen_at || 0);
+    const interval = envNumber(this.env, 'STATUS_STREAM_ATTACHMENT_TOUCH_SEC', DEFAULT_ATTACHMENT_TOUCH_INTERVAL_MS / 1000, 5, 60) * 1000;
+    // Keep the first touch after a long idle period (last_seen_at is stale),
+    // but do not serialize an identical attachment for every ping.
+    if (lastSeenAt && now - lastSeenAt < interval) return;
+    try { socket.serializeAttachment({ ...attachment, last_seen_at: now }); } catch (_) {}
   }
 
   sweepExpiredSockets() {

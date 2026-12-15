@@ -1,4 +1,4 @@
-﻿
+
 
 import { escapeAttr, escapeHtml } from './html.js?v=20261215-security1';
 
@@ -73,7 +73,13 @@ export function groupKeyFor(target = {}, mode = 'group') {
 }
 
 export function groupByDimension(targets = [], mode = 'group') {
-  const groups = {};
+  // Group names come straight from probe metadata, so keys such as
+  // "__proto__", "constructor" or "toString" must stay ordinary bucket names
+  // instead of resolving to Object.prototype members (which are not arrays and
+  // made the old `(groups[key] ||= [])` push throw). A null-prototype object
+  // keeps the caller contract intact: bracket assignment and Object.entries()
+  // behave exactly like a plain object literal.
+  const groups = Object.create(null);
   for (const target of targets || []) {
     const key = groupKeyFor(target, mode);
     (groups[key] ||= []).push(target);

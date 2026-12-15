@@ -22,6 +22,10 @@ fi
 SERVICE_NAME=nie-sla-latency-agent
 RUN_SCRIPT=/opt/nie-sla-latency/run.sh
 LOG_FILE=/var/log/nie-sla-latency-agent.log
+# Must match SCRIPT_VERSION in latency-agent.py and LATENCY_SCRIPT_VERSION in
+# worker/src/admin/latency-agents.js. Bump together so cached copies of the
+# old script can never be mistaken for the new release.
+LATENCY_SCRIPT_VERSION=9
 
 INIT_SYSTEM=""
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -68,7 +72,6 @@ if ! command -v python3 >/dev/null 2>&1; then
   else echo "Python 3 is required." >&2; exit 1; fi
 fi
 
-stop_existing_latency_agent
 # BusyBox adduser on Alpine does not always create the same-named group, and
 # the env file is chowned to root:nie-sla-latency so the service user can read
 # it. Create the group explicitly before the user on every init system.
@@ -83,12 +86,16 @@ install -d -m 0750 /opt/nie-sla-latency
 chown nie-sla-latency:nie-sla-latency /opt/nie-sla-latency 2>/dev/null || true
 script_tmp=$(mktemp)
 trap 'rm -f "$script_tmp"' EXIT
-curl -fsSL "${NIE_SLA_LATENCY_INSTALL_BASE%/}/latency-agent.py?v=6" -o "$script_tmp"
+curl -fsSL "${NIE_SLA_LATENCY_INSTALL_BASE%/}/latency-agent.py?v=${LATENCY_SCRIPT_VERSION}" -o "$script_tmp"
 actual_sha256=$(sha256sum "$script_tmp" | awk '{print $1}')
-if [ "$actual_sha256" != "$NIE_SLA_LATENCY_SCRIPT_SHA256" ]; then
+expected_sha256=$(printf '%s' "$NIE_SLA_LATENCY_SCRIPT_SHA256" | tr 'A-F' 'a-f')
+if [ "$actual_sha256" != "$expected_sha256" ]; then
   echo "Latency agent SHA-256 verification failed." >&2
   exit 1
 fi
+# Only touch the running installation after the new script has been fully
+# downloaded and verified; a failed download/checksum leaves the old service up.
+stop_existing_latency_agent
 install -m 0755 "$script_tmp" /opt/nie-sla-latency/latency-agent.py
 chown nie-sla-latency:nie-sla-latency /opt/nie-sla-latency/latency-agent.py 2>/dev/null || true
 

@@ -5,6 +5,7 @@ import {
   nodeQualityUnlockData,
   normalizeNodeQualityReportUrl,
   normalizeNodeQualityReport,
+  nodeQualityImageSource,
   parseNodeQualityMarkdown,
   parseNqMediaServices,
   publicNodeQualityReport,
@@ -63,5 +64,21 @@ assert.equal(JSON.parse(agentReport.report).report_time, '2026-07-28 22:18:00 CS
 
 assert.throws(() => normalizeNodeQualityReport('x'.repeat(120_001)), /过长/);
 assert.equal(parseNodeQualityMarkdown('![image](javascript:alert(1))').tabs[0].id, 'basic');
+
+// The server-side image proxy only retrieves HTTPS URLs.  A cleartext image
+// reference must never be stored/advertised as an image tab or resolved by the
+// proxy path; it can still degrade to text content when the report provides it.
+const cleartextImageReport = normalizeNodeQualityReport({
+  tabs: [
+    { id: 'network', image: 'http://example.com/network.webp' },
+    { id: 'route', image: 'https://example.com/route.webp' },
+  ],
+}, { now: 789 });
+const cleartextPublic = publicNodeQualityReport({ id: 'nq-http', nq_report: cleartextImageReport.report, nq_updated_at: 789 });
+assert.equal(cleartextPublic.tabs.some((tab) => tab.kind === 'image' && tab.id === 'network'), false, 'http image URLs must be rejected');
+assert.equal(cleartextPublic.tabs.some((tab) => tab.kind === 'image' && tab.id === 'route'), true, 'https image URLs must still work');
+const cleartextTarget = { id: 'nq-http', nq_report: cleartextImageReport.report };
+assert.equal(nodeQualityImageSource(cleartextTarget, 'network'), null, 'the image proxy must not resolve http sources');
+assert.equal(nodeQualityImageSource(cleartextTarget, 'route'), 'https://example.com/route.webp');
 
 console.log('NodeQuality worker tests passed');

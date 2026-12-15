@@ -75,11 +75,31 @@ function optionalText(raw, key, fallback, max = 160) {
   return String(raw[key] ?? '').trim().slice(0, max);
 }
 
+// Absolute same-origin path (/path), explicit relative path (./path, ../path)
+// or an https URL. Everything else (javascript:, data:, //host and http:) is
+// rejected before it reaches an href/src attribute.
+const SAFE_RELATIVE_URL = /^(?:\/(?!\/)|\.\.?\/)/;
+const SAFE_HTTPS_URL = /^https:\/\//i;
+// Backslashes and control characters are normalized differently by URL
+// parsers: "/\evil.example" resolves to https://evil.example/ in every
+// browser, and embedded NUL/CR/LF bytes can truncate or split a value. Both
+// would slip past the prefix checks above, so refuse them outright.
+const UNSAFE_URL_CHARS = /[\\\u0000-\u001f\u007f]/;
+
 function safeUrl(value, fallback = '', { allowEmpty = false } = {}) {
+  const refuse = () => (allowEmpty ? '' : fallback);
   const out = String(value ?? '').trim().slice(0, 500);
   if (!out) return allowEmpty ? '' : fallback;
-  if (/^(?:https:\/\/|\/(?!\/)|\.\.?\/)/i.test(out)) return out;
-  return allowEmpty ? '' : fallback;
+  if (UNSAFE_URL_CHARS.test(out)) return refuse();
+  if (SAFE_RELATIVE_URL.test(out)) return out;
+  if (!SAFE_HTTPS_URL.test(out)) return refuse();
+  try {
+    const parsed = new URL(out);
+    if (parsed.protocol !== 'https:' || !parsed.hostname) return refuse();
+    return out;
+  } catch (_) {
+    return refuse();
+  }
 }
 
 function optionalUrl(raw, key, fallback) {

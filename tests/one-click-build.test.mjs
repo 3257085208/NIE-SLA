@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { access, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { parseJsonc } from '../scripts/jsonc.mjs';
+import { assertSumsManifestPinned } from '../scripts/release-pins.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const output = path.join(root, 'dist-one-click');
@@ -10,6 +11,7 @@ const deploymentValidation = process.env.NIE_SLA_DEPLOYMENT_VALIDATION === '1';
 const buildSource = await readFile(path.join(root, 'scripts', 'prepare-one-click.mjs'), 'utf8');
 
 assert.doesNotMatch(buildSource, /api\.github\.com/, 'one-click builds must not depend on the rate-limited GitHub API');
+assert.match(buildSource, /assertSumsManifestPinned\(manifest, updateManifest\.sums_sha256\)/, 'release SHA256SUMS must be pinned by update-manifest.json');
 assert.match(buildSource, /requestedTag \|\| String\(updateManifest\.agent_version/, 'the default Agent release must come from update-manifest.json');
 assert.match(buildSource, /releases\/download\/\$\{encodeURIComponent\(releaseTag\)\}/, 'release assets must use the manifest-pinned GitHub download URL');
 assert.match(buildSource, /execFileSync\('git', \['ls-files', '-z', '--', 'frontend'\]/, 'one-click assets must come from tracked frontend files only');
@@ -46,7 +48,13 @@ assert.deepEqual(
 );
 assert.equal(version, updateManifest.agent_version, 'one-click build must bundle the declared Agent release');
 
+assert.throws(() => assertSumsManifestPinned('tampered\n', '0'.repeat(64)), /does not match/);
+assert.throws(() => assertSumsManifestPinned('tampered\n', ''), /valid sums_sha256/);
 const manifest = await readFile(path.join(output, 'bin/SHA256SUMS'), 'utf8');
+assert.equal(
+  assertSumsManifestPinned(manifest, createHash('sha256').update(manifest).digest('hex')),
+  createHash('sha256').update(manifest).digest('hex'),
+);
 let verified = 0;
 for (const line of manifest.split(/\r?\n/)) {
   if (!line.trim()) continue;

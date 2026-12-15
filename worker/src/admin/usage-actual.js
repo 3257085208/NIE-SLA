@@ -106,7 +106,10 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
     return { ok: false, error: `读取配置失败（请重试）：${configError.message}`, retryable: true };
   }
   if (!token || !accountTag) return { ok: false, error: '尚未配置 Cloudflare API Token，请先在上方保存' };
-  const now = Date.now();
+  // Tests and callers can pin the evaluation instant.  Production omits it and
+  // uses the wall clock; keeping the value explicit also guarantees that the
+  // projection and the reported window_hours are derived from the same instant.
+  const now = Number.isFinite(Number(options?.now)) && Number(options.now) > 0 ? Number(options.now) : Date.now();
   const tokenFingerprint = await sha256Hex(`${accountTag}\n${token}`);
   const configuredD1 = String(env.USAGE_D1_DATABASE_IDS || '');
   const cacheKey = `${quotaDay ? 'day' : 'hours'}:${hours}:${accountTag}:${tokenFingerprint}:${configuredD1}`;
@@ -115,6 +118,15 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
   const dayStartMs = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate());
   const windowStartMs = quotaDay ? dayStartMs : now - Math.min(168, Math.max(1, hours)) * 3_600_000;
   const elapsedHours = Math.max(0.01, (now - windowStartMs) / 3_600_000);
+  // Report the same precision that the projection uses.  Previously the result
+  // exposed a two-decimal window while the projection used the raw sub-second
+  // elapsed value, so a page computing actual * 24 / window_hours disagreed
+  // with the server by hundreds of GB-seconds just after the UTC midnight roll.
+  // For rolling windows the requested hours are the semantic window; for
+  // quota-day mode the elapsed UTC-day hours are rounded once and reused.
+  const windowHours = quotaDay
+    ? Math.max(0.01, Math.round(elapsedHours * 100) / 100)
+    : Math.min(168, Math.max(1, Number(hours)));
   const since = new Date(windowStartMs).toISOString().slice(0, 19) + 'Z';
   const until = new Date(now).toISOString().slice(0, 19) + 'Z';
   const window = `datetime_geq: "${since}", datetime_lt: "${until}"`;
@@ -203,11 +215,11 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
   const projection = {};
   for (const [key, value] of Object.entries(actual)) {
     if (key === 'do_wall_time_sec') continue;
-    projection[key] = Math.round(Number(value || 0) * 24 / elapsedHours);
+    projection[key] = Math.round(Number(value || 0) * 24 / windowHours);
   }
   const result = {
     window_mode: quotaDay ? 'utc-day' : 'rolling',
-    window_hours: quotaDay ? Math.round(elapsedHours * 100) / 100 : Math.min(168, Math.max(1, hours)),
+    window_hours: windowHours,
     day_start: quotaDay ? since : null,
     projection,
     actual,

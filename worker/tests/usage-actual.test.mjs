@@ -153,6 +153,18 @@ test('quota-day mode reports the current UTC day and a day-end projection', asyn
   assert.ok(Math.abs(result.projection.do_duration_gbs - result.actual.do_duration_gbs * 24 / result.window_hours) <= 50);
 });
 
+test('quota-day projection uses the reported window precision at a fixed instant', async () => {
+  installFetch(BOTH_GROUPS);
+  const env = mockEnv();
+  await saveUsageActualConfig(env, { apiToken: TOKEN, accountTag: ACCOUNT_TAG });
+  const now = Date.UTC(2026, 0, 1, 0, 5, 0);
+  const result = await fetchActualUsage(env, 24, { quotaDay: true, now });
+  assert.equal(result.ok, true);
+  assert.equal(result.window_hours, 0.08, 'five minutes after UTC midnight must be reported as 0.08 hours');
+  assert.equal(result.projection.do_duration_gbs, Math.round(result.actual.do_duration_gbs * 24 / result.window_hours));
+  assert.equal(result.projection.workers_calls, Math.round(result.actual.workers_calls * 24 / result.window_hours));
+});
+
 test('unconfigured account reports a clear error, not a crash', async () => {
   const result = await fetchActualUsage(mockEnv(), 24);
   assert.equal(result.ok, false);

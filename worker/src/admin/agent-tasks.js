@@ -156,9 +156,18 @@ async function createAgentTaskForAgent(env, agentId, action, options = null) {
   const now = nowSec();
   const id = crypto.randomUUID();
   const expiresAt = now + (action === 'nodequality' ? NQ_TASK_EXPIRES_SEC : (policy.timeout_sec ?? NQ_TASK_EXPIRES_SEC)) + 900;
-  await env.DB.prepare(`INSERT INTO agent_tasks (id, agent_id, action, options, status, requested_at, expires_at)
-    VALUES (?, ?, ?, ?, 'queued', ?, ?)`)
-    .bind(id, agentId, action, nqOptions ? JSON.stringify(nqOptions) : null, now, expiresAt).run();
+  try {
+    await env.DB.prepare(`INSERT INTO agent_tasks (id, agent_id, action, options, status, requested_at, expires_at)
+      VALUES (?, ?, ?, ?, 'queued', ?, ?)`)
+      .bind(id, agentId, action, nqOptions ? JSON.stringify(nqOptions) : null, now, expiresAt).run();
+  } catch (error) {
+    // idx_agent_tasks_one_active makes the check-then-insert race safe at the
+    // database boundary; surface the loser as the same conflict clients see.
+    if (/UNIQUE constraint failed|constraint failed|SQLITE_CONSTRAINT/i.test(String(error?.message || error))) {
+      throw new ApiError(409, '该 Agent 已有任务正在排队或运行');
+    }
+    throw error;
+  }
   return { ok: true, task: taskForAdmin({ id, agent_id: agentId, action, options: nqOptions, status: 'queued', requested_at: now, expires_at: expiresAt }) };
 }
 

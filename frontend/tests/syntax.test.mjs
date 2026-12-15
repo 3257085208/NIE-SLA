@@ -392,7 +392,10 @@ assert.match(latencyAgentSource, /\/api\/latency-agent\/update-policy\?node_id=/
 assert.match(latencyAgentSource, /policy\.get\("script_version", SCRIPT_VERSION\)/, 'Latency updates must use the server-selected cache version');
 assert.match(latencyAgentSource, /os\.replace\(next_path, SCRIPT_PATH\)/, 'Latency agent updates must replace the script atomically');
 assert.match(latencyInstallerSource, /latency-agent\.py --once/, 'Latency installer must verify API access before reporting success');
-assert.match(latencyInstallerSource, /latency-agent\.py\?v=6/, 'Latency installer must cache-bust the current agent script');
+const latencyScriptVersion = latencyAgentSource.match(/^SCRIPT_VERSION = "(\d+)"$/m)?.[1];
+assert.ok(latencyScriptVersion, 'Latency agent must declare a numeric SCRIPT_VERSION');
+assert.match(latencyInstallerSource, new RegExp(`LATENCY_SCRIPT_VERSION=${latencyScriptVersion}`), 'Latency installer version must match the agent script');
+assert.match(latencyInstallerSource, /latency-agent\.py\?v=\$\{LATENCY_SCRIPT_VERSION\}/, 'Latency installer must cache-bust from the shared version constant');
 assert.match(latencyAgentSource, /PROBE_TIMEOUT_SEC = 1\.0/, 'external Latency probes must share a strict one-second budget');
 assert.match(latencyAgentSource, /socket\.getaddrinfo[\s\S]*threading\.Thread[\s\S]*daemon=True/, 'external Latency probes must race resolved addresses without accumulating per-address timeouts');
 assert.match(latencyInstallerSource, /stop_existing_latency_agent\(\)/, 'Latency reinstall must stop all existing agent processes');

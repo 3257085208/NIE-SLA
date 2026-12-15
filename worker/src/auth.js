@@ -1,4 +1,4 @@
-import { findAgentCredential, findEnabledAgentCredential, findEnabledLatencyCredential, findLatencyCredential, legacyScopedToken, verifyAgentCredential, verifyEnabledAgentCredential } from './agent-credentials.js';
+import { findAgentCredential, findEnabledAgentCredential, findEnabledLatencyCredential, findLatencyCredential, hasAgentCredentialRecord, legacyScopedToken, verifyAgentCredential, verifyEnabledAgentCredential } from './agent-credentials.js';
 import { findEnabledAgentTarget, sanitizeAgentId } from './utils.js';
 
 export function requireAgent(request, env) {
@@ -34,6 +34,7 @@ export async function requireAgentForId(request, env, agentId) {
   const target = await findEnabledAgentTarget(env, id);
   if (!target) throw new ApiError(401, 'Agent 目标不存在或已禁用');
   if (await verifyAgentCredential(env, 'agent', id, token)) return { type: 'scoped', agent_id: id };
+  if (await hasAgentCredentialRecord(env, 'agent', id)) throw new ApiError(401, '未授权');
   const scoped = await agentScopedToken(env, id);
   if (scoped && constantTimeEqual(token, scoped)) return { type: 'scoped', agent_id: id };
   throw new ApiError(401, '未授权');
@@ -64,7 +65,9 @@ export async function requireAnyAgent(request, env) {
   // comparison loop.
   const entries = await scopedTokenEntries(env);
   for (const entry of entries) {
-    if (constantTimeEqual(token, entry.token)) return { type: 'scoped', agent_id: entry.agent_id };
+    if (!constantTimeEqual(token, entry.token)) continue;
+    if (await hasAgentCredentialRecord(env, 'agent', entry.agent_id)) continue;
+    return { type: 'scoped', agent_id: entry.agent_id };
   }
   throw new ApiError(401, '未授权');
 }
@@ -95,6 +98,7 @@ export async function requireAgentIdentity(request, env, agentId) {
   if (!token) throw new ApiError(401, '未授权');
   if (configured && constantTimeEqual(token, configured)) return { type: 'global', agent_id: id };
   if (await verifyAgentCredential(env, 'agent', id, token)) return { type: 'scoped', agent_id: id };
+  if (await hasAgentCredentialRecord(env, 'agent', id)) throw new ApiError(401, '未授权');
   const scoped = await agentScopedToken(env, id);
   if (scoped && constantTimeEqual(token, scoped)) return { type: 'scoped', agent_id: id };
   throw new ApiError(401, '未授权');
@@ -125,6 +129,7 @@ export async function requireLatencyAgentForId(request, env, nodeId) {
   const node = await env.DB.prepare(`SELECT id FROM latency_agents WHERE id = ? AND enabled = 1`).bind(id).first().catch(() => null);
   if (!node) throw new ApiError(401, 'Latency 节点不存在或已禁用');
   if (token && await verifyAgentCredential(env, 'latency', id, token)) return { type: 'scoped', node_id: id };
+  if (token && await hasAgentCredentialRecord(env, 'latency', id)) throw new ApiError(401, '未授权');
   const scoped = await latencyAgentScopedToken(env, id);
   if (token && scoped && constantTimeEqual(token, scoped)) return { type: 'scoped', node_id: id };
   throw new ApiError(401, '未授权');
@@ -156,7 +161,9 @@ export async function requireAnyLatencyAgent(request, env) {
   const rows = await env.DB.prepare(`SELECT id FROM latency_agents WHERE enabled = 1`).all().catch(() => ({ results: [] }));
   for (const row of rows.results || []) {
     const scoped = await latencyAgentScopedToken(env, row.id);
-    if (scoped && constantTimeEqual(token, scoped)) return { type: 'scoped', node_id: String(row.id || '') };
+    if (!scoped || !constantTimeEqual(token, scoped)) continue;
+    if (await hasAgentCredentialRecord(env, 'latency', row.id)) continue;
+    return { type: 'scoped', node_id: String(row.id || '') };
   }
   throw new ApiError(401, '未授权');
 }

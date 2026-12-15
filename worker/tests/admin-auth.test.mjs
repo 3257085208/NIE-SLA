@@ -615,6 +615,31 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
 }
 
 {
+  // Verify/disable are independent TOTP entry points and must share a
+  // secret-scoped failure window instead of trusting per-IP route limits.
+  const db = memoryDb();
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const secret = 'JBSWY3DPEHPK3PXP';
+  db.meta.set('totp_secret', secret);
+  const at = FIXED_CLOCK + 240_000;
+  await withClock(at, async () => {
+    const wrong = await wrongCodeFor(secret, at);
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const response = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code: wrong }), env);
+      assert.ok([401, 429].includes(response.status), 'wrong TOTP is rejected or throttled');
+    }
+    assert.ok(db.rateLimits.some((row) => /^totp-verify:[a-f0-9]{32}$/.test(row.key)));
+    const right = await totpCodeFor(secret, at);
+    const locked = await verifyTOTP(jsonRequest('https://status.example/api/totp/verify', { code: right }), env);
+    assert.equal(locked.status, 429, 'a correct code cannot bypass the verify failure window');
+    const disableWrong = await disableTOTP(jsonRequest('https://status.example/api/totp/disable', { code: wrong }), env);
+    assert.ok([401, 429].includes(disableWrong.status));
+    assert.equal(db.meta.has('totp_secret'), true, 'failed disable attempts must preserve the secret');
+    assert.ok(db.rateLimits.some((row) => /^totp-disable:[a-f0-9]{32}$/.test(row.key)));
+  });
+}
+
+{
   // Account updates are also a TOTP entry point: replayed and wrong codes are
   // rejected through the same shared helper and fresh codes still work.
   const db = memoryDb();
@@ -838,6 +863,48 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
     const stored = JSON.parse(database.prepare('SELECT value FROM app_meta WHERE key = ?').get('totp_sessions').value);
     assert.equal(stored.length, 2, 'concurrent sessions must both survive optimistic updates');
   });
+}
+
+{
+  // GitHub OAuth start accepts the one-time Turnstile token from a form POST
+  // body and never reflects it in the redirect URL or logs.
+  const db = memoryDb();
+  db.meta.set('turnstile_enabled', '1');
+  db.meta.set('turnstile_site_key', 'site-key');
+  db.meta.set('turnstile_secret_key', 'turnstile-secret');
+  const env = {
+    DB: db,
+    GITHUB_OAUTH_CLIENT_ID: 'client-id',
+    GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
+    GITHUB_OAUTH_ALLOWED_USERS: 'owner',
+    PUBLIC_SITE_ORIGIN: 'https://status.example',
+  };
+  const originalFetch = globalThis.fetch;
+  let verifyCalls = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url).includes('/turnstile/v0/siteverify')) {
+      verifyCalls += 1;
+      assert.equal(JSON.parse(init.body).response, 'form-token');
+      return Response.json({ success: true });
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  try {
+    const request = new Request('https://status.example/api/auth/github/start', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'turnstile_token=form-token&unused=value',
+    });
+    const response = await startGitHubOAuth(request, env);
+    assert.equal(response.status, 302);
+    assert.equal(verifyCalls, 1, 'form token must be verified server-side');
+    const location = response.headers.get('location') || '';
+    assert.match(location, /^https:\/\/github\.com\/login\/oauth\/authorize\?/);
+    assert.doesNotMatch(location, /form-token/, 'Turnstile token must never appear in a URL');
+    assert.match(response.headers.get('set-cookie') || '', /HttpOnly; Secure; SameSite=Lax/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 }
 
 console.log('admin auth tests passed');

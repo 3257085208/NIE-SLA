@@ -30,6 +30,7 @@ const checks = [
   ['private key', /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/],
   ['Windows user path', /[A-Za-z]:\\Users\\[^\\\s]+\\/i],
   ['Unix home path', /\/home\/(?!user(?:\/|\b)|runner(?:\/|\b))[A-Za-z0-9._-]+\//],
+  ['macOS user path', /\/Users\/(?!Shared(?:\/|\b)|user(?:\/|\b)|runner(?:\/|\b))[A-Za-z0-9._-]+\//],
 ];
 
 // Placeholder ids used across tests. Anything else is treated as a real

@@ -72,14 +72,24 @@ function Send-Metrics {
 Write-Host "NIE-SLA Windows Agent started (Agent: $($Config.AgentId))"
 $buffer = [System.Collections.Generic.List[hashtable]]::new()
 $lastSend = [DateTime]::MinValue
+# Keep a bounded offline backlog instead of throwing away samples after a
+# transient upload failure. 86,400 one-second samples is 24 hours at ~1 KB each.
+$maxBufferSamples = 86400
 while ($true) {
     $sample = Get-SystemMetrics
     $buffer.Add($sample)
+    if ($buffer.Count -gt $maxBufferSamples) {
+        $buffer.RemoveRange(0, $buffer.Count - $maxBufferSamples)
+    }
     $elapsed = ((Get-Date) - $lastSend).TotalSeconds
     if ($buffer.Count -ge 1 -and $elapsed -ge $Config.Interval) {
-        Send-Metrics -Samples $buffer.ToArray() | Out-Null
-        $buffer.Clear()
+        $sent = Send-Metrics -Samples $buffer.ToArray()
         $lastSend = Get-Date
+        if ($sent) {
+            $buffer.Clear()
+        } else {
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] upload failed; keeping $($buffer.Count) buffered samples" -ForegroundColor Yellow
+        }
     }
     Start-Sleep -Seconds 1
 }

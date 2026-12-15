@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { createS3ArchiveFacade, withS3Archive } from '../src/r2s3.js';
 
 globalThis.crypto ||= webcrypto;
@@ -13,7 +13,11 @@ try {
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(input);
     const method = init.method || 'GET';
-    const body = typeof init.body === 'string' ? init.body : '';
+    const body = typeof init.body === 'string'
+      ? init.body
+      : init.body instanceof Uint8Array
+        ? new TextDecoder().decode(init.body)
+        : '';
     requests.push({ url: url.toString(), method, headers: init.headers, body });
     if (method === 'PUT') return new Response('', { status: 200 });
     if (method === 'HEAD') return new Response(null, { status: 200, headers: { 'content-length': String(encoder.encode(storedBody).byteLength) } });
@@ -21,7 +25,7 @@ try {
       return new Response('<ListBucketResult><Contents><Key>state/a&amp;b.json</Key><LastModified>2026-09-15T00:00:00.000Z</LastModified><Size>12</Size></Contents><IsTruncated>false</IsTruncated></ListBucketResult>', { status: 200 });
     }
     if (method === 'GET') return new Response(storedBody, { status: 200 });
-    return new Response('', { status: 204 });
+    return new Response(null, { status: 204 });
   };
 
   const facade = createS3ArchiveFacade({
@@ -54,6 +58,21 @@ try {
   const listRequest = requests.find((request) => request.method === 'GET' && request.url.includes('list-type'));
   assert.ok(listRequest);
   assert.match(listRequest.url, /prefix=state%2F%21%2F/);
+
+  const beforeDelete = requests.length;
+  await facade.delete(['state/one.json', 'state/two & three.json']);
+  assert.equal(requests.length, beforeDelete + 1, 'multiple keys must use one S3 DeleteObjects request');
+  const deleteRequest = requests.at(-1);
+  assert.equal(deleteRequest.method, 'POST');
+  assert.match(deleteRequest.url, /[?&]delete=(?:&|$)/);
+  assert.match(deleteRequest.body, /<Object><Key>state\/one\.json<\/Key><\/Object>/);
+  assert.match(deleteRequest.body, /state\/two &amp; three\.json/);
+  assert.equal(
+    deleteRequest.headers['content-md5'],
+    createHash('md5').update(deleteRequest.body, 'utf8').digest('base64'),
+    'DeleteObjects must carry the signed Content-MD5 value',
+  );
+  assert.match(deleteRequest.headers.authorization, /SignedHeaders=.*content-md5/);
 
   const nativeArchive = { ARCHIVE: {} };
   const active = withS3Archive({ ...nativeArchive, R2_S3_ACCOUNT_ID: 'a'.repeat(32), R2_S3_ACCESS_KEY_ID: 'access-key', R2_S3_SECRET_ACCESS_KEY: 'secret-key' });

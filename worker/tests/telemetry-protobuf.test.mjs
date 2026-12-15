@@ -73,6 +73,81 @@ assert.ok(frame.length < JSON.stringify({
   capabilities: { protocol: 1 }, metrics: decoded.metrics,
 }).length, 'representative Protobuf frame should be smaller than the JSON envelope');
 
+// Cardinality and string budgets are enforced while decoding, before the
+// repeated messages become JavaScript objects.  A 1 MB malicious frame must be
+// rejected instead of turning into tens of MB of arrays.
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat([
+    stringField(1, 'node-b'),
+    ...Array.from({ length: 911 }, () => messageField(12, [varintField(1, 1700000000)])),
+  ]))),
+  /samples 数量超限/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat([
+    stringField(1, 'node-b'),
+    messageField(14, [
+      stringField(1, 'dns-too-many'), varintField(2, 1700000000),
+      ...Array.from({ length: 5001 }, (_, index) => messageField(3, [varintField(1, index)])),
+    ]),
+  ]))),
+  /ping 点数量超限/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat([
+    stringField(1, 'node-b'),
+    ...Array.from({ length: 101 }, (_, index) => messageField(15, [
+      stringField(1, `proxy-${index}`), stringField(2, 'proxy'), stringField(3, 'vless'),
+      varintField(4, 1700000000), fixedField(5, 10), varintField(6, 1),
+    ])),
+  ]))),
+  /proxy checks 数量超限/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat([stringField(1, 'x'.repeat(70_000))]))),
+  /字符串过大/,
+);
+assert.throws(
+  () => decodeAgentMetricsProtobuf(frameFor(concat([
+    stringField(1, 'node-b'),
+    ...Array.from({ length: 9 }, () => stringField(1, 's'.repeat(60_000))),
+  ]))),
+  /字符串预算超限/,
+);
+
+// A legitimate maximum-sized report still decodes: 910 samples, 5,000 ping
+// points and 100 proxy checks stay below the business limits.
+const largeMetrics = concat([
+  stringField(1, 'node-large'),
+  ...Array.from({ length: 910 }, (_, index) => messageField(12, [
+    varintField(1, 1700000000 + index), fixedField(2, 10), fixedField(3, 20),
+  ])),
+  messageField(14, [
+    stringField(1, 'dns-large'), varintField(2, 1700000000),
+    ...Array.from({ length: 5_000 }, (_, index) => messageField(3, [
+      varintField(1, index), varintField(3, 1),
+    ])),
+  ]),
+  ...Array.from({ length: 100 }, (_, index) => messageField(15, [
+    stringField(1, `proxy-${index}`), stringField(2, 'proxy'), stringField(3, 'vless'),
+    varintField(4, 1700000000), fixedField(5, 10), varintField(6, 1),
+  ])),
+]);
+const largeDecoded = decodeAgentMetricsProtobuf(frameFor(largeMetrics));
+assert.equal(largeDecoded.metrics.samples.length, 910);
+assert.equal(largeDecoded.metrics.ping_series[0].dt.length, 5_000);
+assert.equal(largeDecoded.metrics.proxy_checks.length, 100);
+
+function frameFor(metricsBody) {
+  return concat([
+    varintField(1, 1),
+    stringField(2, 'agent-large'),
+    stringField(3, 'Agent Large'),
+    stringField(4, 'v1.1.22'),
+    messageField(6, metricsBody),
+  ]);
+}
+
 console.log(`telemetry protobuf passed: ${frame.length} bytes`);
 
 function varintField(field, value) { return concat([varint((field << 3) | 0), varint(value)]); }

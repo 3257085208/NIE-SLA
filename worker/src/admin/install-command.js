@@ -5,9 +5,9 @@ import { getOrCreateAgentTokenForReinstall } from '../agent-credentials.js';
 import { getAgentPublicBase, loadAgentRelease } from './settings.js';
 import { getPingIntervalSec, MAX_PING_INTERVAL_SEC, MIN_PING_INTERVAL_SEC } from '../ping-config.js';
 
-const INSTALLER_SHA256 = 'bea0d8cee75de1b45fad03a7c5ef98975e01abd48602bce3b8844054b40ad150';
-const SETUP_SHA256 = '040149a51995756e2f100fd4e4c910f8300137f27cc5d0c1d78e989f004e7263';
-const CFTZ_SHA256 = '497aace14fedad41d50d55b97553f2a2dbfd9b664ce4e82a382c7057d894ded9';
+const INSTALLER_SHA256 = '2f1d64b2ab2787b112096e2900f7be3566854ed04e140de797dea27427923890';
+const SETUP_SHA256 = '05e9db40c89120b89bc6fd747c1b41ef06175461b94e286ea2030c05354addb4';
+const CFTZ_SHA256 = 'aac7809ea2dd6a4e766753de0e7c3bf426a2a3f2a61be636ed0c7065349e538c';
 const INSTALL_TICKET_PREFIX = 'nsi_';
 const INSTALL_TICKET_BYTES = 24;
 const INSTALL_TICKET_TTL_SEC = 600;

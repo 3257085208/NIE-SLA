@@ -269,7 +269,11 @@ const legacyEnv = { ...env, AGENT_TOKEN: 'legacy-global-secret' };
 const legacyToken = await legacyScopedToken(legacyEnv, 'agent', 'vps-a');
 assert.match(legacyToken, /^nst_[a-f0-9]{48}$/);
 assert.equal(await getOrCreateAgentToken(legacyEnv, 'agent', 'vps-a'), token, 'an existing random credential must remain stable if a legacy global token is added later');
-assert.deepEqual(await requireAgentForId(agentRequest(legacyToken), legacyEnv, 'vps-a'), { type: 'scoped', agent_id: 'vps-a' });
+await assert.rejects(
+  () => requireAgentForId(agentRequest(legacyToken), legacyEnv, 'vps-a'),
+  /未授权/,
+  'a target with a stored credential must never fall back to the derived global token',
+);
 const legacyOnlyToken = await legacyScopedToken(legacyEnv, 'agent', 'vps-b');
 assert.equal(await getOrCreateAgentToken(legacyEnv, 'agent', 'vps-b'), legacyOnlyToken, 'legacy deployments without a stored credential keep their derived token');
 

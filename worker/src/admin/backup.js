@@ -3,6 +3,7 @@ import { bytesToBase64, base64ToBytes, sanitizeAgentId } from '../utils.js';
 import { decryptScopedSecret, encryptScopedSecret, exportAgentTokens, restoreAgentTokens } from '../agent-credentials.js';
 import { decryptSecretValue, encryptSecretValue, ENCRYPTED_SECRET_PREFIX } from '../totp.js';
 import { writeR2Json } from '../storage.js';
+import { getTurnstileSecret } from './settings.js';
 
 const BACKUP_SCHEMA = 'nie-sla-backup-v1';
 const D1_BATCH_SIZE = 50;
@@ -117,6 +118,7 @@ export async function restoreBackup(request, env) {
   const snapshot = await createRestoreSnapshot(env, before);
   const restored = {};
   let runtimeCleanup = null;
+  let turnstileWarning = null;
   try {
     if (mode === 'replace') {
       const keys = (archive.portable?.app_meta || []).map(row => String(row.key || '')).filter(isPortableMetaKey);
@@ -141,6 +143,7 @@ export async function restoreBackup(request, env) {
         : (sensitive?.app_meta || []).filter(row => SENSITIVE_META_KEYS.has(String(row?.key || '')));
       restored.sensitive_meta = await restoreRows(env, 'app_meta', metaRows);
     }
+    turnstileWarning = await reconcileRestoredTurnstile(env, before, sensitive);
     await rebuildCompatibilityTables(env);
     if (mode === 'replace') runtimeCleanup = await clearRuntimeState(env);
   } catch (error) {
@@ -161,8 +164,40 @@ export async function restoreBackup(request, env) {
     mode,
     restored,
     restore_snapshot: snapshot,
+    ...(turnstileWarning ? { warnings: [turnstileWarning] } : {}),
     ...(runtimeCleanup ? { runtime_cleanup: runtimeCleanup } : {}),
   };
+}
+
+// Portable backups intentionally exclude Turnstile's secret. Restoring an
+// enabled flag without the matching secret used to make login fail closed with
+// HTTP 503 forever. Keep the setting only when the target already has a usable
+// secret for the same site key, or when the optional encrypted backup supplied
+// it; otherwise disable the challenge and tell the operator to re-enable it.
+async function reconcileRestoredTurnstile(env, before, sensitive) {
+  const rows = await tableRows(env, 'app_meta');
+  const current = new Map(rows.map((row) => [String(row.key || ''), String(row.value ?? '')]));
+  const enabled = /^(?:1|true|yes|on)$/i.test(String(current.get('turnstile_enabled') || '').trim());
+  if (!enabled) return null;
+  const siteKey = String(current.get('turnstile_site_key') || '').trim();
+  const beforeMeta = new Map((before?.app_meta || []).map((row) => [String(row.key || ''), String(row.value ?? '')]));
+  const previousSiteKey = String(beforeMeta.get('turnstile_site_key') || '').trim();
+  const suppliedSecret = (sensitive?.app_meta || []).some((row) => (
+    String(row?.key || '') === 'turnstile_secret_key' && String(row?.value ?? '').trim()
+  ));
+  if (!siteKey) {
+    await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ?')
+      .bind('0', Math.floor(Date.now() / 1000), 'turnstile_enabled')
+      .run();
+    return 'Turnstile 已自动关闭：备份缺少站点 Key，请重新配置后再启用。';
+  }
+  let readableSecret = false;
+  try { readableSecret = Boolean(String(await getTurnstileSecret(env) || '').trim()); } catch (_) {}
+  if (suppliedSecret || (readableSecret && previousSiteKey === siteKey)) return null;
+  await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ?')
+    .bind('0', Math.floor(Date.now() / 1000), 'turnstile_enabled')
+    .run();
+  return 'Turnstile 已自动关闭：便携备份不包含可用密钥，原站点密钥与目标实例不匹配或密钥缺失。请重新填写站点密钥和 Secret 后再启用。';
 }
 
 async function rebuildCompatibilityTables(env) {

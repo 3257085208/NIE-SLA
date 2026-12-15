@@ -207,7 +207,7 @@ async fn reality_handshake(
         // Certificate, CertificateVerify and Finished leaves the client
         // waiting forever after the first message.
         let msg = loop {
-            if let Some(message) = pop_handshake_message(&mut handshake_buf) {
+            if let Some(message) = pop_handshake_message(&mut handshake_buf)? {
                 break message;
             }
             fill_decrypted_handshake(&mut inner, &mut server_hs, &mut handshake_buf).await?;
@@ -388,8 +388,18 @@ impl AsyncRead for RealityTlsStream {
                             Poll::Ready(Ok(())) => {
                                 let n = rb.filled().len();
                                 if n == 0 {
+                                    // EOF exactly at a record boundary is a
+                                    // clean close; EOF part-way through a
+                                    // record header is a truncated frame and
+                                    // must not look like an orderly shutdown.
                                     self.read_state = StreamReadState::Header { buf: h, pos };
-                                    return Poll::Ready(Ok(()));
+                                    if pos == 0 {
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "reality tls: connection closed mid record header",
+                                    )));
                                 }
                                 pos += n;
                             }
@@ -440,13 +450,13 @@ impl AsyncRead for RealityTlsStream {
                             Poll::Ready(Ok(())) => {
                                 let n = rb.filled().len();
                                 if n == 0 {
-                                    self.read_state = StreamReadState::Payload {
-                                        header,
-                                        typ,
-                                        payload,
-                                        pos,
-                                    };
-                                    return Poll::Ready(Ok(()));
+                                    // The header promised `payload.len()`
+                                    // bytes; EOF before they arrive is a
+                                    // truncated record, not a clean close.
+                                    return Poll::Ready(Err(io::Error::new(
+                                        io::ErrorKind::UnexpectedEof,
+                                        "reality tls: connection closed mid record payload",
+                                    )));
                                 }
                                 pos += n;
                             }
@@ -789,7 +799,7 @@ async fn fill_decrypted_handshake<R: AsyncRead + Unpin>(
         let (inner_type, plaintext) = key.open(&record.header, &record.payload)?;
         match inner_type {
             TLS_RECORD_HANDSHAKE => {
-                out.extend(plaintext);
+                append_handshake_bytes(out, &plaintext)?;
                 return Ok(());
             }
             TLS_RECORD_ALERT => {
@@ -910,6 +920,7 @@ fn parse_server_hello(raw: &[u8]) -> Result<ParsedServerHello> {
     })
 }
 
+#[derive(Debug)]
 struct HandshakeMessage {
     typ: u8,
     body: Vec<u8>,
@@ -989,22 +1000,48 @@ impl ServerFlightGuard {
     }
 }
 
-fn pop_handshake_message(buf: &mut VecDeque<u8>) -> Option<HandshakeMessage> {
+/// Buffer decrypted handshake bytes without letting a peer that never
+/// completes a message grow the pre-authentication buffer without bound.
+/// A TLS record is capped at 18 KiB in [`read_record`], but one handshake
+/// message may legitimately span several records, so both the declared
+/// length check in [`pop_handshake_message`] and this accumulated-bytes
+/// check are needed: a 4-byte header can declare up to 16 MiB (u24), and
+/// records keep arriving until that many bytes are buffered.
+fn append_handshake_bytes(out: &mut VecDeque<u8>, plaintext: &[u8]) -> Result<()> {
+    if out.len().saturating_add(plaintext.len()) > MAX_PRE_AUTH_TRANSCRIPT_LEN {
+        return Err(TransportError::Tls(format!(
+            "Reality TLS: buffered handshake data would exceed the {MAX_PRE_AUTH_TRANSCRIPT_LEN}-byte pre-authentication budget"
+        )));
+    }
+    out.extend(plaintext);
+    Ok(())
+}
+
+fn pop_handshake_message(buf: &mut VecDeque<u8>) -> Result<Option<HandshakeMessage>> {
     if buf.len() < 4 {
-        return None;
+        return Ok(None);
     }
     let header: Vec<u8> = buf.iter().copied().take(4).collect();
     let len = read_u24(&header[1..4]);
+    // The declared length is unauthenticated and arrives before any protocol
+    // state can validate it. Reject an oversized frame as soon as its header
+    // is buffered instead of waiting for `len + 4` bytes to accumulate across
+    // records (issue #430).
+    if len.saturating_add(4) > MAX_PRE_AUTH_TRANSCRIPT_LEN {
+        return Err(TransportError::Tls(format!(
+            "Reality TLS: declared handshake message length {len} exceeds the {MAX_PRE_AUTH_TRANSCRIPT_LEN}-byte pre-authentication budget"
+        )));
+    }
     if buf.len() < 4 + len {
-        return None;
+        return Ok(None);
     }
     let raw = buf.drain(..4 + len).collect::<Vec<_>>();
     let body = raw[4..].to_vec();
-    Some(HandshakeMessage {
+    Ok(Some(HandshakeMessage {
         typ: raw[0],
         body,
         raw,
-    })
+    }))
 }
 
 fn parse_leaf_certificate(body: &[u8]) -> Result<Vec<u8>> {
@@ -2206,5 +2243,147 @@ mod tests {
         );
 
         server_task.await.expect("server task must not panic");
+    }
+
+    // ─── Truncated stream vs clean EOF (poll_read) ───────────────────────────
+
+    fn test_stream(inner: Box<dyn Stream>) -> RealityTlsStream {
+        let secret = [0x5Au8; 32];
+        RealityTlsStream {
+            inner,
+            read_key: RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            write_key: RecordKey::new(CipherSuite::Aes128GcmSha256, &secret),
+            read_raw_passthrough: false,
+            write_raw_passthrough: false,
+            read_plain: VecDeque::new(),
+            read_state: StreamReadState::Header {
+                buf: [0; 5],
+                pos: 0,
+            },
+            write_pending: None,
+        }
+    }
+
+    /// A peer that hangs up in the middle of a record must surface as
+    /// `UnexpectedEof`, not as the `Ok(0)` clean close used for a record
+    /// boundary — otherwise a truncated response looks like a complete one.
+    #[tokio::test]
+    async fn poll_read_treats_truncated_records_as_unexpected_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 128];
+
+        // EOF before a complete 5-byte record header.
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(&[TLS_RECORD_APPLICATION_DATA, 0x03])
+            .await
+            .unwrap();
+        drop(tx);
+        let mut stream = test_stream(Box::new(rx));
+        let err = stream
+            .read(&mut buf)
+            .await
+            .expect_err("partial header must not look like clean EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // EOF after the header but before the declared payload arrives.
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(&[
+            TLS_RECORD_APPLICATION_DATA,
+            0x03,
+            0x03,
+            0x00,
+            0x20,
+            0xaa,
+            0xbb,
+        ])
+        .await
+        .unwrap();
+        drop(tx);
+        let mut stream = test_stream(Box::new(rx));
+        let err = stream
+            .read(&mut buf)
+            .await
+            .expect_err("partial payload must not look like clean EOF");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    /// The legitimate close path is unchanged: EOF at a record boundary is a
+    /// clean end of stream, and a complete record is still readable.
+    #[tokio::test]
+    async fn poll_read_keeps_clean_eof_at_record_boundaries() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf = [0u8; 64];
+
+        let (tx, rx) = tokio::io::duplex(64);
+        drop(tx);
+        let mut stream = test_stream(Box::new(rx));
+        assert_eq!(stream.read(&mut buf).await.expect("clean EOF"), 0);
+
+        let secret = [0x5Au8; 32];
+        let mut sender = RecordKey::new(CipherSuite::Aes128GcmSha256, &secret);
+        let record = sender
+            .seal(TLS_RECORD_APPLICATION_DATA, b"hello reality")
+            .unwrap();
+        let (mut tx, rx) = tokio::io::duplex(256);
+        tx.write_all(&record).await.unwrap();
+        drop(tx);
+        let mut stream = test_stream(Box::new(rx));
+        let n = stream.read(&mut buf).await.expect("complete record");
+        assert_eq!(&buf[..n], b"hello reality");
+        assert_eq!(stream.read(&mut buf).await.expect("clean EOF"), 0);
+    }
+
+    // ─── Pre-auth frame-length budget (issue #430) ───────────────────────────
+
+    /// A declared length that cannot fit the 64 KiB pre-authentication budget
+    /// must fail as soon as the 4-byte header is present, without waiting for
+    /// (or buffering) the declared body.
+    #[test]
+    fn declared_handshake_frame_over_preauth_budget_is_rejected() {
+        let mut buf = VecDeque::new();
+        // Type + u24 length 0x010000 = 65536: 65540 bytes framed, over budget.
+        buf.extend([HS_CERTIFICATE, 0x01, 0x00, 0x00]);
+        let err = pop_handshake_message(&mut buf).expect_err("oversized declaration must fail");
+        assert!(
+            matches!(err, TransportError::Tls(ref msg) if msg.contains("declared handshake message length"))
+        );
+    }
+
+    /// A legal 60 KiB frame that never completes may span several records; the
+    /// accumulated buffer must still be capped, and the failure must arrive at
+    /// the 64 KiB budget rather than after the full declared frame.
+    #[test]
+    fn incomplete_handshake_frame_across_records_hits_preauth_budget() {
+        let mut buf = VecDeque::new();
+        // Declares a 61440-byte Certificate body.
+        buf.extend([HS_CERTIFICATE, 0x00, 0xf0, 0x00]);
+        let chunk = vec![0xABu8; 18 * 1024];
+        for _ in 0..3 {
+            append_handshake_bytes(&mut buf, &chunk).expect("fragments inside the budget");
+            assert!(pop_handshake_message(&mut buf).unwrap().is_none());
+        }
+        let err = append_handshake_bytes(&mut buf, &chunk)
+            .expect_err("the fourth record must exceed the pre-auth budget");
+        assert!(
+            matches!(err, TransportError::Tls(ref msg) if msg.contains("pre-authentication budget"))
+        );
+    }
+
+    /// Multi-record reassembly below the budget still works end to end: a
+    /// 40 KiB frame split into 18 KiB records parses back byte-exact.
+    #[test]
+    fn complete_large_handshake_frame_across_records_is_accepted() {
+        let body = vec![0x7Au8; 40 * 1024];
+        let message = handshake_message(HS_CERTIFICATE, body.clone());
+        let mut buf = VecDeque::new();
+        for chunk in message.raw.chunks(18 * 1024) {
+            append_handshake_bytes(&mut buf, chunk).expect("fragments stay within budget");
+        }
+        let parsed = pop_handshake_message(&mut buf)
+            .expect("parse succeeds")
+            .expect("complete frame is available");
+        assert_eq!(parsed.typ, HS_CERTIFICATE);
+        assert_eq!(parsed.body, body);
+        assert!(buf.is_empty());
     }
 }

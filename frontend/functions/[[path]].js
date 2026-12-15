@@ -11,6 +11,24 @@ function getApiBase(env) {
   return '';
 }
 
+// Every path that may resolve to the admin entry must fail closed. Falling
+// back to context.next() served the static /admin page whenever the auth
+// config could not be read, which silently re-exposed the default admin entry
+// on deployments that moved it to a secret ADMIN_PATH. A loud 503 makes the
+// misconfiguration visible instead of degrading into a bypass.
+function failClosed(message) {
+  return Response.json({ ok: false, error: message }, {
+    status: 503,
+    headers: {
+      'cache-control': 'no-store',
+      'content-type': 'application/json; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+      'x-frame-options': 'DENY',
+      'referrer-policy': 'no-referrer',
+    },
+  });
+}
+
 function normalizedRemotePath(value) {
   const path = String(value || '').trim();
   return /^\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/.test(path) ? path : DEFAULT_ADMIN_PATH;
@@ -28,17 +46,17 @@ export async function onRequest(context) {
   if (!candidate) return context.next();
 
   const apiBase = getApiBase(env);
-  if (!apiBase) return context.next();
+  if (!apiBase) return failClosed('Pages admin router is missing NIE_SLA_API_BASE');
   let config;
   try {
     const response = await fetch(`${apiBase}/api/auth/config`, {
       headers: { accept: 'application/json' },
       cf: { cacheTtl: 0 },
     });
-    if (!response.ok) return context.next();
+    if (!response.ok) return failClosed(`Pages admin router could not read the auth config (HTTP ${response.status})`);
     config = await response.json();
   } catch (_) {
-    return context.next();
+    return failClosed('Pages admin router could not read the auth config');
   }
 
   const adminPath = normalizedRemotePath(config?.admin_path);

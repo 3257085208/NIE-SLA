@@ -470,15 +470,25 @@ export async function getCheckBucketSummaries(env, startDay, options = {}) {
     ].map(String).filter(Boolean))];
     if (probeHistoryEnabled(env) && bufferedTargetIds.length) {
       const untilDay = dayFromSec(nowSec(), env);
-      const bufferedRows = await Promise.all(bufferedTargetIds.map(async targetId => {
-        try {
-          const points = await readBufferedProbeHistory(env, targetId, dayStartSec(startDay, env), nowSec(), startDay, untilDay);
-          return summaryRowsFromChecks(targetId, points, env);
-        } catch (error) {
-          console.error(`read buffered probe summaries failed (${targetId}):`, String(error?.message || error));
-          return [];
-        }
-      }));
+      // One shared ProbeHistory hub serves the whole fleet.  Firing one DO/R2
+      // read per target with Promise.all lets a large fleet exhaust the
+      // concurrency budget (and the Worker's subrequest quota) at once; read in
+      // bounded shards instead.
+      const concurrency = clamp(Number(env?.CHECK_BUCKET_SUMMARY_CONCURRENCY || 8), 1, 16);
+      const bufferedRows = [];
+      for (let offset = 0; offset < bufferedTargetIds.length; offset += concurrency) {
+        const shard = bufferedTargetIds.slice(offset, offset + concurrency);
+        const rows = await Promise.all(shard.map(async targetId => {
+          try {
+            const points = await readBufferedProbeHistory(env, targetId, dayStartSec(startDay, env), nowSec(), startDay, untilDay);
+            return summaryRowsFromChecks(targetId, points, env);
+          } catch (error) {
+            console.error(`read buffered probe summaries failed (${targetId}):`, String(error?.message || error));
+            return [];
+          }
+        }));
+        bufferedRows.push(...rows);
+      }
       for (const rows of bufferedRows) {
         for (const row of rows) {
           if (String(row.day) < String(startDay)) continue;
@@ -562,13 +572,24 @@ export async function writeProbeBucketsToD1(env, entries) {
     }
   }
   if (!stmts.length) return { ok: true, writes: 0 };
+  // D1's batch endpoint has a bounded statement count.  The durable fallback
+  // can receive a whole region batch, so split it into conservative shards and
+  // only report success after every shard commits.
+  const batchSize = clamp(Number(env?.PROBE_D1_WRITE_BATCH_SIZE || 50), 1, 100);
+  let writes = 0;
+  let batches = 0;
   try {
-    await env.DB.batch(stmts);
+    for (let offset = 0; offset < stmts.length; offset += batchSize) {
+      const batch = stmts.slice(offset, offset + batchSize);
+      await env.DB.batch(batch);
+      writes += batch.length;
+      batches += 1;
+    }
   } catch (error) {
     console.error('probe bucket fallback D1 batch failed:', String(error?.message || error));
-    return { ok: false, error: String(error?.message || error) };
+    return { ok: false, error: String(error?.message || error), writes, batches };
   }
-  return { ok: true, writes: stmts.length };
+  return { ok: true, writes, batches };
 }
 
 // Rebuild per-day summaries for the live window only (today + yesterday).

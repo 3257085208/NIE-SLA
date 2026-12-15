@@ -8,8 +8,35 @@ function getApiBase(env) {
   return '';
 }
 
+// Fail closed with a machine-readable body: a missing API base must never be
+// turned into a pass-through (context.next()) or an empty OK response.
+function failClosed(status, message, extra = {}) {
+  return Response.json({ ok: false, error: message, ...extra }, {
+    status,
+    headers: {
+      'cache-control': 'no-store',
+      'content-type': 'application/json; charset=utf-8',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    },
+  });
+}
+
+// Rebuilding a Headers object from an iteration can collapse multiple
+// Set-Cookie values into one combined header, which broke the OAuth state
+// cookie and session rotation when login went through the Pages proxy.
+function forwardedHeaders(source) {
+  const headers = new Headers(source);
+  const cookies = typeof source.getSetCookie === 'function' ? source.getSetCookie() : [];
+  if (cookies.length) {
+    headers.delete('set-cookie');
+    for (const cookie of cookies) headers.append('set-cookie', cookie);
+  }
+  return headers;
+}
+
 function withCors(response, request) {
-  const headers = new Headers(response.headers);
+  const headers = forwardedHeaders(response.headers);
   const origin = request.headers.get('Origin');
   if (origin && origin === new URL(request.url).origin) headers.set('Access-Control-Allow-Origin', origin);
   else headers.delete('Access-Control-Allow-Origin');
@@ -32,35 +59,40 @@ export async function onRequestOptions({ request }) {
   return new Response(null, { status: 204, headers });
 }
 
+function proxiedRequestFor(targetUrl, source, headers) {
+  const init = {
+    method: source.method,
+    headers,
+    body: ['GET', 'HEAD'].includes(source.method) ? undefined : source.body,
+    redirect: 'manual',
+  };
+  try {
+    return new Request(targetUrl, init);
+  } catch (error) {
+    // Workers streams request bodies directly, while undici (tests and local
+    // runtimes) demands an explicit duplex hint before it accepts one.
+    if (!init.body || !/duplex/i.test(String(error?.message))) throw error;
+    return new Request(targetUrl, { ...init, duplex: 'half' });
+  }
+}
+
 export async function onRequest(context) {
   const apiBase = getApiBase(context.env);
-  if (!apiBase) {
-    return Response.json({
-      ok: false,
-      error: 'Pages API proxy is missing NIE_SLA_API_BASE',
-    }, { status: 500 });
-  }
+  if (!apiBase) return failClosed(500, 'Pages API proxy is missing NIE_SLA_API_BASE');
 
   const sourceUrl = new URL(context.request.url);
   const targetUrl = new URL(sourceUrl.pathname + sourceUrl.search, apiBase);
   const headers = new Headers(context.request.headers);
   headers.set('Host', targetUrl.host);
 
-  const proxiedRequest = new Request(targetUrl, {
-    method: context.request.method,
-    headers,
-    body: ['GET', 'HEAD'].includes(context.request.method) ? undefined : context.request.body,
-    redirect: 'manual',
-  });
+  const proxiedRequest = proxiedRequestFor(targetUrl, context.request, headers);
 
   try {
     const response = await fetch(proxiedRequest);
     return withCors(response, context.request);
   } catch (err) {
-    return withCors(Response.json({
-      ok: false,
-      error: 'Pages API proxy upstream request failed',
+    return withCors(failClosed(502, 'Pages API proxy upstream request failed', {
       detail: String(err?.message || err),
-    }, { status: 502 }), context.request);
+    }), context.request);
   }
 }

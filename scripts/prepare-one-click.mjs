@@ -4,6 +4,7 @@ import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseJsonc } from './jsonc.mjs';
+import { assertSumsManifestPinned } from './release-pins.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const frontendRoot = path.join(root, 'frontend');
@@ -66,6 +67,7 @@ async function prepareAgentRelease(binRoot) {
   const releaseBase = `https://github.com/${repository}/releases/download/${encodeURIComponent(releaseTag)}`;
   const version = await downloadText(`${releaseBase}/VERSION`);
   const manifest = await downloadText(`${releaseBase}/SHA256SUMS`);
+  assertSumsManifestPinned(manifest, updateManifest.sums_sha256);
   const normalizedVersion = version.trim();
   if (!/^v\d+\.\d+\.\d+$/.test(normalizedVersion) || normalizedVersion !== releaseTag) {
     throw new Error(`Release VERSION mismatch: ${normalizedVersion || '(empty)'} / ${releaseTag}`);

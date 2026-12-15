@@ -10,7 +10,7 @@ set -euo pipefail
 
 DOWNLOAD_BASE="${DOWNLOAD_BASE:-https://status.example.com}"
 SETUP_URL="${DOWNLOAD_BASE%/}/setup.sh"
-DEFAULT_SETUP_SHA256="040149a51995756e2f100fd4e4c910f8300137f27cc5d0c1d78e989f004e7263"
+DEFAULT_SETUP_SHA256="05e9db40c89120b89bc6fd747c1b41ef06175461b94e286ea2030c05354addb4"
 
 for arg in "$@"; do
   case "$arg" in

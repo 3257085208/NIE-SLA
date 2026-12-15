@@ -173,7 +173,8 @@ assert.equal(fleetStatesAfterWs['vps-a']?.cpu_percent, 12, 'fleet latest must in
 assert.equal(fleetStatesAfterWs['vps-b']?.cpu_percent, 22, 'fleet latest must include every Agent held in memory');
 
 // One shared DO serves every Agent's WSS stream: a single flooding agent must
-// be rate limited and acknowledged as dropped instead of exhausting the instance.
+// be refused with a retryable error instead of an ok/dropped success, so the
+// Agent keeps its local backlog and retries it.
 const floodSocket = await openAgentSocket(wssBuffer, 'vps-flood');
 for (let index = 0; index < 25; index += 1) {
   await sendAgentMetrics(wssBuffer, floodSocket, {
@@ -183,7 +184,12 @@ for (let index = 0; index < 25; index += 1) {
 }
 const floodAcks = floodSocket.sent.filter((message) => message.type === 'metrics_ack');
 assert.equal(floodAcks.length, 25, 'every flooding message must still receive an ack');
-assert.equal(floodAcks.filter((message) => message.dropped === true).length, 5, 'messages beyond the burst allowance must be dropped with an ack');
+const floodRejected = floodAcks.filter((message) => message.ok === false);
+assert.equal(floodRejected.length, 5, 'messages beyond the burst allowance must be refused');
+assert.ok(floodRejected.every((message) => message.retryable === true && message.code === 'rate_limited'),
+  'rate-limited reports must return a retryable error contract');
+assert.equal(floodAcks.filter((message) => message.ok === true && message.dropped === true).length, 0,
+  'over-frequency reports must never be acknowledged as ok+true,dropped:true');
 
 // Deleting a target must invalidate reports already queued in the shared WSS
 // instance, and an old socket must not write again after the target is

@@ -25,9 +25,29 @@ function memoryDb() {
           return null;
         },
         async run() {
-          if (/INSERT INTO app_meta/i.test(sql)) meta.set(String(this.values[0]), String(this.values[1]));
-          if (/DELETE FROM app_meta/i.test(sql)) meta.delete(String(this.values[0]));
-          return { success: true, meta: { changes: 1 } };
+          const key = String(this.values[0]);
+          if (/INSERT INTO app_meta/i.test(sql)) {
+            if (meta.has(key) && /ON CONFLICT\(key\) DO NOTHING/i.test(sql)) return { success: true, meta: { changes: 0 } };
+            meta.set(key, String(this.values[1]));
+            return { success: true, meta: { changes: 1 } };
+          }
+          if (/UPDATE app_meta SET value = \?, updated_at = \? WHERE key = \? AND value = \?/i.test(sql)) {
+            const [value, _updatedAt, updateKey, expected] = this.values;
+            if (String(meta.get(String(updateKey))) !== String(expected)) return { success: true, meta: { changes: 0 } };
+            meta.set(String(updateKey), String(value));
+            return { success: true, meta: { changes: 1 } };
+          }
+          if (/DELETE FROM app_meta WHERE key = \? AND value = \?/i.test(sql)) {
+            const [deleteKey, expected] = this.values;
+            if (String(meta.get(String(deleteKey))) !== String(expected)) return { success: true, meta: { changes: 0 } };
+            meta.delete(String(deleteKey));
+            return { success: true, meta: { changes: 1 } };
+          }
+          if (/DELETE FROM app_meta/i.test(sql)) {
+            const existed = meta.delete(key);
+            return { success: true, meta: { changes: existed ? 1 : 0 } };
+          }
+          return { success: true, meta: { changes: 0 } };
         },
       };
     },
@@ -67,6 +87,15 @@ const revoked = await revokeUsageSummaryAccess(env);
 assert.equal(revoked.revoked_count, MAX_USAGE_SUMMARY_ACCESS_TOKENS);
 assert.equal((await validateUsageSummaryAccess(env, sample)).valid, false);
 assert.equal((await getUsageSummaryAccessStatus(env)).active_count, 0);
+
+{
+  // A concurrent issuance must not write a pre-revocation token list back into
+  // D1 after the revoke operation has completed.
+  const raceEnv = { DB: memoryDb() };
+  const oldToken = (await createUsageSummaryAccess(raceEnv)).access_token;
+  await Promise.all([createUsageSummaryAccess(raceEnv), revokeUsageSummaryAccess(raceEnv)]);
+  assert.equal((await validateUsageSummaryAccess(raceEnv, oldToken)).valid, false, 'revocation must not resurrect the old token');
+}
 
 const accountEnv = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Current!Pass1' };
 await createUsageSummaryAccess(accountEnv);

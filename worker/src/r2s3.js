@@ -25,6 +25,56 @@ function decodeXml(value) {
   return String(value || '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#x2F;/gi, '/').replace(/&#x27;/gi, "'").replace(/&amp;/g, '&');
 }
 
+function md5(bytes) {
+  const input = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  const originalBits = input.byteLength * 8;
+  const paddedLength = ((input.byteLength + 9 + 63) >>> 6) << 6;
+  const buffer = new Uint8Array(paddedLength);
+  buffer.set(input);
+  buffer[input.byteLength] = 0x80;
+  const view = new DataView(buffer.buffer);
+  view.setUint32(paddedLength - 8, originalBits >>> 0, true);
+  view.setUint32(paddedLength - 4, Math.floor(originalBits / 0x1_0000_0000), true);
+  const shifts = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+  const constants = Array.from({ length: 64 }, (_, index) => Math.floor(Math.abs(Math.sin(index + 1)) * 0x1_0000_0000) >>> 0);
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    const words = Array.from({ length: 16 }, (_, index) => view.getUint32(offset + index * 4, true));
+    let a = a0; let b = b0; let c = c0; let d = d0;
+    for (let index = 0; index < 64; index += 1) {
+      let f; let g;
+      if (index < 16) { f = (b & c) | (~b & d); g = index; }
+      else if (index < 32) { f = (d & b) | (~d & c); g = (5 * index + 1) % 16; }
+      else if (index < 48) { f = b ^ c ^ d; g = (3 * index + 5) % 16; }
+      else { f = c ^ (b | ~d); g = (7 * index) % 16; }
+      const sum = (a + f + constants[index] + words[g]) >>> 0;
+      const rotated = ((sum << shifts[index]) | (sum >>> (32 - shifts[index]))) >>> 0;
+      a = d; d = c; c = b; b = (b + rotated) >>> 0;
+    }
+    a0 = (a0 + a) >>> 0; b0 = (b0 + b) >>> 0; c0 = (c0 + c) >>> 0; d0 = (d0 + d) >>> 0;
+  }
+  const output = new Uint8Array(16);
+  const outView = new DataView(output.buffer);
+  outView.setUint32(0, a0, true);
+  outView.setUint32(4, b0, true);
+  outView.setUint32(8, c0, true);
+  outView.setUint32(12, d0, true);
+  return output;
+}
+
+function base64For(value) {
+  let binary = '';
+  for (const byte of value) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+function xmlEscape(value) {
+  return String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
 function byteLength(value, encoder) {
   if (typeof value === 'string') return encoder.encode(value).byteLength;
   if (value instanceof ArrayBuffer) return value.byteLength;
@@ -82,7 +132,7 @@ export function createS3ArchiveFacade(env) {
     return `/${awsEncode(bucket)}${path ? `/${path.split('/').map(awsEncode).join('/')}` : ''}`;
   }
 
-  async function request(method, key, { query = {}, body = null, contentType = null, customMetadata = {} } = {}) {
+  async function request(method, key, { query = {}, body = null, contentType = null, customMetadata = {}, extraHeaders = {} } = {}) {
     const now = new Date();
     const amzDate = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     const date = amzDate.slice(0, 8);
@@ -95,6 +145,11 @@ export function createS3ArchiveFacade(env) {
       'x-amz-date': amzDate,
     };
     if (contentType) requestHeaders['content-type'] = contentType;
+    for (const [name, value] of Object.entries(extraHeaders || {})) {
+      const cleanName = String(name || '').trim().toLowerCase();
+      if (!/^[a-z0-9-]{1,64}$/.test(cleanName) || value == null) continue;
+      requestHeaders[cleanName] = String(value).replace(/[\r\n]/g, ' ').slice(0, 2048);
+    }
     for (const [name, value] of Object.entries(customMetadata || {})) {
       const cleanName = String(name || '').trim().toLowerCase();
       if (!/^[a-z0-9._-]{1,64}$/.test(cleanName) || value == null) continue;
@@ -163,10 +218,26 @@ export function createS3ArchiveFacade(env) {
       return { size: len };
     },
     async delete(keys) {
-      const list = Array.isArray(keys) ? keys : [keys];
-      for (const key of list) {
-        const res = await request('DELETE', key);
+      const list = (Array.isArray(keys) ? keys : [keys]).map(key => String(key || '')).filter(Boolean);
+      // S3 DeleteObjects accepts up to 1000 keys per signed HTTP request. Doing
+      // one DELETE per key multiplied a prefix cleanup into hundreds of Worker
+      // subrequests; one batch keeps cleanup within the request budget.
+      for (let offset = 0; offset < list.length; offset += 1000) {
+        const chunk = list.slice(offset, offset + 1000);
+        const xml = '<Delete><Quiet>true</Quiet>' + chunk.map(key => '<Object><Key>' + xmlEscape(key) + '</Key></Object>').join('') + '</Delete>';
+        const body = encoder.encode(xml);
+        const res = await request('POST', '', {
+          query: { delete: '' },
+          body,
+          contentType: 'application/xml',
+          extraHeaders: { 'content-md5': base64For(md5(body)) },
+        });
         if (!res.ok && res.status !== 404) throw await responseError('delete', res);
+        if (res.ok) {
+          const text = await res.text().catch(() => '');
+          const error = text.match(/<Error>[\s\S]*?<Key>([\s\S]*?)<\/Key>[\s\S]*?<Code>([\s\S]*?)<\/Code>/);
+          if (error) throw new Error(`S3 delete failed for ${decodeXml(error[1])}: ${decodeXml(error[2])}`);
+        }
       }
       return {};
     },

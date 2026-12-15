@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { configuredAlertChannels, getAlertSettings, renderWebhookTemplate, runAlertChecks, sendTestAlert, updateAlertSettings } from '../src/alerts.js';
+import { configuredAlertChannels, getAlertSettings, renderWebhookTemplate, runAlertChecks, sanitizeAlertError, sendTestAlert, updateAlertSettings } from '../src/alerts.js';
 
 const originalFetch = globalThis.fetch;
 const ENCRYPTION_KEY = 'channel-test-encryption-key-32-chars-min';
@@ -315,6 +315,33 @@ test('alert webhooks reject private destinations and never follow redirects', as
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('webhook treats Content-Type case-insensitively and keeps last_error redacted', async () => {
+  const env = baseEnv();
+  await updateAlertSettings(jsonRequest({
+    webhook_enabled: true,
+    webhook_url: 'https://hooks.example.com/notify',
+    webhook_method: 'POST',
+    webhook_headers: '{"Content-Type":"Application/JSON"}',
+    webhook_template: '{"event":"{{event}}","target":"{{target}}"}',
+  }), env);
+  let body = '';
+  globalThis.fetch = async (_url, options) => {
+    body = String(options.body || '');
+    return new Response('ok', { status: 200 });
+  };
+  try {
+    const result = await sendTestAlert(jsonRequest({ channel: 'webhook' }), env);
+    assert.equal(result.ok, true);
+    assert.doesNotThrow(() => JSON.parse(body), 'a case-varied JSON Content-Type must still use JSON escaping');
+    assert.match(body, /NIE-SLA 测试报警/);
+    assert.equal(typeof JSON.parse(body).event, 'string');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const sanitized = sanitizeAlertError('webhook https://hooks.example.com/send?token=secret-value failed');
+  assert.equal(sanitized.includes('secret-value'), false, 'persisted webhook errors must redact token values');
 });
 
 console.log('alert channel tests passed');

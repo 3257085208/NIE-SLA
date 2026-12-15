@@ -245,7 +245,10 @@ function seedTurnstile(db) {
   assert.ok(adminJs.includes('challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'));
   assert.ok(adminJs.includes('turnstile.render(container'));
   assert.ok(adminJs.includes('payload.turnstile_token = turnstileToken'));
-  assert.ok(adminJs.includes('?turnstile_token=${encodeURIComponent(turnstileToken)}'));
+  assert.ok(adminJs.includes('form.action = `${API}/api/auth/github/start`'));
+  assert.ok(adminJs.includes('tokenField.name = "turnstile_token"'));
+  assert.ok(adminJs.includes('form.method = "POST"'));
+  assert.ok(!adminJs.includes('?turnstile_token='), 'OAuth Turnstile tokens must stay out of URLs');
   assert.ok(adminJs.includes('turnstile.reset('));
   assert.ok(adminJs.includes('if (!githubTicket && !checkTurnstileToken()) return;'));
   assert.ok(bootstrapJs.includes('turnstile.render(widget'));

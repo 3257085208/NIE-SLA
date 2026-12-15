@@ -49,4 +49,29 @@ const response = await stream.fetch(new Request('https://nie-sla.internal/publis
 assert.equal(response.status, 200);
 assert.deepEqual(await response.json(), { ok: true, skipped: true, reason: 'no_events', delivered: 0 });
 
+// Read-only pings must not serialize the Durable Object attachment once per
+// message.  We make the existing timestamp old enough to need one refresh and
+// then send a burst: exactly one write may happen, while the connection stays
+// outside the idle sweep afterwards.
+const writes = { count: 0 };
+const liveSocket = {
+  sent: [],
+  attachment: { channel: 'public-status', protocol: 1, ip: '203.0.113.9', opened_at: Date.now() - 40_000, last_seen_at: Date.now() - 40_000 },
+  send(value) { this.sent.push(JSON.parse(value)); },
+  deserializeAttachment() { return structuredClone(this.attachment); },
+  serializeAttachment(value) { writes.count += 1; this.attachment = structuredClone(value); },
+  close() { this.closed = true; },
+};
+const pingState = { getWebSockets() { return [liveSocket]; }, acceptWebSocket() {} };
+const pingStream = new StatusStream(pingState, env);
+for (let index = 0; index < 20; index += 1) pingStream.webSocketMessage(liveSocket, 'ping');
+assert.equal(writes.count, 1, 'a ping burst must persist last_seen_at at most once per throttle interval');
+assert.equal(liveSocket.sent.filter((message) => message.type === 'pong').length, 20);
+const touchedAt = liveSocket.attachment.last_seen_at;
+assert.ok(touchedAt > Date.now() - 5_000, 'the persisted heartbeat must keep the connection alive');
+for (let index = 0; index < 20; index += 1) pingStream.webSocketMessage(liveSocket, JSON.stringify({ type: 'ping' }));
+assert.equal(writes.count, 1, 'JSON ping frames must also stay inside the same throttle window');
+pingStream.sweepExpiredSockets();
+assert.equal(liveSocket.closed, undefined, 'an active throttled connection must not be swept');
+
 console.log('status stream tests passed');

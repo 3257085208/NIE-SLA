@@ -70,6 +70,23 @@ await assert.rejects(updatePingTarget('target-5', jsonRequest({ enabled: 'not-a-
 await updatePingTarget('target-5', jsonRequest({ enabled: true }), env);
 assert.equal(database.prepare(`SELECT enabled FROM ping_targets WHERE id = 'target-5'`).get().enabled, 1);
 
+// A bounded target list must not be unbounded through authenticated admin
+// creation either; Agent responses share the same 500-row ceiling.
+{
+  const insert = database.prepare(`INSERT INTO ping_targets (id, name, target, color, enabled, created_at, updated_at)
+    VALUES (?, ?, ?, '#159754', 1, 1, 1)`);
+  for (let index = 7; index < 500; index += 1) {
+    insert.run(`target-${index}`, `Target ${index}`, `127.0.0.1:${index}`);
+  }
+  assert.equal(database.prepare('SELECT COUNT(*) AS count FROM ping_targets').get().count, 500);
+  await assert.rejects(
+    createPingTarget(jsonRequest({ id: 'target-500', name: 'Too many', target: '127.0.0.1:500' }), env),
+    /最多 500/,
+  );
+  const capped = await getPingTargets(env, { enabledOnly: false });
+  assert.equal(capped.targets.length, 500, 'Ping target reads must be capped at 500');
+}
+
 console.log('Ping configuration tests passed');
 
 function jsonRequest(body) {

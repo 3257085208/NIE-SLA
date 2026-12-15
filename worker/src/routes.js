@@ -119,6 +119,7 @@ const ROUTES = [
   { method: 'GET', path: '/api/auth/account', rl: 'write' },
   { method: 'PATCH', path: '/api/auth/account', rl: 'write' },
   { method: 'GET', path: '/api/auth/github/start', rl: 'write' },
+  { method: 'POST', path: '/api/auth/github/start', rl: 'write' },
   { method: 'GET', path: '/api/auth/github/callback', rl: 'write' },
   { method: 'POST', path: '/api/auth/github/complete', rl: 'write' },
   { method: 'GET', path: '/api/login', rl: 'write' },
@@ -415,7 +416,7 @@ async function dispatchStatic(env, url, request, ctx) {
   }
   if (path === '/api/auth/account' && m === 'GET') { await withAdmin(request, env); return json(await getAdminAccount(env), 200, env, { 'cache-control': 'no-store' }); }
   if (path === '/api/auth/account' && m === 'PATCH') { await withAdmin(request, env); if (!await rateLimitD1(env, 'admin-account-update', 6, 600)) return deny(); return json(await updateAdminAccount(request, env), 200, env, { 'cache-control': 'no-store' }); }
-  if (path === '/api/auth/github/start' && m === 'GET') return startGitHubOAuth(request, env);
+  if (path === '/api/auth/github/start' && (m === 'GET' || m === 'POST')) return startGitHubOAuth(request, env);
   if (path === '/api/auth/github/callback' && m === 'GET') return finishGitHubOAuth(request, env);
   if (path === '/api/auth/github/complete' && m === 'POST') return json(await completeGitHubOAuth(request, env), 200, env, { 'cache-control': 'no-store' });
   if (path === '/api/login' && m === 'GET') { return json({ ok: true, ...(await loginGate(request, env)) }, 200, env); }
@@ -690,14 +691,23 @@ async function clearStatusCaches(url, env, ctx = null) {
     try { ctx.waitUntil(writeStatusSnapshot(env, { force: true }).catch(() => {})); } catch (_) {}
   }
   if (!globalThis.caches?.default) return;
-  const daysList = [1, 7, 30, 90];
-  await Promise.all(daysList.flatMap((days) => [false, true].map((lite) => {
-      const cacheUrl = new URL(`${url.origin}/api/status`);
-      cacheUrl.searchParams.set('days', String(days));
-      cacheUrl.searchParams.set('privacy', publicCachePrivacyVersion(env));
-      if (lite) cacheUrl.searchParams.set('lite', '1');
-      return caches.default.delete(new Request(cacheUrl.toString(), { method: 'GET' }));
-    })));
+  // statusCacheKey() accepts any clamped day count and distinguishes lite and
+  // anonymous fresh/cache=0 variants. Clearing only four day values left a
+  // deleted or disabled target readable from the remaining cache keys.
+  const variants = [];
+  for (let days = 1; days <= 90; days += 1) {
+    for (const lite of [false, true]) {
+      for (const fresh of [false, true]) {
+        const cacheUrl = new URL(`${url.origin}/api/status`);
+        cacheUrl.searchParams.set('days', String(days));
+        cacheUrl.searchParams.set('privacy', publicCachePrivacyVersion(env));
+        if (lite) cacheUrl.searchParams.set('lite', '1');
+        if (fresh) cacheUrl.searchParams.set('fresh', '1');
+        variants.push(caches.default.delete(new Request(cacheUrl.toString(), { method: 'GET' })));
+      }
+    }
+  }
+  await Promise.all(variants);
 }
 
 

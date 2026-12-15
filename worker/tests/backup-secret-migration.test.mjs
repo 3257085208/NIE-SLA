@@ -321,6 +321,21 @@ async function main() {
   assert.equal((await getAlertSettings(legacyTarget.env, { includeSecret: true })).telegram_bot_token, ALERT_TELEGRAM_TOKEN);
   assert.equal((await decryptSecretValue(sensitiveSeeds.totp_secret.slice(ENCRYPTED_SECRET_PREFIX.length), legacyTarget.env)).secret, TOTP_SECRET);
   assert.equal(legacyMeta.get('cf_usage_api_token'), 'legacy-cf-token-in-old-archive');
+
+  // A portable backup intentionally omits Turnstile's secret. Restoring its
+  // enabled flag into a fresh database must fail safe (disabled with warning),
+  // not leave every login returning 503.
+  const portableOnly = await exportBackup(jsonRequest({}), oldEnv);
+  const { sqlite: portableSqlite, env: portableEnv } = await createEnv(NEW_KEYS);
+  const portableRestore = await restoreBackup(
+    jsonRequest({ backup: portableOnly.backup, mode: 'replace', confirm: 'RESTORE' }),
+    portableEnv,
+  );
+  assert.equal(portableRestore.ok, true);
+  assert.match(String(portableRestore.warnings?.[0] || ''), /Turnstile/);
+  const portableMeta = new Map(portableSqlite.prepare('SELECT key, value FROM app_meta').all().map((row) => [row.key, row.value]));
+  assert.equal(portableMeta.get('turnstile_enabled'), '0');
+  assert.equal(portableMeta.get('turnstile_site_key'), 'site-key-public');
   console.log('backup secret allowlist and re-encryption tests passed');
 }
 

@@ -55,6 +55,15 @@ const LATEST_PERSIST_THROTTLE_SEC = 300;
 // value well inside the 600s default alert threshold.
 const LAST_SEEN_PERSIST_INTERVAL_SEC = 120;
 const AGENT_LIFECYCLE_PREFIX = 'agent:lifecycle:';
+// Durable staging queue for accepted WSS reports. The in-memory array is only
+// a bounded cache: a report is acknowledged only after its queue record is
+// durably written, and an alarm can reload every record after hibernation or
+// eviction and finish the R2/D1 side effects.
+const PENDING_REPORT_PREFIX = 'pending:report:';
+const PENDING_REPORT_DEDUP_PREFIX = 'pending:report-idem:';
+const DEFAULT_MAX_STAGED_REPORTS = 5_000;
+const DEFAULT_MAX_STAGED_BYTES = 32 * 1024 * 1024;
+const REPORT_DEDUP_TTL_SEC = 15 * 60;
 
 function latestStateKey(agentId) {
   return `${LATEST_STATE_PREFIX}${sanitizeAgentId(agentId)}`;
@@ -80,6 +89,172 @@ export class TelemetryBuffer {
     this.latestPersistAt = new Map();
     this.msgWindows = new Map();
     this.migratedAgents = new Set();
+    this.pendingLoaded = false;
+    this.pendingCount = 0;
+    this.pendingBytes = 0;
+    this.pendingSeq = 0;
+    this.pendingLock = Promise.resolve();
+    this.duplicateSweepAt = 0;
+  }
+
+  maxStagedReports() {
+    const configured = Number(this.env.TELEMETRY_MAX_STAGED_REPORTS || DEFAULT_MAX_STAGED_REPORTS);
+    return Number.isFinite(configured) ? Math.max(1, Math.floor(configured)) : DEFAULT_MAX_STAGED_REPORTS;
+  }
+
+  maxStagedBytes() {
+    const configured = Number(this.env.TELEMETRY_MAX_STAGED_BYTES || DEFAULT_MAX_STAGED_BYTES);
+    return Number.isFinite(configured) ? Math.max(1024, Math.floor(configured)) : DEFAULT_MAX_STAGED_BYTES;
+  }
+
+  async withPendingLock(callback) {
+    let release;
+    const previous = this.pendingLock;
+    this.pendingLock = new Promise((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await callback();
+    } finally {
+      release();
+    }
+  }
+
+  newPendingReportId() {
+    this.pendingSeq = (this.pendingSeq + 1) % 1_000_000_000;
+    return `${String(Date.now()).padStart(13, '0')}-${String(this.pendingSeq).padStart(9, '0')}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
+  pendingReportKey(queueId) {
+    return `${PENDING_REPORT_PREFIX}${queueId}`;
+  }
+
+  dedupKey(fingerprint) {
+    return `${PENDING_REPORT_DEDUP_PREFIX}${fingerprint}`;
+  }
+
+  async ensurePendingIndexLoaded() {
+    if (this.pendingLoaded) return;
+    const rows = await this.listStorageEntries(PENDING_REPORT_PREFIX);
+    let count = 0;
+    let bytes = 0;
+    for (const value of rows.values()) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      count += 1;
+      bytes += estimateReportBytes(value);
+    }
+    this.pendingCount = count;
+    this.pendingBytes = bytes;
+    this.pendingLoaded = true;
+  }
+
+  async findPendingDuplicate(fingerprint) {
+    if (!fingerprint) return null;
+    const entry = await this.state.storage.get(this.dedupKey(fingerprint));
+    if (!entry || typeof entry !== 'object') return null;
+    if (Number(entry.expires_at || 0) <= nowSec()) return null;
+    return entry;
+  }
+
+  async sweepDuplicateMarkersLocked() {
+    const now = Date.now();
+    if (now - this.duplicateSweepAt < 60_000) return;
+    this.duplicateSweepAt = now;
+    const rows = await this.listStorageEntries(PENDING_REPORT_DEDUP_PREFIX);
+    const nowSeconds = nowSec();
+    for (const [key, value] of rows) {
+      if (Number(value?.expires_at || 0) > nowSeconds) continue;
+      try {
+        if (value?.report_key && await this.state.storage.get(value.report_key)) continue;
+        await this.state.storage.delete(key);
+      } catch (_) {}
+    }
+  }
+
+  // Durable staging is the acknowledgement boundary for WSS reports. The
+  // memory cache is trimmed independently and never discards a unique copy.
+  async stagePendingReport(report, { fingerprint = null, lifecycleEpoch = null, enforceCapacity = true } = {}) {
+    return this.withPendingLock(async () => {
+      const storage = this.state.storage;
+      await this.ensurePendingIndexLoaded();
+      if (lifecycleEpoch != null) {
+        const currentEpoch = await this.currentAgentLifecycleEpoch(report.agent_id, lifecycleEpoch);
+        if (currentEpoch == null || (Number(lifecycleEpoch) > 0 && currentEpoch !== Number(lifecycleEpoch))) {
+          return { accepted: false, superseded: true };
+        }
+      }
+      if (fingerprint) {
+        const existing = await this.findPendingDuplicate(fingerprint);
+        if (existing) return { accepted: true, duplicate: true, key: existing.report_key || null };
+      }
+      const bytes = estimateReportBytes(report);
+      if (enforceCapacity && (this.pendingCount >= this.maxStagedReports() || this.pendingBytes + bytes > this.maxStagedBytes())) {
+        return { accepted: false, full: true, retryAfterSec: 30 };
+      }
+      if (!report.__queueId) report.__queueId = this.newPendingReportId();
+      if (!report.__queuedAt) report.__queuedAt = Date.now();
+      const key = this.pendingReportKey(report.__queueId);
+      const dedupKey = fingerprint ? this.dedupKey(fingerprint) : null;
+      const marker = dedupKey ? {
+        report_key: key,
+        agent_id: sanitizeAgentId(report.agent_id),
+        created_at: nowSec(),
+        expires_at: nowSec() + REPORT_DEDUP_TTL_SEC,
+      } : null;
+      let recordWritten = false;
+      let markerWritten = false;
+      try {
+        if (typeof storage.transaction === 'function') {
+          await storage.transaction(async (txn) => {
+            await txn.put(key, report);
+            recordWritten = true;
+            if (dedupKey) {
+              await txn.put(dedupKey, marker);
+              markerWritten = true;
+            }
+          });
+        } else {
+          await storage.put(key, report);
+          recordWritten = true;
+          if (dedupKey) {
+            await storage.put(dedupKey, marker);
+            markerWritten = true;
+          }
+        }
+      } catch (error) {
+        // A stub or failed transaction may have left the record behind even
+        // though the dedup marker was not written. Roll back best-effort and
+        // report a retryable failure so the Agent keeps its local copy.
+        if (recordWritten && !markerWritten) await storage.delete(key).catch(() => {});
+        console.error('stage pending telemetry report failed:', String(error?.message || error));
+        const wrapped = new Error('遥测暂存写入失败，请稍后重试');
+        wrapped.status = 503;
+        throw wrapped;
+      }
+      this.pendingCount += 1;
+      this.pendingBytes += bytes;
+      this.pendingLoaded = true;
+      this.memReports.push(report);
+      this.recountMemReportsBytes();
+      this.trimMemReportCache();
+      await this.sweepDuplicateMarkersLocked().catch(() => {});
+      return { accepted: true, duplicate: false, key, bytes };
+    });
+  }
+
+  trimMemReportCache() {
+    let evicted = 0;
+    while (
+      this.memReports.length > MAX_MEM_REPORTS
+      || (this.memReportsBytes > MAX_MEM_REPORTS_BYTES && this.memReports.length > 1)
+    ) {
+      const report = this.memReports.shift();
+      this.memReportsBytes -= estimateReportBytes(report);
+      evicted += 1;
+    }
+    if (evicted > 0) {
+      this.recountMemReportsBytes();
+      console.error(JSON.stringify({ diag: 'mem_reports_cache_evict', evicted, bytes: this.memReportsBytes, durable_pending: this.pendingCount }));
+    }
   }
 
   // memReportsBytes must always be the sum of the estimates for the reports
@@ -132,12 +307,15 @@ export class TelemetryBuffer {
     if (request.method === 'DELETE' && url.pathname === '/latest') {
       const agentId = sanitizeAgentId(url.searchParams.get('agent_id') || '');
       if (!agentId) return Response.json({ ok: false, error: 'Agent ID 无效' }, { status: 400 });
-      await this.markAgentDeleted(agentId);
-      this.memLatest.delete(agentId);
-      this.memLastSeen.delete(agentId);
-      this.latestPersistAt.delete(agentId);
-      this.memReports = this.memReports.filter((report) => sanitizeAgentId(String(report?.agent_id || '')) !== agentId);
-      this.recountMemReportsBytes();
+      await this.withPendingLock(async () => {
+        await this.markAgentDeleted(agentId);
+        this.memLatest.delete(agentId);
+        this.memLastSeen.delete(agentId);
+        this.latestPersistAt.delete(agentId);
+        this.memReports = this.memReports.filter((report) => sanitizeAgentId(String(report?.agent_id || '')) !== agentId);
+        this.recountMemReportsBytes();
+        await this.purgePendingAgentLocked(agentId);
+      });
       await this.state.storage.delete(latestStateKey(agentId));
       await this.state.storage.delete(lastSeenKey(agentId));
       for (const socket of this.state.getWebSockets?.(`agent:${agentId}`) || []) {
@@ -171,7 +349,19 @@ export class TelemetryBuffer {
       return Response.json(await this.deleteAgentBuffer(agentId));
     }
     if (request.method === 'POST' && url.pathname === '/delete') {
-      await this.state.storage.deleteAll();
+      await this.withPendingLock(async () => {
+        await this.state.storage.deleteAll();
+        this.memReports = [];
+        this.recountMemReportsBytes();
+        this.pendingLoaded = false;
+        this.pendingCount = 0;
+        this.pendingBytes = 0;
+        this.memLatest.clear();
+        this.memLastSeen.clear();
+        this.latestPersistAt.clear();
+        this.migratedAgents.clear();
+        this.msgWindows.clear();
+      });
       return Response.json({ ok: true });
     }
     return new Response(null, { status: 404 });
@@ -203,18 +393,44 @@ export class TelemetryBuffer {
       const attachment = socket.deserializeAttachment() || {};
       const payload = body?.type === 'metrics' ? body.payload : body;
       const agentId = sanitizeAgentId(attachment.agent_id || '');
-      // The singleton stream instance is shared by the whole fleet: a single
-      // misbehaving agent must not be able to flood it. Legitimate agents send
-      // one report per report interval plus retries, so allow a bounded burst
-      // per window and acknowledge (and drop) anything beyond it instead of
-      // wedging the agent with an error.
-      if (agentId && !this.allowAgentMessage(agentId)) {
-        socket.send(JSON.stringify({ ok: true, type: 'metrics_ack', dropped: true }));
-        return;
-      }
       const lifecycleEpoch = await this.currentAgentLifecycleEpoch(agentId, attachment.lifecycle_epoch);
       if (lifecycleEpoch == null) {
         socket.close?.(1000, 'agent deleted or superseded');
+        return;
+      }
+      const fingerprint = await reportFingerprint(agentId, lifecycleEpoch, message);
+      // A retry after a lost ACK may match a report that is still staged or
+      // was already drained. Both cases are idempotent successes: the durable
+      // copy (or its tombstone) proves the report was accepted.
+      const duplicate = await this.findPendingDuplicate(fingerprint);
+      if (duplicate) {
+        await this.ensureReportDrainScheduled();
+        const control = await this.readControlSnapshot(agentId);
+        const scopedControl = control
+          ? { ...control, traffic_correction: control.traffic_corrections?.[agentId] || null, traffic_corrections: undefined }
+          : null;
+        socket.send(JSON.stringify({
+          ok: true,
+          type: 'metrics_ack',
+          agent_id: agentId,
+          deduplicated: true,
+          server_time: nowSec(),
+          ...(scopedControl ? { control: scopedControl } : {}),
+        }));
+        return;
+      }
+      // The singleton stream instance is shared by the whole fleet: a single
+      // misbehaving agent must not be able to flood it. Reports beyond the
+      // burst allowance are refused with a retryable error, never acknowledged
+      // as successful/dropped, so the Agent keeps its local backlog.
+      if (agentId && !this.allowAgentMessage(agentId)) {
+        socket.send(JSON.stringify({
+          ok: false,
+          type: 'metrics_ack',
+          error: '上报过于频繁，请稍后重试',
+          retryable: true,
+          code: 'rate_limited',
+        }));
         return;
       }
       let previousState = null;
@@ -234,16 +450,12 @@ export class TelemetryBuffer {
         return;
       }
       const reportTs = nowSec();
-      await this.recordAgentLastSeen(agentId, reportTs);
       const latestState = result?.latest_state;
       let acceptedState = null;
       if (latestState) {
         const prevTs = agentStateTimestamp(previousState?.updated_at);
         if (agentStateTimestamp(latestState.updated_at) >= prevTs || nowSec() - prevTs > 900) {
-          this.memLatest.set(latestState.agent_id || agentId, latestState);
           acceptedState = latestState;
-        } else if (previousState) {
-          this.memLatest.set(latestState.agent_id || agentId, previousState);
         }
       }
       const report = {
@@ -258,26 +470,53 @@ export class TelemetryBuffer {
         proxy_checks: result?.mapped_proxy_checks || [],
         net: result?.net || null,
       };
-      this.memReports.push(report);
-      this.recountMemReportsBytes();
-      let droppedReports = 0;
-      while (
-        this.memReports.length > MAX_MEM_REPORTS
-        || (this.memReportsBytes > MAX_MEM_REPORTS_BYTES && this.memReports.length > 1)
-      ) {
-        const droppedReport = this.memReports.shift();
-        this.memReportsBytes -= estimateReportBytes(droppedReport);
-        droppedReports += 1;
-      }
-      if (droppedReports > 0) {
-        console.error(JSON.stringify({ diag: 'mem_reports_cap', dropped: droppedReports, bytes: this.memReportsBytes, agent_id: agentId }));
-      }
-      await this.scheduleReportDrain();
-      const { latest_state: _latestState, mapped_points: _p, mapped_pings: _q, mapped_proxy_checks: _r, net: _n, ...ack } = result || {};
       const control = await this.readControlSnapshot(agentId);
       const scopedControl = control
         ? { ...control, traffic_correction: control.traffic_corrections?.[agentId] || null, traffic_corrections: undefined }
         : null;
+      // The ACK is sent only after the staging record (and its dedup marker)
+      // are durably stored. Memory is updated only once persistence succeeded.
+      const staged = await this.stagePendingReport(report, {
+        fingerprint,
+        lifecycleEpoch: agentId ? lifecycleEpoch : null,
+      });
+      if (!staged.accepted) {
+        if (staged.superseded) {
+          socket.close?.(1000, 'agent deleted or superseded');
+          return;
+        }
+        if (staged.full) {
+          socket.send(JSON.stringify({
+            ok: false,
+            type: 'metrics_ack',
+            error: '遥测暂存队列已满，请稍后重试',
+            retryable: true,
+            code: 'buffer_full',
+            retry_after_sec: staged.retryAfterSec || 30,
+          }));
+          return;
+        }
+        const failed = new Error('遥测暂存失败，请稍后重试');
+        failed.status = 503;
+        throw failed;
+      }
+      if (staged.duplicate) {
+        await this.ensureReportDrainScheduled();
+        socket.send(JSON.stringify({
+          ok: true,
+          type: 'metrics_ack',
+          agent_id: agentId,
+          deduplicated: true,
+          server_time: reportTs,
+          ...(scopedControl ? { control: scopedControl } : {}),
+        }));
+        return;
+      }
+      if (acceptedState) this.memLatest.set(acceptedState.agent_id || agentId, acceptedState);
+      else if (previousState) this.memLatest.set(previousState.agent_id || agentId, previousState);
+      await this.recordAgentLastSeen(agentId, reportTs);
+      await this.ensureReportDrainScheduled();
+      const { latest_state: _latestState, mapped_points: _p, mapped_pings: _q, mapped_proxy_checks: _r, net: _n, ...ack } = result || {};
       socket.send(JSON.stringify({ ...ack, ...(scopedControl ? { control: scopedControl } : {}), type: 'metrics_ack' }));
     } catch (error) {
       const status = Number(error?.status || 400);
@@ -290,6 +529,17 @@ export class TelemetryBuffer {
     const existing = await this.state.storage.getAlarm();
     if (existing != null && existing <= Date.now() + drainDelayMs) return;
     await this.state.storage.setAlarm(Date.now() + drainDelayMs);
+  }
+
+  async ensureReportDrainScheduled() {
+    try {
+      await this.scheduleReportDrain();
+    } catch (error) {
+      console.error('schedule telemetry drain failed:', String(error?.message || error));
+      const wrapped = new Error('遥测暂存已保存，但排程失败，请重试');
+      wrapped.status = 503;
+      throw wrapped;
+    }
   }
 
   webSocketClose() {}
@@ -318,109 +568,211 @@ export class TelemetryBuffer {
   }
 
   async drainPendingReports() {
-    if (!this.memReports.length) return 0;
-    const reports = this.memReports.splice(0, this.memReports.length);
-    this.recountMemReportsBytes();
-    reports.sort((a, b) => a.ts - b.ts);
-    const groups = new Map();
-    for (const report of reports) {
-      const id = sanitizeAgentId(String(report.agent_id || ''));
-      if (!id) continue;
-      const group = groups.get(id) || [];
-      group.push(report);
-      groups.set(id, group);
-    }
-    const noPublicIpAgents = await this.loadNoPublicIpAgents([...groups.keys()]);
-    const failures = [];
-    let drained = 0;
-    for (const [agentId, group] of groups) {
-      const lifecycleEpoch = Number(group[0]?.lifecycle_epoch || 0) || null;
-      if (await this.currentAgentLifecycleEpoch(agentId, lifecycleEpoch) == null) {
-        drained += group.length;
-        continue;
+    return this.withPendingLock(async () => {
+      const storage = this.state.storage;
+      const preFailures = [];
+      // Unit tests and old instances may hand reports directly to the cache.
+      // Persist those before any side effect so a crash cannot lose them.
+      for (const report of this.memReports) {
+        if (!report || typeof report !== 'object' || Array.isArray(report) || report.__queueId) continue;
+        const queueId = this.newPendingReportId();
+        const queuedAt = Number(report.__queuedAt || Date.now());
+        const record = { ...report, __queueId: queueId, __queuedAt: queuedAt };
+        try {
+          await storage.put(this.pendingReportKey(queueId), record);
+          report.__queueId = queueId;
+          report.__queuedAt = queuedAt;
+        } catch (error) {
+          console.error('stage legacy in-memory telemetry report failed:', String(error?.message || error));
+          preFailures.push(report);
+        }
       }
-      const drainState = (item) => {
-        if (!item.__drainState) item.__drainState = {};
-        return item.__drainState;
+      const storedRows = await this.listStorageEntries(PENDING_REPORT_PREFIX);
+      const records = new Map();
+      for (const [key, value] of storedRows) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+          await storage.delete(key).catch(() => {});
+          continue;
+        }
+        if (!value.__queueId) value.__queueId = String(key).slice(PENDING_REPORT_PREFIX.length);
+        records.set(key, value);
+      }
+      // Prefer live cache objects so existing in-process references and their
+      // retry bookkeeping stay attached, while storage remains authoritative.
+      const liveById = new Map();
+      for (const report of this.memReports) {
+        if (report?.__queueId) liveById.set(report.__queueId, report);
+      }
+      for (const [key, stored] of records) {
+        const live = liveById.get(stored.__queueId);
+        if (!live) continue;
+        if (!live.__drainState && stored.__drainState) live.__drainState = stored.__drainState;
+        records.set(key, live);
+      }
+      this.memReports = [];
+      this.recountMemReportsBytes();
+      const recountPending = () => {
+        let bytes = 0;
+        for (const value of records.values()) bytes += estimateReportBytes(value);
+        this.pendingCount = records.size;
+        this.pendingBytes = bytes;
+        this.pendingLoaded = true;
       };
-      let groupFailed = false;
-      const newestReport = group.reduce((latest, item) => (
-        item.state && (!latest || agentStateTimestamp(item.state.updated_at) > agentStateTimestamp(latest.state?.updated_at)) ? item : latest
-      ), null);
-      if (newestReport?.state && !drainState(newestReport).latestStatePersisted) {
-        try {
-          await this.persistLatestState(agentId, newestReport.state);
-          drainState(newestReport).latestStatePersisted = true;
-        } catch (error) {
-          groupFailed = true;
-          console.error('persist latest agent state failed:', String(error?.message || error));
+      recountPending();
+      if (!records.size) {
+        if (preFailures.length) {
+          this.memReports = [...preFailures];
+          this.recountMemReportsBytes();
+          const existing = await storage.getAlarm();
+          const retryAt = Date.now() + 60_000;
+          if (existing == null || existing > retryAt) await storage.setAlarm(retryAt);
         }
+        return 0;
       }
-      try {
-        const points = group.flatMap(item => item.points || []);
-        const pings = group.flatMap(item => item.pings || []);
-        const proxyChecks = group.flatMap(item => item.proxy_checks || []);
-        if ((points.length || pings.length || proxyChecks.length) && !group.every(item => drainState(item).telemetryAppended)) {
-          await this.ensureLegacyBufferMigrated(agentId);
-          await this.appendLocal({ agent_id: agentId, points, pings, proxy_checks: proxyChecks });
-          for (const item of group) drainState(item).telemetryAppended = true;
+      const reports = [...records.values()].sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0));
+      const groups = new Map();
+      for (const report of reports) {
+        const id = sanitizeAgentId(String(report.agent_id || ''));
+        if (!id) continue;
+        const group = groups.get(id) || [];
+        group.push(report);
+        groups.set(id, group);
+      }
+      const noPublicIpAgents = await this.loadNoPublicIpAgents([...groups.keys()]);
+      const failures = [];
+      let drained = 0;
+      const removeRecord = async (item) => {
+        const key = this.pendingReportKey(item.__queueId);
+        await storage.delete(key);
+        records.delete(key);
+      };
+      const saveProgress = async (item) => {
+        const key = this.pendingReportKey(item.__queueId);
+        if (!records.has(key)) return;
+        await storage.put(key, item);
+      };
+      for (const [agentId, group] of groups) {
+        const lifecycleEpoch = Number(group[0]?.lifecycle_epoch || 0) || null;
+        if (await this.currentAgentLifecycleEpoch(agentId, lifecycleEpoch) == null) {
+          for (const item of group) {
+            try {
+              await removeRecord(item);
+              drained += 1;
+            } catch (error) {
+              failures.push(item);
+              console.error('discard superseded telemetry report failed:', String(error?.message || error));
+            }
+          }
+          continue;
         }
-      } catch (error) {
-        console.error('drain buffered agent reports failed:', String(error?.message || error));
-        failures.push(...group);
-        continue;
-      }
-      if ((noPublicIpAgents.get(agentId) || 0) === 1 && group[0].prev_report_at && !drainState(group[0]).availabilityPersisted) {
-        const lastAt = group[group.length - 1].ts;
-        try {
-          await recordAgentAvailability(this.env, agentId, group[0].prev_report_at, lastAt);
-          drainState(group[0]).availabilityPersisted = true;
-        } catch (error) {
-          groupFailed = true;
-          console.error('record agent availability failed:', String(error?.message || error));
-        }
-      }
-      for (const item of group) {
-        if (item.net && !drainState(item).trafficPersisted) {
+        const drainState = (item) => {
+          if (!item.__drainState) item.__drainState = {};
+          return item.__drainState;
+        };
+        let groupFailed = false;
+        const newestReport = group.reduce((latest, item) => (
+          item.state && (!latest || agentStateTimestamp(item.state.updated_at) > agentStateTimestamp(latest.state?.updated_at)) ? item : latest
+        ), null);
+        if (newestReport?.state && !drainState(newestReport).latestStatePersisted) {
           try {
-            await persistAgentTraffic(this.env, agentId, { net: item.net }, item.ts);
-            drainState(item).trafficPersisted = true;
+            const outcome = await this.persistLatestState(agentId, newestReport.state);
+            if (outcome?.persisted === true) {
+              drainState(newestReport).latestStatePersisted = true;
+              await saveProgress(newestReport);
+            } else {
+              groupFailed = true;
+            }
           } catch (error) {
             groupFailed = true;
-            console.error('replay agent traffic failed:', String(error?.message || error));
+            console.error('persist latest agent state failed:', String(error?.message || error));
           }
         }
-      }
-      const latestItem = group.reduce((latest, item) => (
-        item.state && (!latest || agentStateTimestamp(item.state.updated_at) > agentStateTimestamp(latest.state?.updated_at)) ? item : latest
-      ), null);
-      if (latestItem?.state && !drainState(latestItem).latestStatePersisted) {
         try {
-          await this.persistLatestState(agentId, latestItem.state);
-          drainState(latestItem).latestStatePersisted = true;
+          const points = group.flatMap(item => item.points || []);
+          const pings = group.flatMap(item => item.pings || []);
+          const proxyChecks = group.flatMap(item => item.proxy_checks || []);
+          if ((points.length || pings.length || proxyChecks.length) && !group.every(item => drainState(item).telemetryAppended)) {
+            await this.ensureLegacyBufferMigrated(agentId);
+            await this.appendLocal({ agent_id: agentId, points, pings, proxy_checks: proxyChecks });
+            for (const item of group) {
+              drainState(item).telemetryAppended = true;
+              await saveProgress(item);
+            }
+          }
         } catch (error) {
-          groupFailed = true;
-          console.error('persist latest agent state failed:', String(error?.message || error));
+          console.error('drain buffered agent reports failed:', String(error?.message || error));
+          failures.push(...group);
+          continue;
         }
+        if ((noPublicIpAgents.get(agentId) || 0) === 1 && group[0].prev_report_at && !drainState(group[0]).availabilityPersisted) {
+          const lastAt = group[group.length - 1].ts;
+          try {
+            await recordAgentAvailability(this.env, agentId, group[0].prev_report_at, lastAt);
+            drainState(group[0]).availabilityPersisted = true;
+            await saveProgress(group[0]);
+          } catch (error) {
+            groupFailed = true;
+            console.error('record agent availability failed:', String(error?.message || error));
+          }
+        }
+        for (const item of group) {
+          if (item.net && !drainState(item).trafficPersisted) {
+            try {
+              await persistAgentTraffic(this.env, agentId, { net: item.net }, item.ts);
+              drainState(item).trafficPersisted = true;
+              await saveProgress(item);
+            } catch (error) {
+              groupFailed = true;
+              console.error('replay agent traffic failed:', String(error?.message || error));
+            }
+          }
+        }
+        const latestItem = group.reduce((latest, item) => (
+          item.state && (!latest || agentStateTimestamp(item.state.updated_at) > agentStateTimestamp(latest.state?.updated_at)) ? item : latest
+        ), null);
+        if (latestItem?.state && !drainState(latestItem).latestStatePersisted) {
+          try {
+            const outcome = await this.persistLatestState(agentId, latestItem.state);
+            if (outcome?.persisted === true) {
+              drainState(latestItem).latestStatePersisted = true;
+              await saveProgress(latestItem);
+            } else {
+              groupFailed = true;
+            }
+          } catch (error) {
+            groupFailed = true;
+            console.error('persist latest agent state failed:', String(error?.message || error));
+          }
+        }
+        if (groupFailed) {
+          failures.push(...group);
+          continue;
+        }
+        let deleteFailed = false;
+        for (const item of group) {
+          try {
+            await removeRecord(item);
+          } catch (error) {
+            deleteFailed = true;
+            failures.push(item);
+            console.error('release drained telemetry report failed:', String(error?.message || error));
+          }
+        }
+        if (!deleteFailed) drained += group.length;
       }
-      if (groupFailed) {
-        failures.push(...group);
-        continue;
+      recountPending();
+      const requeued = [...failures, ...preFailures];
+      if (requeued.length) {
+        this.memReports = [...requeued, ...this.memReports];
+        this.recountMemReportsBytes();
+        this.trimMemReportCache();
+        const existing = await storage.getAlarm();
+        const retryAt = Date.now() + 60_000;
+        if (existing == null || existing > retryAt) await storage.setAlarm(retryAt);
       }
-      drained += group.length;
-    }
-    if (failures.length) {
-      this.memReports = [...failures, ...this.memReports];
-      if (this.memReports.length > MAX_MEM_REPORTS) {
-        this.memReports = this.memReports.slice(this.memReports.length - MAX_MEM_REPORTS);
-      }
-      this.recountMemReportsBytes();
-      const existing = await this.state.storage.getAlarm();
-      const retryAt = Date.now() + 60_000;
-      if (existing == null || existing > retryAt) await this.state.storage.setAlarm(retryAt);
-    }
-    if (drained > 0) console.log(JSON.stringify({ diag: 'drain', drained, failCount: failures.length, agents: groups.size }));
-    return drained;
+      if (drained > 0) console.log(JSON.stringify({ diag: 'drain', drained, failCount: requeued.length, agents: groups.size }));
+      return drained;
+    });
   }
 
   // Authoritative "Agent last reported" clock. Reports arrive through two
@@ -449,8 +801,13 @@ export class TelemetryBuffer {
 
   async persistLatestState(agentId, state) {
     const now = nowSec();
-    if (now - Number(this.latestPersistAt.get(agentId) || 0) < LATEST_PERSIST_THROTTLE_SEC) return;
-    this.latestPersistAt.set(agentId, now);
+    const lastPersistedAt = Number(this.latestPersistAt.get(agentId) || 0);
+    if (lastPersistedAt > 0 && now - lastPersistedAt < LATEST_PERSIST_THROTTLE_SEC) {
+      return { ok: false, persisted: false, throttled: true, reason: 'throttled', next_allowed_at: lastPersistedAt + LATEST_PERSIST_THROTTLE_SEC };
+    }
+    // Only advance the throttle marker after every required write succeeded.
+    // A failed DO storage put (or D1 mirror write) must be retried immediately
+    // by the caller instead of being suppressed for the whole window.
     await this.state.storage.put(latestStateKey(agentId), state);
     // When the buffered-state architecture is active the DO storage is the
     // authoritative copy and read paths merge it in; the D1 mirror only exists
@@ -460,6 +817,8 @@ export class TelemetryBuffer {
     if (!bufferedAgentStateEnabled(this.env)) {
       await persistAgentMetricsStateFallback(this.env, { ...state, updated_at: new Date(now * 1000).toISOString() });
     }
+    this.latestPersistAt.set(agentId, now);
+    return { ok: true, persisted: true, throttled: false };
   }
 
   async openAgentLifecycle(agentId) {
@@ -579,9 +938,27 @@ export class TelemetryBuffer {
     this.migratedAgents.add(agentId);
   }
 
+  async purgePendingAgentLocked(agentId) {
+    const storage = this.state.storage;
+    const rows = await this.listStorageEntries(PENDING_REPORT_PREFIX);
+    for (const [key, value] of rows) {
+      if (!value || typeof value !== 'object') continue;
+      if (sanitizeAgentId(String(value.agent_id || '')) !== agentId) continue;
+      await storage.delete(key);
+    }
+    const markers = await this.listStorageEntries(PENDING_REPORT_DEDUP_PREFIX);
+    for (const [key, value] of markers) {
+      if (sanitizeAgentId(String(value?.agent_id || '')) !== agentId) continue;
+      await storage.delete(key);
+    }
+    // Force the next enqueue/drain to recount the durable queue from storage.
+    this.pendingLoaded = false;
+  }
+
   async deleteAgentBuffer(rawAgentId) {
     const agentId = sanitizeAgentId(rawAgentId);
     if (!agentId) return { ok: false, error: 'Agent ID 无效' };
+    return this.withPendingLock(async () => {
     let deleted = 0;
     const prefix = `${CHUNK_PREFIX}${agentId}:`;
     for (const [key] of await this.listStorageEntries(prefix)) {
@@ -597,7 +974,11 @@ export class TelemetryBuffer {
     await this.state.storage.delete(lastSeenKey(agentId)).catch(() => {});
     this.memLastSeen.delete(agentId);
     this.migratedAgents.delete(agentId);
+    this.memReports = this.memReports.filter((report) => sanitizeAgentId(String(report?.agent_id || '')) !== agentId);
+    this.recountMemReportsBytes();
+    await this.purgePendingAgentLocked(agentId);
     return { ok: true, agent_id: agentId, deleted };
+    });
   }
 
   async readFleetLatestStates() {
@@ -846,6 +1227,31 @@ export class TelemetryBuffer {
 function parseJsonMessage(text) {
   if (text.length > MAX_AGENT_PAYLOAD_BYTES) throw new Error('metrics 数据过大');
   return JSON.parse(text);
+}
+
+async function reportFingerprint(agentId, lifecycleEpoch, message) {
+  const prefix = new TextEncoder().encode(`${agentId}|${Number(lifecycleEpoch || 0)}|`);
+  const body = typeof message === 'string'
+    ? new TextEncoder().encode(message)
+    : message instanceof ArrayBuffer
+      ? new Uint8Array(message)
+      : ArrayBuffer.isView(message)
+        ? new Uint8Array(message.buffer, message.byteOffset, message.byteLength)
+        : new TextEncoder().encode(String(message));
+  const bytes = new Uint8Array(prefix.length + body.length);
+  bytes.set(prefix, 0);
+  bytes.set(body, prefix.length);
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    const digest = await subtle.digest('SHA-256', bytes);
+    return [...new Uint8Array(digest)].map(value => value.toString(16).padStart(2, '0')).join('');
+  }
+  let hash = 0x811c9dc5;
+  for (const value of bytes) {
+    hash ^= value;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `fnv-${bytes.length}-${hash.toString(16).padStart(8, '0')}`;
 }
 
 function parseBinaryMessage(message) {

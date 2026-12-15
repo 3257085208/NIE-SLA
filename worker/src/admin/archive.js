@@ -3,6 +3,9 @@ import { clamp, nowSec, dayFromSec, parseBoolean, timezoneOffsetMin, publicError
 import { summaryRowsFromChecks, writeR2Json } from '../storage.js';
 import { getMeta, setMeta } from './settings.js';
 import { readCheckBuckets } from './check-buckets.js';
+import { bufferedAgentStateEnabled } from '../agent-state.js';
+import { readFleetLatestSnapshot } from '../telemetry-buffer.js';
+import { readAgentLatestStatesR2 } from '../metrics.js';
 
 
 
@@ -62,7 +65,11 @@ export async function getStats(env) {
   if (!env.DB) return { ok: true, note: '未绑定 D1' };
   const results = {};
   try {
-    const tables = ['targets', 'check_buckets', 'latest_status', 'incident_events', 'agent_metrics_state', 'agent_metrics_history', 'agent_traffic_monthly', 'agent_traffic_daily', 'ping_targets', 'ping_history', 'rate_limits', 'app_meta'];
+    const bufferedState = bufferedAgentStateEnabled(env);
+    const tables = ['targets', 'check_buckets', 'latest_status', 'incident_events', 'agent_metrics_state', 'agent_metrics_history', 'agent_traffic_monthly', 'agent_traffic_daily', 'ping_targets', 'ping_history', 'rate_limits', 'app_meta']
+      // In buffered mode this table is intentionally empty and is not the
+      // source of truth; report the live snapshot count below instead.
+      .filter((table) => !(bufferedState && table === 'agent_metrics_state'));
     // Count a bounded prefix per table so this diagnostic cannot scan a
     // multi-hundred-thousand-row bucket table on every admin render.
     const countCap = clamp(Number(env.STATS_COUNT_CAP || 20000), 100, 100000);
@@ -77,14 +84,39 @@ export async function getStats(env) {
     const recentCutoff = nowSec() - 3600;
     const recentProbes = await env.DB.prepare(`SELECT target_id, COUNT(*) as cnt FROM check_buckets WHERE day >= ? AND bucket_at >= ? GROUP BY target_id ORDER BY cnt ASC LIMIT 20`).bind(dayFromSec(recentCutoff, env), recentCutoff).all();
     results.probe_status = { enabled_targets: targetsCount, recent_buckets_per_target: recentProbes.results || [] };
-    const agentState = await env.DB.prepare(`SELECT agent_id, updated_at FROM agent_metrics_state`).all();
+    let agentRows = [];
+    let lastSeen = {};
+    if (bufferedState) {
+      const snapshot = await readFleetLatestSnapshot(env).catch(() => ({ states: {}, lastSeen: {} }));
+      let states = snapshot.states || {};
+      lastSeen = snapshot.lastSeen || {};
+      if (!Object.keys(states).length && env.ARCHIVE) {
+        const enabled = await env.DB.prepare(`SELECT id FROM targets WHERE enabled = 1`).all().catch(() => ({ results: [] }));
+        const ids = (enabled.results || []).map((row) => String(row.id || '')).filter(Boolean).slice(0, 50);
+        states = ids.length ? await readAgentLatestStatesR2(env, ids).catch(() => ({})) : {};
+      }
+      agentRows = Object.entries(states).map(([agentId, state]) => ({
+        agent_id: agentId,
+        updated_at: state?.updated_at || null,
+        last_seen: Number(lastSeen[agentId] || 0) || null,
+      }));
+      results.agent_metrics_state = { rows: agentRows.length, buffered: true };
+    } else {
+      const agentState = await env.DB.prepare(`SELECT agent_id, updated_at FROM agent_metrics_state`).all();
+      agentRows = agentState.results || [];
+    }
     const now = nowSec();
-    results.agent_status = (agentState.results || []).map(r => ({
+    results.agent_status = agentRows.map(r => {
+      const updated = Math.floor(new Date(r.updated_at || 0).getTime() / 1000);
+      const heartbeat = Math.floor(Number(r.last_seen || 0)) || updated;
+      const seconds = now - heartbeat;
+      return {
       agent_id: r.agent_id,
-      seconds_since_update: now - Math.floor(new Date(r.updated_at || 0).getTime() / 1000),
-      online: (now - Math.floor(new Date(r.updated_at || 0).getTime() / 1000)) < 600
-    }));
-    const agentCount = agentState.results?.length || 0;
+      seconds_since_update: seconds,
+      online: seconds < 600,
+      };
+    });
+    const agentCount = agentRows.length;
     const metricsPointsPerReport = clamp(Number(env.AGENT_METRICS_POINTS_PER_REPORT || 6), 1, 60);
     const metricsToD1 = parseBoolean(env.AGENT_METRICS_TO_D1 ?? !env.ARCHIVE, !env.ARCHIVE);
     const pingsToD1 = parseBoolean(env.AGENT_PINGS_TO_D1 ?? !env.ARCHIVE, !env.ARCHIVE);

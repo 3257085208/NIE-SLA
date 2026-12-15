@@ -21,12 +21,12 @@ const ARCHIVE_FLUSH_MIN_SEC = 300;
 const PENDING_MAX_POINTS = 10_000;
 const PENDING_MAX_BYTES = 512 * 1024;
 const ARCHIVE_SCHEMA = 'nie-sla-latency-segment-v1';
-const LATENCY_SCRIPT_VERSION = 8;
+const LATENCY_SCRIPT_VERSION = 9;
 // Per-isolate throttle for the retention cleanup that used to run on every
 // accepted result batch.
 const lastLatencyCleanup = new Map();
-const LATENCY_SCRIPT_SHA256 = 'a76f1e06835aa37965fe60b46bf7f94f6b65ef36083597ab11995ec00238958a';
-const LATENCY_INSTALLER_SHA256 = '0982cf3546282fc445a5fb84169db009cdc1177defbc8efc12d297fd41b0737c';
+const LATENCY_SCRIPT_SHA256 = '40d5a0daa1b8d6820b0ff5826d8f648acdb037ae7fb1b9fddd85f979f8ad65f1';
+const LATENCY_INSTALLER_SHA256 = '042366693544c75a9974c82f2556c208350e6edca59c282c5c4aba27d37118ab';
 const INSTALL_TICKET_PREFIX = 'nsi_';
 const INSTALL_TICKET_BYTES = 24;
 const INSTALL_TICKET_TTL_SEC = 600;
@@ -264,22 +264,28 @@ export async function submitLatencyAgentResults(request, env, body = null) {
   let deferred = false;
   if (accepted.length && env.ARCHIVE) {
     try {
-      const flushed = await flushLatencyArchive(env, nodeId, accepted);
-      archived = flushed.archived;
-      deferred = flushed.deferred;
+      const flushed = await withLatencyFlushLock(env, nodeId, () => flushLatencyArchive(env, nodeId, accepted));
+      if (flushed) {
+        archived = flushed.archived;
+        deferred = flushed.deferred;
+      } else {
+        // Another request is already merging this node's archive/pending row.
+        // Do not perform an unserialized read-modify-write; use the idempotent
+        // D1 fallback until that writer finishes.
+        await writeLatencyD1Fallback(env, nodeId, accepted);
+        deferred = true;
+      }
     } catch (error) {
       console.error('latency archive write failed:', String(error?.message || error));
-      try { await retainLatencyPending(env, nodeId, accepted); } catch (_) {}
+      await withLatencyFlushLock(env, nodeId, () => retainLatencyPending(env, nodeId, accepted)).catch(() => null);
+      // Keep the D1 fallback even when pending was updated: it preserves the
+      // previous safety behavior and makes the accepted point visible through
+      // legacy readers while the primary archive is unavailable.
       await writeLatencyD1Fallback(env, nodeId, accepted);
     }
   }
   if (!env.ARCHIVE && accepted.length) await writeLatencyD1Fallback(env, nodeId, accepted);
-  const latest = latestLatencyPoints(accepted);
-  // The per-minute row refresh is a display cache (charts read the R2 archive),
-  // so a five-minute touch is enough and cuts these writes by 5x.
-  await env.DB.prepare(`UPDATE latency_agents SET last_seen_at = ?, latest_results = ?, updated_at = ?
-    WHERE id = ? AND (last_seen_at IS NULL OR ? - last_seen_at >= 300)`)
-    .bind(now, JSON.stringify(latest), now, nodeId, now).run();
+  if (accepted.length) await mergeLatestLatencyResults(env, nodeId, accepted, now);
   if (now - (lastLatencyCleanup.get(nodeId) || 0) >= 300) {
     lastLatencyCleanup.set(nodeId, now);
     await cleanupLatencyResults(env, now);
@@ -392,6 +398,43 @@ function latencySegmentKey(nodeId, segmentStart) {
   const day = date.toISOString().slice(0, 10);
   const hour = String(date.getUTCHours()).padStart(2, '0');
   return `latency/v1/${encodeURIComponent(nodeId)}/${day}/${hour}.json`;
+}
+
+async function withLatencyFlushLock(env, nodeId, callback) {
+  const key = `latency:flush-lock:${sanitizeAgentId(nodeId)}`;
+  const token = crypto.randomUUID().replace(/-/g, '');
+  const now = nowSec();
+  const staleBefore = now - 60;
+  let acquired = false;
+  for (let attempt = 0; attempt < 25 && !acquired; attempt += 1) {
+    const result = await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+      WHERE app_meta.updated_at < ?`)
+      .bind(key, token, now, staleBefore).run().catch(() => null);
+    acquired = Number(result?.meta?.changes ?? result?.changes ?? 0) === 1;
+    if (!acquired) await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  if (!acquired) return null;
+  try {
+    return await callback();
+  } finally {
+    await env.DB.prepare('DELETE FROM app_meta WHERE key = ? AND value = ?').bind(key, token).run().catch(() => {});
+  }
+}
+
+async function mergeLatestLatencyResults(env, nodeId, accepted, now) {
+  let latest = [];
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const row = await env.DB.prepare('SELECT latest_results, last_seen_at, updated_at FROM latency_agents WHERE id = ?').bind(nodeId).first();
+    const raw = row?.latest_results == null ? null : String(row.latest_results);
+    latest = latestLatencyPoints([...parseLatestResults(raw), ...accepted]);
+    const refreshSeen = !row?.last_seen_at || now - Number(row.last_seen_at || 0) >= 300;
+    const updated = await env.DB.prepare(`UPDATE latency_agents SET latest_results = ?, last_seen_at = ?, updated_at = ?
+      WHERE id = ? AND latest_results IS ?`)
+      .bind(JSON.stringify(latest), refreshSeen ? now : row.last_seen_at, refreshSeen ? now : (row.updated_at ?? now), nodeId, raw).run();
+    if (Number(updated?.meta?.changes ?? updated?.changes ?? 0) === 1) return latest;
+  }
+  throw new Error('Latency 最新结果更新冲突');
 }
 
 async function flushLatencyArchive(env, nodeId, points) {

@@ -385,6 +385,12 @@ fn update_lock_path() -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn pending_marker_path() -> Result<PathBuf> {
+    // The privileged updater must not trust a marker in the telemetry user's
+    // writable queue directory: that account could create a directory at the
+    // marker path and permanently block root updates, or forge rollback state.
+    if privileged_updater_enabled() {
+        return Ok(PathBuf::from(crate::manager::MANAGER_STATE_DIR).join(UPDATE_PENDING_MARKER));
+    }
     for key in ["NIE_SLA_QUEUE_FILE", "NSTATUS_QUEUE_FILE"] {
         if let Ok(queue_file) = env::var(key) {
             let queue_path = PathBuf::from(queue_file);
@@ -644,11 +650,28 @@ fn install_linux_update(policy: &UpdatePolicy, http: &HttpClient) -> Result<Path
         ));
     }
 
+    // The task state can change while the manifest/binary are being downloaded
+    // and probed. Re-check before touching a running installation so a task
+    // that started after the initial gate is not killed by the restart.
+    if crate::tasks::task_in_progress() {
+        let _ = fs::remove_file(&temp);
+        return Err(anyhow!(
+            "a fixed Agent task started during update download; retry later"
+        ));
+    }
+
     // Write the pending marker BEFORE touching the current binary: a crash
     // between the two renames previously left a fresh binary with no marker,
     // so the stale-update rollback could never fire.
     mark_update_pending(&policy.latest_version)
         .context("write update pending marker before install")?;
+    if crate::tasks::task_in_progress() {
+        let _ = pending_marker_path().and_then(|path| remove_file_durable(&path).map(|_| ()));
+        let _ = fs::remove_file(&temp);
+        return Err(anyhow!(
+            "a fixed Agent task started before update install; retry later"
+        ));
+    }
     if backup.exists() {
         fs::remove_file(&backup)
             .with_context(|| format!("remove old Agent backup {}", backup.display()))?;

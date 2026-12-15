@@ -80,6 +80,22 @@ export async function verifyAgentCredential(env, subjectType, subjectId, token) 
   return true;
 }
 
+// Legacy AGENT_TOKEN-derived credentials are only a migration bridge. Once a
+// subject has a row (including a rotated/restored credential), that row owns
+// the live token and the derived value must never be accepted again.
+export async function hasAgentCredentialRecord(env, subjectType, subjectId) {
+  if (!env?.DB) return false;
+  const subject = normalizeSubject(subjectType, subjectId);
+  const row = await env.DB.prepare(`SELECT 1 AS ok FROM agent_credentials
+    WHERE subject_type = ? AND subject_id = ? LIMIT 1`)
+    .bind(subject.type, subject.id)
+    .first()
+    .catch(() => ({ ok: 1 }));
+  // A failed credential-table read must not reopen the legacy bridge: keep the
+  // target on the database credential path and fail closed for older tokens.
+  return Boolean(row?.ok);
+}
+
 export async function findAgentCredential(env, token) {
   const presented = String(token || '').trim();
   if (!presented || !env.DB) return null;

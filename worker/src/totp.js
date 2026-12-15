@@ -42,8 +42,9 @@ export async function verifyTOTP(request, env, options = {}) {
   try {
     const stored = await readStoredSecret(storedSecret, env);
     const secret = stored.secret;
-    const verified = await verifyCode(secret, code, env);
+    const verified = await verifyCodeWithFailureLimit(env, secret, code, 'totp-verify');
     if (!verified.ok) {
+      if (verified.reason === 'rate_limited') return json({ ok: false, error: 'TOTP 尝试过于频繁，请稍后再试' }, 429, env);
       return json({ ok: false, error: verified.reason === 'replayed' ? 'TOTP 验证码无效或已使用' : 'TOTP 验证码无效' }, 401, env);
     }
 
@@ -78,8 +79,9 @@ export async function disableTOTP(request, env) {
   }
   try {
     const stored = await readStoredSecret(storedSecret, env);
-    const verified = await verifyCode(stored.secret, code, env);
+    const verified = await verifyCodeWithFailureLimit(env, stored.secret, code, 'totp-disable');
     if (!verified.ok) {
+      if (verified.reason === 'rate_limited') return json({ ok: false, error: 'TOTP 尝试过于频繁，请稍后再试' }, 429, env);
       return json({ ok: false, error: verified.reason === 'replayed' ? 'TOTP 验证码无效或已使用' : 'TOTP 验证码无效' }, 401, env);
     }
   } catch (err) {
@@ -470,6 +472,27 @@ async function verifyCode(secret, code, env) {
   });
   if (!claimed) return { ok: false, reason: 'replayed' };
   return { ok: true, reason: 'ok', step: matchedStep };
+}
+
+// Setup/verify/disable are not covered by the password-login account counter.
+// Scope failures to the secret fingerprint so rotating the secret resets the
+// window, while a stolen session cannot bypass the limit by changing IPs.
+async function verifyCodeWithFailureLimit(env, secret, code, scope) {
+  const fingerprint = (await sha256Hex(String(secret || ''))).slice(0, 32);
+  const failureKey = `${scope}:${fingerprint}`;
+  const status = await rateLimitStatusD1(env, failureKey, TOTP_FAILURE_LIMIT, TOTP_FAILURE_WINDOW_SEC).catch(() => null);
+  if (status?.limited) return { ok: false, reason: 'rate_limited', retryAfter: status.retryAfter || TOTP_FAILURE_WINDOW_SEC };
+  const verified = await verifyCode(secret, code, env);
+  if (verified.ok) {
+    await clearRateLimitD1(env, failureKey).catch(() => {});
+    return verified;
+  }
+  const allowed = await rateLimitD1(env, failureKey, TOTP_FAILURE_LIMIT, TOTP_FAILURE_WINDOW_SEC);
+  if (allowed === false) {
+    const latest = await rateLimitStatusD1(env, failureKey, TOTP_FAILURE_LIMIT, TOTP_FAILURE_WINDOW_SEC).catch(() => null);
+    return { ok: false, reason: 'rate_limited', retryAfter: latest?.retryAfter || TOTP_FAILURE_WINDOW_SEC };
+  }
+  return verified;
 }
 
 async function generateCode(secret, counter) {

@@ -1,4 +1,4 @@
-﻿import { sanitizeAgentId, clamp, dayFromSec, nowSec, retentionSeconds, parseBoolean, publicCachePrivacyVersion, sanitizePublicAgentMetrics, MAX_AGENT_PAYLOAD_BYTES } from './utils.js';
+import { sanitizeAgentId, clamp, dayFromSec, nowSec, retentionSeconds, parseBoolean, publicCachePrivacyVersion, sanitizePublicAgentMetrics, MAX_AGENT_PAYLOAD_BYTES } from './utils.js';
 import { summarizeTraffic, summarizeTrafficWithPending, trafficSettingsFromTarget, hasTrafficBaseline } from './traffic.js';
 import { ApiError, requireAgentForId, requireAnyAgent, safeJson, json, internalScheduleSecret } from './auth.js';
 import { readR2Json, readR2JsonStrict, writeR2Json } from './storage.js';
@@ -422,6 +422,52 @@ function agentMetricsStateRow(row) {
   };
 }
 
+function unknownAgentCacheFor(db) {
+  let cache = unknownAgentCache.get(db);
+  if (!cache) {
+    cache = new Map();
+    unknownAgentCache.set(db, cache);
+  }
+  return cache;
+}
+
+async function isKnownEnabledAgent(env, agentId, bufferedState) {
+  const db = env?.DB;
+  if (!db || !agentId) return false;
+  const cache = unknownAgentCacheFor(db);
+  const cachedUntil = Number(cache.get(agentId) || 0);
+  if (cachedUntil > Date.now()) return false;
+  if (cachedUntil) cache.delete(agentId);
+  let known = false;
+  try {
+    const row = bufferedState
+      ? await db.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? AND enabled = 1 LIMIT 1`).bind(agentId).first()
+      : await db.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? AND enabled = 1 UNION SELECT 1 AS ok FROM agent_metrics_state WHERE agent_id = ? LIMIT 1`).bind(agentId, agentId).first();
+    known = Boolean(row?.ok);
+  } catch (_) {
+    known = false;
+  }
+  if (known) {
+    cache.delete(agentId);
+    return true;
+  }
+  if (cache.size >= UNKNOWN_AGENT_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(agentId, Date.now() + UNKNOWN_AGENT_CACHE_TTL_MS);
+  return false;
+}
+
+function unknownAgentResponse(env, agentId, hours, maxPoints) {
+  return json(
+    { ok: true, agent_id: agentId, latest: null, history: [], source: 'unknown-agent', hours, max_points: maxPoints },
+    200,
+    env,
+    { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' },
+  );
+}
+
 export async function getAgentMetrics(env, url, ctx = null) {
   if (!env.DB) return json({ ok: true, latest: null, history: [] }, 200, env);
   env = await metricsEnvWithRetention(env);
@@ -434,13 +480,11 @@ export async function getAgentMetrics(env, url, ctx = null) {
   // Random agent_id values used to trigger a per-hour R2 scan and instantiate a
   // fresh DO for every guess. Unknown agents short-circuit before any of that.
   const bufferedState = bufferedAgentStateEnabled(env);
-  if (includeHistory) {
-    const known = bufferedState
-      ? await env.DB.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? LIMIT 1`).bind(agentId).first().catch(() => ({ ok: 1 }))
-      : await env.DB.prepare(`SELECT 1 AS ok FROM targets WHERE id = ? UNION SELECT 1 AS ok FROM agent_metrics_state WHERE agent_id = ? LIMIT 1`).bind(agentId, agentId).first().catch(() => ({ ok: 1 }));
-    if (!known) {
-      return json({ ok: true, agent_id: agentId, latest: null, history: [], source: 'unknown-agent', hours, max_points: maxPoints }, 200, env, { 'cache-control': 'public, max-age=20, s-maxage=20, stale-while-revalidate=60' });
-    }
+  // The known/enabled check is deliberately independent of the history flag:
+  // latest-only requests also instantiate the reader path and must not turn an
+  // arbitrary ID into backend work.
+  if (!await isKnownEnabledAgent(env, agentId, bufferedState)) {
+    return unknownAgentResponse(env, agentId, hours, maxPoints);
   }
 
   let latest = null;
@@ -491,7 +535,12 @@ export async function getAgentMetrics(env, url, ctx = null) {
     await loadAgentMetricsD1History(env, agentId, since, historyByTs);
   }
   if (includeHistory && latest && latestTs >= since) {
-    historyByTs.set(latestTs, { ...toPoint(latest), ts: latestTs });
+    const latestPoint = toPoint(latest, latestTs, parseJsonSafe(latest.vps_info));
+    const existing = historyByTs.get(latestTs);
+    // Keep any fields already loaded from R2 while overlaying the complete
+    // latest state; toPoint() now carries load5/load15/process/temperature/GPU
+    // fields instead of replacing the newest bucket with a sparse point.
+    historyByTs.set(latestTs, existing ? { ...existing, ...latestPoint, ts: latestTs } : latestPoint);
   }
   const rawHistory = [...historyByTs.entries()]
     .sort((a, b) => a[0] - b[0])
@@ -1849,14 +1898,35 @@ function limitSeries(points, maxPoints) {
   return out;
 }
 
-function toPoint(state) {
-  return {
-    ts: nowSec(), cpu: state.cpu_percent, mem: state.memory?.percent ?? 0,
-    disk: state.disk?.percent ?? 0, load1: state.load?.load1 ?? 0,
-    net_rx: state.net?.rx_bytes_sec ?? 0, net_tx: state.net?.tx_bytes_sec ?? 0,
-    tcp_conns: state.net?.tcp_conns ?? 0, udp_conns: state.net?.udp_conns ?? 0,
-    disk_read: state.diskio?.read_bytes_sec ?? 0, disk_write: state.diskio?.write_bytes_sec ?? 0,
-  };
+function toPoint(state, ts = nowSec(), vpsInfo = null) {
+  const info = vpsInfo && typeof vpsInfo === 'object' ? vpsInfo : parseJsonSafe(state?.vps_info);
+  // The latest-state row is also the final history point when a report carries
+  // no samples.  Keep the complete metric schema here; the previous sparse
+  // object silently dropped load5/load15, process count, temperatures and GPU
+  // utilization from the newest chart bucket.
+  return normalizeMetricPoint({
+    ts,
+    cpu: state?.cpu_percent,
+    mem: state?.memory?.percent ?? 0,
+    disk: state?.disk?.percent ?? 0,
+    load1: state?.load?.load1 ?? 0,
+    load5: state?.load?.load5 ?? 0,
+    load15: state?.load?.load15 ?? 0,
+    process_count: state?.process_count,
+    net_rx: state?.net?.rx_bytes_sec ?? 0,
+    net_tx: state?.net?.tx_bytes_sec ?? 0,
+    tcp_conns: state?.net?.tcp_conns ?? 0,
+    udp_conns: state?.net?.udp_conns ?? 0,
+    disk_read: state?.diskio?.read_bytes_sec ?? 0,
+    disk_write: state?.diskio?.write_bytes_sec ?? 0,
+    cpu_temp: info.cpu_temp_c ?? state?.cpu_temp,
+    gpu_temp: info.gpu_temp_c ?? state?.gpu_temp,
+    gpu_util: info.gpu_util ?? state?.gpu_util,
+    motherboard_temp: info.motherboard_temp_c ?? state?.motherboard_temp,
+    disk_temp: info.disk_temp_c ?? state?.disk_temp,
+    chipset_temp: info.chipset_temp_c ?? state?.chipset_temp,
+    temperature_sensors: info.temperature_sensors || state?.temperature_sensors,
+  });
 }
 
 function parseJsonSafe(v) {
@@ -1933,7 +2003,7 @@ async function persistAgentMetrics(env, data, options = {}) {
   }
 
   const rawPoints = mapSamples(rawSamples);
-  if (!rawPoints.length) rawPoints.push(toPoint(state));
+  if (!rawPoints.length) rawPoints.push(toPoint(state, ts, vpsInfo));
   const temperatureSensors = normalizeTemperatureSensors(vpsInfo?.temperature_sensors);
   if (temperatureSensors.length) rawPoints[rawPoints.length - 1].temperature_sensors = temperatureSensors;
   let storageWarning = '';
@@ -2113,6 +2183,12 @@ async function writePingHistory(env, agentId, pings, fallbackTs) {
 }
 
 const MAX_REPORT_PING_TARGETS = 64;
+const UNKNOWN_AGENT_CACHE_TTL_MS = 30 * 1000;
+const UNKNOWN_AGENT_CACHE_MAX = 512;
+// Guessed public agent IDs are cheap for an attacker but expensive for us: a
+// history read fans out to R2 and a Durable Object.  Remember negative answers
+// briefly so repeated guesses do not each become a real backend request.
+const unknownAgentCache = new WeakMap();
 
 function mapPings(pings, fallbackTs) {
   const byKey = new Map();

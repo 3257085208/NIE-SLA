@@ -43,7 +43,7 @@ import { unlockState } from '../js/shared/unlock.js';
 import { dailyFleetSlaSeries, targetSlaPercentage } from '../js/shared/sla.js';
 import { failedPingTargetsNear, latestPingByTarget, nextPingTargetSelection, normalizeLatencySample, pingLossSeries, pingSampleWindowSec } from '../js/shared/ping.js';
 import { onRequest as routeAdminPage } from '../functions/[[path]].js';
-import { onRequestOptions as apiProxyOptions } from '../functions/api/[[path]].js';
+import { onRequest as apiProxyRequest, onRequestOptions as apiProxyOptions } from '../functions/api/[[path]].js';
 
 const rows = normalizeChartRows([
   { checked_at: 30, ok: 1, latency_ms: 20 },
@@ -266,6 +266,26 @@ assert.match(lineTypeOptionsHtml('落地鸡'), /value="落地鸡" selected>落�
 assert.match(lineTypeOptionsHtml('" onfocus="alert(1)'), /value="&quot; onfocus=&quot;alert\(1\)"/);
 assert.match(lineTypeOptionsHtml('<img src=x onerror=alert(1)>'), /&lt;img src=x onerror=alert\(1\)&gt;/);
 assert.equal(groupKeyFor({}, 'line_type'), '未设置机器类型');
+const hostileGroupTargets = [
+  { name: 'proto-a', group_name: '__proto__' },
+  { name: 'proto-b', group_name: '__proto__' },
+  { name: 'ctor', group_name: 'constructor' },
+  { name: 'tostring', group_name: 'toString' },
+  { name: 'hasown', group_name: 'hasOwnProperty' },
+  { name: 'normal', group_name: 'G1' },
+];
+const hostileGroups = groupByDimension(hostileGroupTargets, 'group');
+assert.equal(Object.getPrototypeOf(hostileGroups), null, 'group buckets must not inherit Object.prototype');
+assert.deepEqual(hostileGroups.__proto__.map((target) => target.name), ['proto-a', 'proto-b'], '__proto__ must be an ordinary group name');
+assert.deepEqual(hostileGroups.constructor.map((target) => target.name), ['ctor'], 'constructor must not resolve to the built-in Object constructor');
+assert.deepEqual(hostileGroups.toString.map((target) => target.name), ['tostring'], 'toString must not resolve to the built-in Object method');
+assert.deepEqual(hostileGroups.hasOwnProperty.map((target) => target.name), ['hasown'], 'hasOwnProperty must stay a data key');
+assert.deepEqual(Object.keys(hostileGroups).sort(), ['G1', '__proto__', 'constructor', 'hasOwnProperty', 'toString']);
+assert.equal(Object.prototype.push, undefined, 'grouping must never add helpers to Object.prototype');
+assert.equal(Object.prototype.polluted, undefined, 'grouping must never touch Object.prototype');
+assert.deepEqual(groupByDimension([{ group_name: '__proto__' }, { group_name: 'constructor' }], 'group').__proto__, [{ group_name: '__proto__' }]);
+hostileGroups['代理'] = [];
+assert.equal(Object.entries(hostileGroups).some(([name]) => name === '代理'), true, 'callers must still be able to add buckets by key');
 assert.equal(countryFlagAsset('HK'), './assets/flags/4x3/hk.svg');
 assert.equal(isVirtualized({ virtualization: 'kvm' }), true);
 assert.equal(isVirtualized({ virtualization: 'bare-metal' }), false);
@@ -332,6 +352,39 @@ assert.equal(customizedAppearance.show_vps_details, false);
 assert.equal(customizedAppearance.accent_color, '#123abc');
 assert.equal(normalizeAppearance({ brand_home_url: 'data:text/html,bad', accent_color: 'red' }).brand_home_url, DEFAULT_APPEARANCE.brand_home_url);
 assert.equal(normalizeAppearance({ brand_home_url: 'data:text/html,bad', accent_color: 'red' }).accent_color, DEFAULT_APPEARANCE.accent_color);
+for (const [input, expected] of [
+  ['../sibling/page.html', '../sibling/page.html'],
+  ['./assets/cloudflare.svg?v=20260719-official', './assets/cloudflare.svg?v=20260719-official'],
+  ['/assets/brand.svg', '/assets/brand.svg'],
+  ['https://status.example/path?q=1#hash', 'https://status.example/path?q=1#hash'],
+  ['HTTPS://Status.Example/x', 'HTTPS://Status.Example/x'],
+]) {
+  assert.equal(normalizeAppearance({ brand_home_url: input }).brand_home_url, expected, `${input} must stay a supported link`);
+}
+for (const input of [
+  'javascript:alert(1)',
+  'vbscript:msgbox(1)',
+  'data:text/html,<script>alert(1)</script>',
+  '//evil.example/status',
+  '/\\evil.example',
+  'https://status.example\\@evil.example',
+  'http://status.example/insecure',
+  'https://',
+  '/path\u0000suffix',
+  '/path\u0001suffix',
+  'https://status.example\u001fpath',
+  'https://status.example\n.evil.example',
+  '/\t/evil.example',
+]) {
+  assert.equal(
+    normalizeAppearance({ brand_home_url: input }).brand_home_url,
+    DEFAULT_APPEARANCE.brand_home_url,
+    `${JSON.stringify(input)} must be refused as a brand link`,
+  );
+}
+assert.equal(normalizeAppearance({ brand_logo_url: '/\\evil.example' }).brand_logo_url, '', 'optional URL fields must reject backslash-degenerate paths');
+assert.equal(normalizeAppearance({ header_right_link: 'https://status.example\u0001' }).header_right_link, '', 'optional URL fields must reject control characters');
+assert.equal(normalizeAppearance({ footer_link_url: 'https://status.example/legal' }).footer_link_url, 'https://status.example/legal');
 
 console.log('frontend module tests passed');
 
@@ -432,7 +485,49 @@ assert.equal(await customAdminPage.text(), '/admin');
 assert.equal(customAdminPage.headers.get('location'), null);
 assert.equal((await routePage('/console-7f3a/')).status, 308);
 assert.equal((await routePage('/admin')).status, 404);
+assert.equal((await routePage('/admin/')).status, 404);
+assert.equal((await routePage('/admin.html')).status, 404);
 assert.equal(await (await routePage('/unrelated')).text(), 'next');
+
+// A missing or unreachable auth config must fail closed: falling through to
+// context.next() would serve the static default admin page even on deployments
+// that hid the admin entry behind a custom ADMIN_PATH.
+let adminRouterNextCalls = 0;
+const routeAdmin = (pathname, env) => routeAdminPage({
+  request: new Request(`https://status.example${pathname}`),
+  env,
+  next: async request => {
+    adminRouterNextCalls += 1;
+    return new Response(request ? new URL(request.url).pathname : 'next');
+  },
+});
+const missingBasePage = await routeAdmin('/admin', {});
+assert.equal(missingBasePage.status, 503, 'missing NIE_SLA_API_BASE must fail closed instead of passing through');
+assert.equal(missingBasePage.headers.get('cache-control'), 'no-store');
+assert.equal(missingBasePage.headers.get('x-frame-options'), 'DENY');
+assert.match(missingBasePage.headers.get('content-type'), /application\/json/);
+const missingBaseBody = await missingBasePage.json();
+assert.equal(missingBaseBody.ok, false);
+assert.match(missingBaseBody.error, /NIE_SLA_API_BASE/, 'the failure must name the missing configuration');
+assert.equal(adminRouterNextCalls, 0, 'a candidate admin path must never be passed through');
+
+globalThis.fetch = async () => { throw new Error('network down'); };
+const unreachableConfigPage = await routeAdmin('/console-7f3a', { NIE_SLA_API_BASE: 'https://api.example' });
+assert.equal(unreachableConfigPage.status, 503, 'an unreachable auth config must fail closed');
+assert.equal((await unreachableConfigPage.json()).ok, false);
+assert.equal(adminRouterNextCalls, 0, 'a failed config read must never be passed through');
+
+globalThis.fetch = async () => new Response('upstream error', { status: 500 });
+const badConfigPage = await routeAdmin('/admin.html', { NIE_SLA_API_BASE: 'https://api.example' });
+assert.equal(badConfigPage.status, 503, 'a non-OK auth config must fail closed');
+assert.equal((await badConfigPage.json()).ok, false);
+assert.equal(adminRouterNextCalls, 0);
+
+// Single-segment clean URLs are potential custom ADMIN_PATH values, so they fail
+// closed without a config; multi-segment and dotted asset routes still pass
+// through untouched (index.html, /assets/..., /js/..., /404.html ...).
+assert.equal(await (await routeAdmin('/unrelated/page.html', {})).text(), 'next', 'non-candidate routes must keep passing through without an API base');
+assert.equal(adminRouterNextCalls, 1, 'only non-candidate routes may call context.next()');
 globalThis.fetch = previousFetch;
 console.log('Pages admin path routing ok');
 
@@ -446,7 +541,72 @@ const crossOriginPreflight = await apiProxyOptions({ request: new Request('https
   headers: { origin: 'https://evil.example' },
 }) });
 assert.equal(crossOriginPreflight.headers.get('access-control-allow-origin'), null);
+
+const previousProxyFetch = globalThis.fetch;
+let proxyUpstreamCalls = 0;
+globalThis.fetch = async () => {
+  proxyUpstreamCalls += 1;
+  return new Response('upstream', { status: 200 });
+};
+const missingProxyBase = await apiProxyRequest({
+  request: new Request('https://status.example/api/status'),
+  env: {},
+});
+assert.equal(missingProxyBase.status, 500, 'the API proxy must fail closed without an API base');
+assert.equal(missingProxyBase.headers.get('cache-control'), 'no-store');
+assert.match(missingProxyBase.headers.get('content-type'), /application\/json/);
+const missingProxyBody = await missingProxyBase.json();
+assert.equal(missingProxyBody.ok, false);
+assert.match(missingProxyBody.error, /NIE_SLA_API_BASE/);
+assert.equal(proxyUpstreamCalls, 0, 'the proxy must not attempt an upstream call while unconfigured');
+
+let proxiedRequest = null;
+globalThis.fetch = async (input, init = {}) => {
+  const request = input instanceof Request ? input : new Request(input, init);
+  proxiedRequest = {
+    url: request.url,
+    method: request.method,
+    body: ['GET', 'HEAD'].includes(request.method) ? '' : await request.clone().text(),
+    redirect: request.redirect,
+  };
+  const headers = new Headers();
+  headers.append('location', 'https://github.com/login/oauth/authorize?client_id=demo');
+  headers.append('set-cookie', 'nie_gh_state=state-1; Path=/api/auth/github; HttpOnly; Secure; SameSite=Lax');
+  headers.append('set-cookie', 'nie_sla_admin_session=session-1; Path=/; HttpOnly; Secure; SameSite=Lax');
+  return new Response(null, { status: 302, headers });
+};
+const oauthStartPost = await apiProxyRequest({
+  request: new Request('https://status.example/api/auth/github/start', {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'turnstile_token=token-123',
+  }),
+  env: { NIE_SLA_API_BASE: 'https://api.example' },
+});
+assert.equal(proxiedRequest.url, 'https://api.example/api/auth/github/start', 'the form POST must reach the Worker OAuth start route');
+assert.equal(proxiedRequest.method, 'POST');
+assert.equal(proxiedRequest.body, 'turnstile_token=token-123', 'the Turnstile token must stay in the request body');
+assert.equal(proxiedRequest.redirect, 'manual', 'the OAuth 302 must be relayed instead of followed server-side');
+assert.equal(oauthStartPost.status, 302);
+assert.equal(oauthStartPost.headers.get('location'), 'https://github.com/login/oauth/authorize?client_id=demo');
+assert.deepEqual(oauthStartPost.headers.getSetCookie(), [
+  'nie_gh_state=state-1; Path=/api/auth/github; HttpOnly; Secure; SameSite=Lax',
+  'nie_sla_admin_session=session-1; Path=/; HttpOnly; Secure; SameSite=Lax',
+], 'every Set-Cookie header must survive the proxy hop');
+
+globalThis.fetch = async () => { throw new Error('upstream down'); };
+const upstreamFailure = await apiProxyRequest({
+  request: new Request('https://status.example/api/status'),
+  env: { NIE_SLA_API_BASE: 'https://api.example' },
+});
+assert.equal(upstreamFailure.status, 502);
+const upstreamFailureBody = await upstreamFailure.json();
+assert.equal(upstreamFailureBody.ok, false);
+assert.match(upstreamFailureBody.error, /upstream request failed/);
+assert.match(upstreamFailureBody.detail, /upstream down/);
+globalThis.fetch = previousProxyFetch;
 console.log('Pages API proxy CORS ok');
+console.log('Pages API proxy fail-closed ok');
 
 assert.equal(targetHasNodeQuality({ type: 'tcp', has_nq: 1 }), true);
 assert.equal(targetHasNodeQuality({ type: 'tcp', nq: { has_report: true } }), true);

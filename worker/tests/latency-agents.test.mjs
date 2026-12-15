@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict';
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureV6Schema } from '../src/admin/schema.js';
 import { invalidateSharedConfig } from '../src/config-cache.js';
 import { createLatencyAgent, deleteLatencyAgent, getLatencyAgentInstallCommand, getLatencyAgentInstallScript, getLatencyAgentTargets, getLatencyAgentUpdatePolicy, getPublicLatency, listLatencyAgents, submitLatencyAgentResults, updateLatencyAgent } from '../src/admin/latency-agents.js';
 
 globalThis.crypto ||= webcrypto;
+
+// Derive release pins from the files that actually ship instead of freezing a
+// stale hash in the test: any future script/installer change must keep the
+// Worker policy, Python SCRIPT_VERSION and install-latency.sh download URL in
+// sync or this test fails.
+const sha256File = (relative) => createHash('sha256').update(readFileSync(new URL(relative, import.meta.url))).digest('hex');
+const latencyScriptSource = readFileSync(new URL('../../frontend/latency-agent.py', import.meta.url), 'utf8');
+const latencyInstallerSource = readFileSync(new URL('../../frontend/install-latency.sh', import.meta.url), 'utf8');
+const latencyScriptVersion = Number(latencyScriptSource.match(/^SCRIPT_VERSION = "(\d+)"$/m)?.[1]);
+const latencyScriptSha256 = sha256File('../../frontend/latency-agent.py');
+const latencyInstallerSha256 = sha256File('../../frontend/install-latency.sh');
+assert.ok(Number.isInteger(latencyScriptVersion) && latencyScriptVersion > 0, 'latency-agent.py must declare SCRIPT_VERSION');
+assert.match(latencyInstallerSource, new RegExp(`^LATENCY_SCRIPT_VERSION=${latencyScriptVersion}$`, 'm'), 'install-latency.sh must download the same script version');
+assert.ok(latencyInstallerSource.includes(`latency-agent.py?v=\${LATENCY_SCRIPT_VERSION}`), 'install-latency.sh must use LATENCY_SCRIPT_VERSION in its download URL');
 
 const database = new DatabaseSync(':memory:');
 const env = {
@@ -35,8 +50,8 @@ assert.deepEqual(await getLatencyAgentUpdatePolicy(env), {
   ok: true,
   auto_update: true,
   check_interval_sec: 3600,
-  script_version: 8,
-  script_sha256: 'a76f1e06835aa37965fe60b46bf7f94f6b65ef36083597ab11995ec00238958a',
+  script_version: latencyScriptVersion,
+  script_sha256: latencyScriptSha256,
 });
 database.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES ('agent_auto_update', 'false', ?)`).run(now);
 // Public settings are read through a short TTL cache; the admin write path
@@ -75,8 +90,9 @@ assert.equal(installScript.status, 200);
 assert.equal(installScript.headers.get('content-type'), 'text/x-shellscript; charset=utf-8');
 const installScriptText = await installScript.text();
 assert.match(installScriptText, /NIE_SLA_LATENCY_TOKEN='nst_[a-f0-9]{48}'/);
-assert.match(installScriptText, /install-latency\.sh\?v=8/);
-assert.match(installScriptText, /0982cf3546282fc445a5fb84169db009cdc1177defbc8efc12d297fd41b0737c/);
+assert.ok(installScriptText.includes(`install-latency.sh?v=${latencyScriptVersion}`), 'installer wrapper must fetch the pinned script version');
+assert.ok(installScriptText.includes(`NIE_SLA_LATENCY_SCRIPT_SHA256='${latencyScriptSha256}'`), 'wrapper must pass the actual script SHA-256');
+assert.ok(installScriptText.includes(latencyInstallerSha256), 'wrapper must verify the actual install-latency.sh SHA-256');
 await assert.rejects(
   () => getLatencyAgentInstallScript(env, new Request('https://api.example.test/api/latency-agent/install-script', { headers: { authorization: `Bearer ${installTicket}` } })),
   /无效|已使用/,
@@ -156,10 +172,9 @@ assert.equal(archived.points.find(point => point.checked_at === checkedAt).laten
 assert.equal(database.prepare(`SELECT pending_results FROM latency_agents WHERE id = ?`).get(created.id).pending_results, '[]');
 
 const latest = JSON.parse(database.prepare(`SELECT latest_results FROM latency_agents WHERE id = ?`).get(created.id).latest_results);
-// The node row is a display cache throttled to one write per 300s (v1.1.93):
-// inside the window it keeps the first value while the archive still records
-// every accepted point.
-assert.equal(latest[0].latency_ms, 32);
+// latest_results is a correctness-bearing display cache: every accepted
+// report updates it immediately even though last_seen_at remains throttled.
+assert.equal(latest[0].latency_ms, 45);
 database.prepare(`UPDATE latency_agents SET last_seen_at = last_seen_at - 400 WHERE id = ?`).run(created.id);
 await submitLatencyAgentResults(jsonRequest({}), env, {
   node_id: created.id,

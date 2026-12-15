@@ -187,7 +187,23 @@ export async function startGitHubOAuth(request, env) {
   // The OAuth entry point is protected by the same one-time Turnstile check
   // as password login; callback/complete remain reachable only through the
   // state and ticket issued after this gate.
-  await requireTurnstile(request, env, turnstileTokenFromUrl(new URL(request.url)));
+  let turnstileToken = turnstileTokenFromUrl(new URL(request.url));
+  if (request.method === 'POST') {
+    // The admin UI submits a top-level form so GitHub's 302 and the OAuth state
+    // cookie still work. Reading the token from the body keeps it out of URLs,
+    // history, Referer and edge access logs. GET stays for older clients.
+    const contentType = String(request.headers.get('content-type') || '').toLowerCase();
+    let body = {};
+    if (contentType.includes('application/x-www-form-urlencoded')) {
+      const text = await request.text().catch(() => '');
+      if (text.length > 16_384) throw new ApiError(413, '登录请求过大');
+      body = Object.fromEntries(new URLSearchParams(text));
+    } else {
+      body = await safeJson(request, 16_384).catch(() => ({}));
+    }
+    turnstileToken = turnstileTokenFromBody(body);
+  }
+  await requireTurnstile(request, env, turnstileToken);
 
   const state = randomToken();
   const stateHash = await sha256Hex(state);

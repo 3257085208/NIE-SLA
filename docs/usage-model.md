@@ -177,22 +177,22 @@ CLI 模型 v1.4.2 尚未包含该项，实际值以 Cloudflare 账单为准。DO
 在当前机器上使用配置好的 bundled Node：
 
 ```bash
-cd /Users/marknkx/Desktop/NIE-SLA/agent
-/Users/marknkx/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+cd /path/to/NIE-SLA/agent
+node \
   scripts/usage-model.mjs --hours 24 --range-mode operational
 ```
 
 压力检查：
 
 ```bash
-/Users/marknkx/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   scripts/usage-model.mjs --hours 24 --range-mode stress
 ```
 
 输出 JSON 便于保存为本地、脱敏的观测记录：
 
 ```bash
-/Users/marknkx/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   scripts/usage-model.mjs --hours 24 --json
 ```
 
@@ -204,7 +204,7 @@ Git。这个命令不会访问浏览器 Cookie/`sessionStorage`，也不会把�
 ```bash
 read -s NIE_SLA_USAGE_TOKEN
 export NIE_SLA_USAGE_TOKEN
-/Users/marknkx/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   scripts/usage-model.mjs --base-url https://status.example.com --hours 24
 unset NIE_SLA_USAGE_TOKEN
 ```
@@ -215,7 +215,7 @@ unset NIE_SLA_USAGE_TOKEN
 脱敏后的本地日志文件复现：
 
 ```bash
-/Users/marknkx/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   scripts/usage-model.mjs --status-file /tmp/status.json --logs-file /tmp/logs.json \
   --from 2026-09-01T00:00:00Z --to 2026-09-02T00:00:00Z --json
 ```
@@ -257,7 +257,7 @@ unset NIE_SLA_USAGE_TOKEN
 范围：
 
 ```bash
-/Users/marknkx/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node \
+node \
   scripts/usage-model.mjs --fit-calibration /private/tmp/pairs.json \
   --write-calibration /private/tmp/usage-model-calibration.json --json
 ```

@@ -11,7 +11,14 @@ const BUILTIN_ASSET_PREFIX = 'themes';
 const ZIP_MAX_BYTES = 8 * 1024 * 1024;
 const EXPANDED_MAX_BYTES = 16 * 1024 * 1024;
 const FILE_MAX_BYTES = 4 * 1024 * 1024;
+// Keep one upload inside the Workers Free plan's 50-subrequest envelope:
+// file writes + a small read-back sample + D1 auth/registry operations. Paid
+// deployments can raise this only by keeping the same budget in mind.
 const FILE_MAX_COUNT = 300;
+// New uploads must fit a Free-plan subrequest budget; existing registry rows
+// keep the historical 300-file read limit so installed themes do not vanish.
+const UPLOAD_FILE_MAX_COUNT = 32;
+const THEME_VERIFY_SAMPLE = 6;
 const MANIFEST_MAX_BYTES = 64 * 1024;
 const PATH_MAX_DEPTH = 8;
 const ZIP_CONTENT_TYPES = new Set(['application/zip', 'application/x-zip-compressed', 'application/octet-stream']);
@@ -247,7 +254,7 @@ function safeUnzipEntries(bytes) {
     if (archiveNames.has(archivePath)) throw new Error(`ZIP 包含重复路径：${archivePath}`);
     archiveNames.add(archivePath);
     fileCount += 1;
-    if (fileCount > FILE_MAX_COUNT) throw new Error(`文件数不能超过 ${FILE_MAX_COUNT}`);
+    if (fileCount > UPLOAD_FILE_MAX_COUNT) throw new Error(`文件数不能超过 ${UPLOAD_FILE_MAX_COUNT}`);
     validatePackagePath(archivePath.endsWith('/') ? archivePath.slice(0, -1) : archivePath);
     if (archivePath.endsWith('/')) return;
     const chunks = [];
@@ -476,7 +483,14 @@ export async function getThemeFile(env, id, path, revision = '') {
 }
 
 async function verifyThemeObjects(env, theme, entries) {
-  for (const [path, data] of entries) {
+  // Reading every object back doubles the subrequest count, which is not
+  // available on the Free plan for normal multi-file themes. Verify a stable
+  // sample (including manifest and preview) and trust successful R2 writes for
+  // the rest; package_sha256 and the manifest file list were validated first.
+  const sample = entries.length <= THEME_VERIFY_SAMPLE
+    ? entries
+    : [...entries.slice(0, THEME_VERIFY_SAMPLE - 2), ...entries.slice(-2)];
+  for (const [path, data] of sample) {
     const object = await themeArchive(env).get(`${themePrefix(theme)}${path}`);
     if (!object) throw new Error(`主题文件写入后不可读：${path}`);
     const bytes = await readThemeObjectBytes(object);

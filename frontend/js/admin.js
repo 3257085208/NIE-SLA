@@ -572,6 +572,29 @@ function checkTurnstileToken() {
   showTurnstileError(turnstileError ? `人机验证不可用：${turnstileError}` : "请先完成人机验证");
   return false;
 }
+function submitGitHubLogin() {
+  // GitHub OAuth start must open a top-level navigation, so it has to be a
+  // real form POST: the one-time Turnstile token belongs in the request body,
+  // never in the URL. A query string leaks the token into browser history,
+  // proxy/Access logs and Referer headers, while a CORS fetch cannot follow
+  // the GitHub 302 or keep the OAuth state cookie. The Worker reads
+  // `turnstile_token` from the submitted form body, so the hidden field is
+  // always present and stays empty when Turnstile is disabled.
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = `${API}/api/auth/github/start`;
+  form.hidden = true;
+  form.style.display = "none";
+  form.setAttribute("aria-hidden", "true");
+  const tokenField = document.createElement("input");
+  tokenField.type = "hidden";
+  tokenField.name = "turnstile_token";
+  tokenField.value = turnstileEnabled ? turnstileToken : "";
+  form.appendChild(tokenField);
+  document.body.appendChild(form);
+  form.submit();
+  setTimeout(() => form.remove(), 1000);
+}
 async function login() {
   await ensureTurnstileInit();
   const code = byId("loginTotp").value.trim();
@@ -4309,12 +4332,8 @@ byId("loginTotp").onkeydown = (e) => {
 };
 byId("githubLoginBtn").onclick = async () => {
   await ensureTurnstileInit();
-  let url = `${API}/api/auth/github/start`;
-  if (turnstileEnabled) {
-    if (!checkTurnstileToken()) return;
-    url += `?turnstile_token=${encodeURIComponent(turnstileToken)}`;
-  }
-  location.assign(url);
+  if (turnstileEnabled && !checkTurnstileToken()) return;
+  submitGitHubLogin();
 };
 byId("logoutBtn").onclick = () => {
   clearAuth();

@@ -1,15 +1,15 @@
 {
   "schema": "nie-sla-app-update-v1",
-  "version": "1.1.104",
-  "agent_version": "v1.1.104",
-  "source_ref": "app-v1.1.104",
-  "sums_sha256": "6c85669704f25bf459cce80f10452292d29002d0a914ed5986b97c0786cfcd20",
-  "published_at": "2026-09-25T03:52:00Z",
-  "title": "NIE-SLA 1.1.104",
+  "version": "1.1.120",
+  "agent_version": "v1.1.120",
+  "source_ref": "app-v1.1.120",
+  "sums_sha256": "da84018976955bfccf4877ac67aed6a420375b4d6ad3a71982a0751dd48b5592",
+  "published_at": "2026-10-21T13:08:59Z",
+  "title": "NIE-SLA 1.1.120",
   "changelog": [
-    "修复：回程检测脚本在输出超过 1 MiB 时不再可能因管道写满而卡住（读取到上限后继续排空输出）。",
-    "修复：cftz 安装路径在服务未真正启动时不再误报成功，改为失败退出并提示排查。",
-    "界面：公开状态页降噪——日状态条统一为低饱和色板（异常黄/红更突出）、延迟数值按 500/1000ms 分级着色、位置/价格/线路徽章中性化、卡片间距微调；「最近检查」新增收起/展开并记忆状态；测试用目标已从公开页下线。"
+    "Agent 上传失败改为 60–900 秒指数退避，避免 Cloudflare 故障时形成请求重试风暴。",
+    "Worker 内部调用在临时缺少共享 Secret 时保持可用，并在遥测历史缓冲失败时回退 D1。",
+    "前端会把 Cloudflare HTML 错误页转换为额度、限流或服务异常提示，不再显示 JSON 解析错误；Ping 失败增加冷却。"
   ],
   "release_url": "https://github.com/3257085208/NIE-SLA/blob/main/CHANGELOG.md"
 }
