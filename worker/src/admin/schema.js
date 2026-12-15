@@ -1,4 +1,4 @@
-﻿
+
 import { dayFromSec, nowSec, parseBoolean, timezoneOffsetMin } from '../utils.js';
 
 import { nodeQualityUnlockData } from '../nodequality.js';
@@ -17,6 +17,21 @@ const LATENCY_PENDING_SCHEMA_MARKER = 'schema:worker-v34-latency-pending';
 const PING_EXPECTED_STATUS_SCHEMA_MARKER = 'schema:worker-v35-ping-expected-status';
 const INCIDENT_SORT_SCHEMA_MARKER = 'schema:worker-v36-incident-sort';
 const INCIDENT_SORT_KEY_SCHEMA_MARKER = 'schema:worker-v37-incident-sort-key';
+// Single positive marker written only after every check above has completed.
+// Cold isolates verify one row instead of re-reading all individual markers.
+// Bump this value whenever a new migration/marker is added below.
+const SCHEMA_BUNDLE_MARKER = 'schema:worker-bundle';
+const SCHEMA_BUNDLE_VERSION = 'v38-20261215';
+
+async function markSchemaBundleReady(env) {
+  try {
+    await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`)
+      .bind(SCHEMA_BUNDLE_MARKER, SCHEMA_BUNDLE_VERSION, nowSec()).run();
+  } catch (error) {
+    console.error('schema bundle marker write failed:', String(error?.message || error));
+  }
+}
 
 function createAgentTasksTableSql(tableName = 'agent_tasks', ifNotExists = false) {
   return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}${tableName} (
@@ -73,7 +88,8 @@ export async function ensureV6Schema(env) {
   if (schemaPromise) { await schemaPromise; return; }
   schemaPromise = (async () => {
   try {
-
+    const bundled = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(SCHEMA_BUNDLE_MARKER).first().catch(() => null);
+    if (bundled?.value === SCHEMA_BUNDLE_VERSION) { schemaEnsured = true; return; }
 
   const installed = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(SCHEMA_MARKER).first().catch(() => null);
   const nextProbeInstalled = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(NEXT_PROBE_SCHEMA_MARKER).first().catch(() => null);
@@ -140,6 +156,7 @@ export async function ensureV6Schema(env) {
           .bind(INCIDENT_SORT_KEY_SCHEMA_MARKER, nowSec()).run();
       }
     }
+    await markSchemaBundleReady(env);
     schemaEnsured = true;
     return;
   }
@@ -575,6 +592,7 @@ export async function ensureV6Schema(env) {
     .bind(INCIDENT_SORT_SCHEMA_MARKER, Math.floor(Date.now() / 1000)).run();
   await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`)
     .bind(INCIDENT_SORT_KEY_SCHEMA_MARKER, Math.floor(Date.now() / 1000)).run();
+  await markSchemaBundleReady(env);
   schemaEnsured = true;
   } catch (e) { schemaPromise = null; throw e; }
   })();

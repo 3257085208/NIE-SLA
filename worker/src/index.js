@@ -1,5 +1,5 @@
 import { enrichCfContext, probeTarget, saveCheck, runDueTargets, runFastStatusTargets, loadProbeTargetRows, commitR2StateSync } from './probe.js';
-import { createR2StateSyncSession } from './storage.js';
+import { createR2StateSyncSession, readR2State } from './storage.js';
 import { writeStatusSnapshot } from './status.js';
 import { archiveYesterdayOncePerLocalDay, cleanupDebugLogs, cleanupFinishedAgentTasks, cleanupOldCheckBuckets, cleanupVolatileHistory, ensureV6Schema, getExchangeRates, refreshCheckBucketDays, reconcileOpenIncidents, writeProbeBucketsToD1 } from './admin.js';
 import { appendBufferedProbeHistoryBatch } from './probe-history-buffer.js';
@@ -186,11 +186,34 @@ export async function runScheduledTasks(env, cron, options = {}) {
   // One target scan per scheduled run shared by both per-minute schedulers.
   let scheduledTargetRows = null;
   try { scheduledTargetRows = await loadProbeTargetRows(env); } catch (err) { results.target_scan_error = String(err?.message || err); }
-  const targetOptions = scheduledTargetRows ? { targetRows: scheduledTargetRows } : {};
+  // Read the R2 status once per round and reuse it for both schedulers. The
+  // due scheduler re-reads after taking its lease, so lease correctness is
+  // unchanged; the fast scheduler applies the in-memory overlay of fresh probes.
+  let scheduledState = null;
+  if (scheduledTargetRows?.length) {
+    try { scheduledState = await readR2State(env); } catch (err) { results.state_read_error = String(err?.message || err); }
+  }
+  const targetOptions = { ...(scheduledTargetRows ? { targetRows: scheduledTargetRows } : {}), ...(scheduledState ? { state: scheduledState } : {}) };
   // Both schedulers buffer their R2 state updates in one session; the durable
   // merge (and its app_meta lock) runs once per round instead of twice.
   const stateSync = createR2StateSyncSession();
-  try { results.probe = await measure('probe', () => runDueTargets(env, { skipLease: options.serialized === true, ...targetOptions, stateSync })); } catch (err) { results.probe_error = String(err?.message || err); }
+  const historyEntries = [];
+  const historyAppend = async (targetId, writes) => { historyEntries.push({ target_id: targetId, writes }); };
+  try { results.probe = await measure('probe', () => runDueTargets(env, { skipLease: options.serialized === true, ...targetOptions, stateSync, historyAppend })); } catch (err) { results.probe_error = String(err?.message || err); }
+  // One batched ProbeHistory DO request per round (max MAX_TARGETS_PER_RUN)
+  // instead of one request per probed target. On failure keep the previous
+  // durability guarantee by writing every collected bucket to the D1 fallback.
+  if (historyEntries.length) {
+    try { results.history_append = await appendBufferedProbeHistoryBatch(env, historyEntries); }
+    catch (err) {
+      console.error('scheduled probe history batch append failed:', String(err?.message || err));
+      try {
+        const fallback = await writeProbeBucketsToD1(env, historyEntries);
+        if (fallback?.ok) results.history_fallback = 'd1';
+        else results.history_append_error = String(fallback?.error || 'd1_fallback_failed');
+      } catch (fallbackErr) { results.history_append_error = String(fallbackErr?.message || fallbackErr); }
+    }
+  }
   if (results.probe_error || shouldRunScheduledFollowups(results.probe)) {
     try { await recordProbeResult(env, cron, results.probe, results.probe_error, timings.probe); } catch (_) {}
   }
@@ -397,11 +420,19 @@ export async function claimMaintenanceSlot(env, key, currentValue) {
   return Number(result?.meta?.changes || 0) > 0;
 }
 
+// Once this isolate has observed/claimed an hourly slot, later cron ticks in
+// the same hour need no D1 read: only the first claimant executes maintenance.
+const hourlyClaimCache = new WeakMap();
+
 async function claimHourlyMaintenanceSlot(env, cron = '') {
   if (String(cron || '').trim() === '0 * * * *') return true;
   if (!env.DB) return new Date().getUTCMinutes() < 5;
   const hour = Math.floor(Date.now() / 3600000);
-  return claimMaintenanceSlot(env, 'maintenance:hourly', hour);
+  const cacheable = (typeof env.DB === 'object' && env.DB !== null) || typeof env.DB === 'function';
+  if (cacheable && hourlyClaimCache.get(env.DB) === hour) return false;
+  const claimed = await claimMaintenanceSlot(env, 'maintenance:hourly', hour);
+  if (cacheable) hourlyClaimCache.set(env.DB, hour);
+  return claimed;
 }
 
 // Expired probe buckets stay readable for 31 days and every read path filters

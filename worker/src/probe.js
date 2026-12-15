@@ -147,10 +147,10 @@ export async function probeCurrentStatusTargetsViaRegionBatch(env, targets) {
   return body.results;
 }
 
-export async function probeAndSaveTargetViaRegion(env, target, checkedAt, previousState = null) {
+export async function probeAndSaveTargetViaRegion(env, target, checkedAt, previousState = null, options = {}) {
   if (Number(target?.no_public_ip || 0) === 1) {
     const result = await probeTarget(target);
-    const saved = await saveCheck(env, target, checkedAt, result, previousState);
+    const saved = await saveCheck(env, target, checkedAt, result, previousState, options);
     return { target_id: target.id, name: target.name, ...result, saved, state_update: null };
   }
   const region = target.probe_region || 'auto';
@@ -168,7 +168,7 @@ export async function probeAndSaveTargetViaRegion(env, target, checkedAt, previo
     return { ...(await res.json()), region_proxy_version: version };
   }
   const result = await probeTarget(target, await enrichCfContext({}, env));
-  const saved = await saveCheck(env, target, checkedAt, result, previousState);
+  const saved = await saveCheck(env, target, checkedAt, result, previousState, options);
   return { target_id: target.id, name: target.name, ...result, saved, state_update: saved.state_update };
 }
 
@@ -304,18 +304,37 @@ export async function runDueTargets(env, options = {}) {
   // The per-minute schedulers share one target scan per invocation.
   const allTargets = Array.isArray(options.targetRows) ? options.targetRows : await loadProbeTargetRows(env);
   if (!allTargets.length) return { ok: true, count: 0, results: [] };
+  // Shared read-only state passed by runScheduledTasks (also reused by the
+  // fast-status scheduler). Without it, keep the lease-first standalone path.
+  const preloadedState = options.state && typeof options.state === 'object' ? options.state : null;
+  const selectDue = (state, d1Latest) => {
+    const previousById = buildHistoryPreviousStateMap(allTargets, state, d1Latest);
+    return {
+      previousById,
+      targets: allTargets
+        .map(target => ({ target, lastCheckedAt: lastPersistedCheckAt(target, d1Latest.get(String(target.id)), state.targets?.[String(target.id)]?.history_checked_at) }))
+        .filter(item => item.lastCheckedAt <= now - historyDueIntervalSec(item.target, env, previousById.get(item.target.id)))
+        .sort((a, b) => a.lastCheckedAt - b.lastCheckedAt).slice(0, maxTargets).map(item => item.target),
+    };
+  };
+  if (preloadedState && !options.skipLease) {
+    // No target due is the common case for four of every five minutes at the
+    // default 300s cadence. Resolve it before touching the D1 run lease.
+    const probeIds = allTargets.map(target => target.id);
+    const preview = selectDue(preloadedState, await readLatestStatusMap(env, probeIds));
+    if (!preview.targets.length) return { ok: true, count: 0, results: [] };
+  }
   const lease = options.skipLease ? null : await acquireProbeRunLease(env);
   if (!options.skipLease && !lease) return { ok: true, count: 0, results: [], skipped: true, reason: 'probe_run_in_progress' };
   try {
-    const state = await readR2State(env);
+    // After acquiring the lease re-read the authoritative state so a run that
+    // finished while we waited cannot be repeated from the preview snapshot.
+    // In serialized mode (skipLease) the shared snapshot is authoritative.
+    const state = preloadedState && options.skipLease ? preloadedState : await readR2State(env);
     const d1Latest = await readLatestStatusMap(env, allTargets.map(target => target.id));
-    const previousById = buildHistoryPreviousStateMap(allTargets, state, d1Latest);
-    const targets = allTargets
-      .map(target => ({ target, lastCheckedAt: lastPersistedCheckAt(target, d1Latest.get(String(target.id)), state.targets?.[String(target.id)]?.history_checked_at) }))
-      .filter(item => item.lastCheckedAt <= now - historyDueIntervalSec(item.target, env, previousById.get(item.target.id)))
-      .sort((a, b) => a.lastCheckedAt - b.lastCheckedAt).slice(0, maxTargets).map(item => item.target);
+    const { previousById, targets } = selectDue(state, d1Latest);
     if (!targets.length) return { ok: true, count: 0, results: [] };
-    const results = await runTargetBatch(env, targets, previousById, stateSync ? { stateSync } : {});
+    const results = await runTargetBatch(env, targets, previousById, { ...(stateSync ? { stateSync } : {}), ...(options.historyAppend ? { historyAppend: options.historyAppend } : {}) });
     return { ok: true, count: targets.length, results, events: compactStatusEvents(results) };
   } finally {
     if (!options.skipLease) await releaseProbeRunLease(env, lease);
@@ -375,7 +394,7 @@ export async function runFastStatusTargets(env, options = {}) {
   const stateSync = options.stateSync || null;
   const now = nowSec();
   const targetRows = Array.isArray(options.targetRows) ? options.targetRows : await loadProbeTargetRows(env);
-  const state = await readR2State(env);
+  const state = options.state && typeof options.state === 'object' ? options.state : await readR2State(env);
   if (stateSync) stateSync.applyOverlay(state);
   const d1Latest = await readLatestStatusMap(env, targetRows.map((target) => target.id));
   const previousById = buildPreviousStateMap(targetRows, state, d1Latest);
@@ -484,10 +503,14 @@ async function acquireProbeRunLease(env, ttlSec = 180) {
   const key = 'probe:run:lease';
   const now = nowSec();
   const token = `${now + ttlSec}:${crypto.randomUUID()}`;
-  await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
+  const result = await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
     WHERE CAST(substr(app_meta.value, 1, instr(app_meta.value, ':') - 1) AS INTEGER) < ?`)
     .bind(key, token, now, now).run();
+  const changes = Number(result?.meta?.changes);
+  if (Number.isFinite(changes)) return changes > 0 ? { key, token } : null;
+  // Test doubles that do not implement D1's changes metadata fall back to the
+  // old readback; real D1 (including the Worker runtime) uses the single query.
   const row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(key).first();
   return row?.value === token ? { key, token } : null;
 }
@@ -520,7 +543,7 @@ export async function runTargetBatch(env, targets, previousById = null, options 
     }
     for (let i = 0; i < group.targets.length; i += concurrency) {
       const chunk = group.targets.slice(i, i + concurrency);
-      const settled = await Promise.allSettled(chunk.map(target => runSingleTarget(env, target, previousById.get(target.id) || null)));
+      const settled = await Promise.allSettled(chunk.map(target => runSingleTarget(env, target, previousById.get(target.id) || null, options)));
       for (const item of settled) out.push(item.status === 'fulfilled' ? item.value : { ok: false, error: String(item.reason?.message || item.reason) });
     }
   }
@@ -567,12 +590,12 @@ async function fallbackLatestStatusToD1(env, updates = []) {
   };
 }
 
-async function runSingleTarget(env, target, previousState = null) {
+async function runSingleTarget(env, target, previousState = null, options = {}) {
   const checkedAt = nowSec();
-  try { return await probeAndSaveTargetViaRegion(env, target, checkedAt, previousState); }
+  try { return await probeAndSaveTargetViaRegion(env, target, checkedAt, previousState, options); }
   catch (err) {
     const result = await probeTarget(target, await enrichCfContext({}, env));
-    const saved = await saveCheck(env, target, checkedAt, result, previousState);
+    const saved = await saveCheck(env, target, checkedAt, result, previousState, options);
     return { target_id: target.id, name: target.name, ...result, saved, state_update: saved.state_update, fallback: 'local' };
   }
 }

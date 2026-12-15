@@ -84,6 +84,12 @@ export class TelemetryBuffer {
     this.env = env;
     this.memLatest = new Map();
     this.memLastSeen = new Map();
+    // Per-instance read-through caches. They are cleared on hibernation and
+    // every mutation below updates them, so persisted durability semantics are
+    // unchanged while hot WSS messages avoid repeating identical SQLite reads.
+    this.memLifecycle = new Map();
+    this.memControl = new Map();
+    this.lastSeenPersistAt = new Map();
     this.memReports = [];
     this.memReportsBytes = 0;
     this.latestPersistAt = new Map();
@@ -328,6 +334,7 @@ export class TelemetryBuffer {
         await this.markAgentDeleted(agentId);
         this.memLatest.delete(agentId);
         this.memLastSeen.delete(agentId);
+        this.lastSeenPersistAt.delete(agentId);
         this.latestPersistAt.delete(agentId);
         this.memReports = this.memReports.filter((report) => sanitizeAgentId(String(report?.agent_id || '')) !== agentId);
         this.recountMemReportsBytes();
@@ -375,6 +382,9 @@ export class TelemetryBuffer {
         this.pendingBytes = 0;
         this.memLatest.clear();
         this.memLastSeen.clear();
+        this.memLifecycle.clear();
+        this.memControl.clear();
+        this.lastSeenPersistAt.clear();
         this.latestPersistAt.clear();
         this.migratedAgents.clear();
         this.msgWindows.clear();
@@ -453,6 +463,8 @@ export class TelemetryBuffer {
       let previousState = null;
       if (agentId) {
         const memo = this.memLatest.get(agentId) || null;
+        // Storage can hold a newer state written during eviction/upgrade; keep
+        // the authoritative comparison on every message.
         const stored = await this.state.storage.get(latestStateKey(agentId)) || null;
         previousState = agentStateTimestamp(stored?.updated_at || 0) > agentStateTimestamp(memo?.updated_at || 0) ? stored : memo;
       }
@@ -806,9 +818,16 @@ export class TelemetryBuffer {
     // Best effort: a storage hiccup must never fail telemetry ingestion.
     try {
       const key = lastSeenKey(agentId);
-      const stored = Number(await this.state.storage.get(key) || 0);
-      if (at > stored && (stored === 0 || at - stored >= LAST_SEEN_PERSIST_INTERVAL_SEC)) {
+      // Cache the persisted copy separately from the exact in-memory clock so
+      // every message does not need a SQLite read just to decide throttling.
+      let persisted = this.lastSeenPersistAt.get(agentId);
+      if (persisted === undefined) {
+        persisted = Number(await this.state.storage.get(key) || 0);
+        this.lastSeenPersistAt.set(agentId, persisted);
+      }
+      if (at > persisted && (persisted === 0 || at - persisted >= LAST_SEEN_PERSIST_INTERVAL_SEC)) {
         await this.state.storage.put(key, at);
+        this.lastSeenPersistAt.set(agentId, at);
       }
     } catch (error) {
       console.error('agent last-seen persist failed:', String(error?.message || error));
@@ -844,26 +863,34 @@ export class TelemetryBuffer {
     if (current?.deleted_at) {
       const lifecycle = { epoch: (Number(current.epoch) || 0) + 1, deleted_at: null, opened_at: nowSec() };
       await this.state.storage.put(key, lifecycle);
+      this.memLifecycle.set(agentId, lifecycle);
       return lifecycle;
     }
-    if (current && Number(current.epoch) > 0) return current;
+    if (current && Number(current.epoch) > 0) { this.memLifecycle.set(agentId, current); return current; }
     const lifecycle = { epoch: 1, deleted_at: null, opened_at: nowSec() };
     await this.state.storage.put(key, lifecycle);
+    this.memLifecycle.set(agentId, lifecycle);
     return lifecycle;
   }
 
   async markAgentDeleted(agentId) {
     const key = agentLifecycleKey(agentId);
     const current = await this.state.storage.get(key);
-    await this.state.storage.put(key, {
+    const deleted = {
       epoch: (Number(current?.epoch) || 0) + 1,
       deleted_at: nowSec(),
-    });
+    };
+    await this.state.storage.put(key, deleted);
+    this.memLifecycle.set(agentId, deleted);
   }
 
   async currentAgentLifecycleEpoch(agentId, expectedEpoch = null) {
     if (!agentId) return null;
-    const current = await this.state.storage.get(agentLifecycleKey(agentId));
+    let current = this.memLifecycle.get(agentId);
+    if (current === undefined) {
+      current = await this.state.storage.get(agentLifecycleKey(agentId)) || null;
+      if (current) this.memLifecycle.set(agentId, current);
+    }
     if (current?.deleted_at) return null;
     if (!current) return Number(expectedEpoch || 0) || 0;
     const epoch = Number(current?.epoch || expectedEpoch || 0) || 0;
@@ -1040,7 +1067,11 @@ export class TelemetryBuffer {
     const scopedAgentId = sanitizeAgentId(agentId);
     const now = nowSec();
     const cacheKey = scopedAgentId ? `control:ping:${scopedAgentId}` : 'control:ping';
-    const cached = await this.state.storage.get(cacheKey);
+    let cached = this.memControl.get(cacheKey);
+    if (!cached) {
+      cached = await this.state.storage.get(cacheKey);
+      if (cached) this.memControl.set(cacheKey, cached);
+    }
     const ttl = Math.max(60, Math.min(3600, Number(this.env.PROBE_CONTROL_CACHE_SEC || 300)));
     const materialize = async (internal) => {
       if (!internal) return null;
@@ -1085,7 +1116,9 @@ export class TelemetryBuffer {
         // while an older database is being upgraded or has no proxy targets.
       }
       const control = { ping_interval_sec: await getPingIntervalSec(this.env), ping_targets: targets, proxy_targets_internal: proxyTargetsInternal, traffic_corrections: trafficCorrections };
-      await this.state.storage.put(cacheKey, { fetched_at: now, control });
+      const snapshot = { fetched_at: now, control };
+      await this.state.storage.put(cacheKey, snapshot);
+      this.memControl.set(cacheKey, snapshot);
       return materialize(control);
     } catch (error) {
       console.error('read WSS control snapshot failed:', String(error?.message || error));

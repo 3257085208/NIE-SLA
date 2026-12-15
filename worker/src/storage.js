@@ -128,12 +128,18 @@ async function acquireR2Lock(env, timeoutSec = null, attempts = 12) {
     const now = nowSec();
     const token = `${now + timeoutSec}:${crypto.randomUUID()}`;
     try {
-      await env.DB.prepare(
+      const result = await env.DB.prepare(
         `INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
          WHERE CAST(app_meta.value AS INTEGER) < ?`
       ).bind(lockKey, token, now, now).run();
-
+      const changes = Number(result?.meta?.changes);
+      if (Number.isFinite(changes)) {
+        if (changes > 0) return { key: lockKey, token };
+        if (attempt + 1 < attempts) await new Promise(resolve => setTimeout(resolve, 20 + Math.floor(Math.random() * 40)));
+        continue;
+      }
+      // Minimal test doubles may not expose D1 changes metadata.
       const row = await env.DB.prepare(`SELECT value FROM app_meta WHERE key = ?`).bind(lockKey).first();
       if (row?.value === token) return { key: lockKey, token };
     } catch (e) {
