@@ -399,14 +399,17 @@ async function overlayLiveTargetStatus(env, payload) {
         payload.warnings = [...new Set([...(payload.warnings || []), 'External latency unavailable'])];
         return new Map();
       });
-    const r2StatePromise = parseBoolean(env.PROBE_LATEST_STATUS_TO_D1 ?? true, true)
+    const latestStatusToD1 = parseBoolean(env.PROBE_LATEST_STATUS_TO_D1 ?? true, true);
+    const r2StatePromise = latestStatusToD1
       ? Promise.resolve({ targets: {} })
       : readR2State(env).catch((error) => {
         console.error('Snapshot R2 current status overlay failed:', String(error?.message || error));
         return { targets: {} };
       });
     const [rows, liveTargets, externalLatency, r2State] = await Promise.all([
-      env.DB.prepare(`SELECT target_id, checked_at, ok, latency_ms, status_code, error, probe_region, cf_colo FROM latest_status`).all(),
+      latestStatusToD1
+        ? env.DB.prepare(`SELECT target_id, checked_at, ok, latency_ms, status_code, error, probe_region, cf_colo FROM latest_status`).all()
+        : Promise.resolve({ results: [] }),
       env.DB.prepare(`SELECT id, location, city, location_source, location_updated_at, unlock_data, unlock_updated_at, nq_unlock_data, nq_unlock_updated_at,
         CASE WHEN nq_report IS NULL OR nq_report = '' THEN 0 ELSE 1 END AS has_nq, nq_updated_at
         FROM targets WHERE enabled = 1`).all(),

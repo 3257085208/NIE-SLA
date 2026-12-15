@@ -387,13 +387,30 @@ export async function getAgentUpdatePolicy(env, request = null) {
   };
 }
 
+// Release metadata (VERSION + SHA256SUMS) is identical for every Agent. A
+// short in-isolate cache removes repeated asset fetches/hashes during the
+// 15-minute update-policy polls while keeping deploys and external release
+// changes visible within minutes. Failures are never cached.
+const agentReleaseCache = new Map();
+
+function agentReleaseCacheTtlSec(env) {
+  const raw = env?.AGENT_RELEASE_CACHE_SEC ?? 300;
+  const value = Math.floor(Number(raw));
+  return Number.isFinite(value) ? Math.min(3600, Math.max(0, value)) : 300;
+}
+
 export async function loadAgentRelease(env, request = null) {
   const requestOrigin = request ? new URL(request.url).origin : '';
   const configuredDownloadBase = String(env.AGENT_DOWNLOAD_BASE || '').trim();
   const storedDownloadBase = await getAgentPublicBase(env);
   const downloadBase = String(configuredDownloadBase || storedDownloadBase || requestOrigin || 'https://status.example.com').trim().replace(/\/+$/, '');
   if (!downloadBase.startsWith('https://')) throw new Error('AGENT_DOWNLOAD_BASE must use HTTPS');
-  const fetchMetadata = !configuredDownloadBase && typeof env.ASSETS?.fetch === 'function'
+  const metadataMode = !configuredDownloadBase && typeof env.ASSETS?.fetch === 'function' ? 'assets' : 'fetch';
+  const cacheKey = `${metadataMode}|${downloadBase}`;
+  const ttlSec = agentReleaseCacheTtlSec(env);
+  const cached = ttlSec > 0 ? agentReleaseCache.get(cacheKey) : null;
+  if (cached && cached.expiresAt > Date.now()) return { ...cached.value };
+  const fetchMetadata = metadataMode === 'assets'
     ? (url) => env.ASSETS.fetch(new Request(url))
     : (url) => fetch(url, { cache: 'no-store' });
   const [versionResponse, manifestResponse] = await Promise.all([
@@ -405,9 +422,14 @@ export async function loadAgentRelease(env, request = null) {
   if (!/^v?\d+\.\d+\.\d+$/.test(version)) throw new Error('invalid agent release version');
   const manifest = await manifestResponse.text();
   if (!manifest.trim()) throw new Error('empty agent checksum manifest');
-  return {
+  const value = {
     latest_version: version.startsWith('v') ? version : `v${version}`,
     download_base: downloadBase,
     manifest_sha256: await sha256Hex(manifest),
   };
+  if (ttlSec > 0) {
+    if (agentReleaseCache.size >= 200) agentReleaseCache.clear();
+    agentReleaseCache.set(cacheKey, { expiresAt: Date.now() + ttlSec * 1000, value });
+  }
+  return { ...value };
 }

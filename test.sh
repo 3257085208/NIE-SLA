@@ -160,6 +160,7 @@ if [[ -f "$ROOT/scripts/export-public.mjs" ]]; then
   run_check "public export file classification" node "$ROOT/tests/public-export-files.test.mjs"
 fi
 run_check "site-only usage model syntax" node --check "$ROOT/scripts/usage-model.mjs"
+run_check "agent release metadata cache tests" node "$ROOT/worker/tests/quota-release-cache.test.mjs"
 run_check "site-only usage model tests" node "$ROOT/tests/usage-model.test.mjs"
 run_check "frontend CSS injection safety tests" node "$ROOT/tests/frontend-css-safety.test.mjs"
 run_shell "worker module bundle" "cd '$ROOT' && node --experimental-loader '$ROOT/worker/tests/cloudflare-sockets-loader.mjs' --input-type=module -e \"import('file://$ROOT/worker/src/index.js').then((m) => { const worker = m.default; if (!worker || typeof worker.fetch !== 'function' || typeof worker.scheduled !== 'function') { console.error('worker entry missing fetch/scheduled'); process.exit(1); } }).catch((error) => { console.error(error); process.exit(1); })\""
