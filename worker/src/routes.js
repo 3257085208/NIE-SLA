@@ -149,6 +149,7 @@ const ROUTES = [
   { method: 'GET', path: '/api/latency-agent/install-command', rl: 'write' },
   { method: 'GET', path: '/api/latency-agent/install-script', rl: 'write' },
   { method: 'POST', path: '/api/maintenance/cleanup', rl: 'write' },
+  { method: 'POST', path: '/api/maintenance/public-rollups/backfill', rl: 'write' },
   { method: 'GET', path: '/api/themes/manage', rl: 'write' },
   { method: 'POST', path: '/api/themes/upload', rl: 'write' },
   { method: 'GET', path: '/api/debug-colo', rl: 'write' },
