@@ -23,11 +23,11 @@ Sensitive backups include per-node Agent tokens by default. Tokens live only ins
 3. Preview and check record counts.
 4. Choose merge or replace.
 5. Type the confirmation word.
-6. Run the restore.
-7. Check the pre-restore snapshot in R2.
+6. Run the restore and poll the job until it reaches `succeeded`, `failed`, or `cancelled`.
+7. On failure or cancellation, inspect the job error and Worker logs; cancelling before the atomic apply leaves live data untouched, and a failed apply rolls back completely.
 8. Verify node IDs, Agent credentials, notifications, and appearance.
 
-If a restore fails, do not click repeatedly. Keep the R2 snapshot and check Worker logs first.
+Restores no longer write a full pre-restore snapshot. The encrypted job payload and staging tables are removed at terminal state, and replace mode clears runtime D1 rows and R2 history in bounded post-apply steps. Keep offline backups; if a restore fails, do not click repeatedly — inspect the job status and Worker logs first.
 
 ## Migration from Pages + Worker
 

@@ -3371,22 +3371,166 @@ async function restoreBackupFile(event) {
           ? `\n\n这是旧格式受保护备份，包含 ${legacyCredentialCount} 个 Agent 凭据。原节点可继续认证，但读取或重新生成命令可能仍需原加密密钥。`
           : "\n\n此文件包含受密码保护的敏感配置，但没有 Agent Token。"
       : "\n\n此普通备份不含 Agent 凭据；恢复到新 D1 后，原 VPS Agent 无法自动重新认证。";
-    if (!confirm(`将恢复 ${counts.targets || 0} 个目标、${counts.ping_targets || 0} 个 Ping 目标和 ${counts.latency_agents || 0} 个 Latency Agent。\n\n默认采用合并模式；恢复前会自动在 R2 创建快照。${secretWarning}\n\n继续？`)) return;
+    if (!confirm(`将恢复 ${counts.targets || 0} 个目标、${counts.ping_targets || 0} 个 Ping 目标和 ${counts.latency_agents || 0} 个 Latency Agent。\n\n默认采用合并模式；恢复任务会先校验并暂存数据，再原子切换线上数据，应用开始前可随时取消。${secretWarning}\n\n继续？`)) return;
     const restorePayload = { backup, password, mode: "merge", confirm: "RESTORE" };
     if (allowSensitiveRestore) {
       restorePayload.allow_sensitive_restore = true;
       restorePayload.current_password = currentPassword;
     }
-    const restored = await api("/api/backup/restore", {
+    setBackupStatus("正在创建恢复任务并加密暂存...", "info");
+    const submitted = await apiAdmin("/api/backup/restore", {
       method: "POST",
       body: JSON.stringify(restorePayload),
     }, 60000);
-    toast(restored?.sessions_revoked ? "备份恢复完成，请重新登录" : "备份恢复完成", "ok");
-    if (restored?.sessions_revoked) { location.reload(); return; }
-    loadTargets();
+    const jobId = submitted?.job_id || submitted?.job?.id;
+    if (!jobId) throw new Error("恢复任务创建失败：未返回任务 ID");
+    const job = await monitorRestoreJob(jobId, submitted.job);
+    const summary = restoreJobSummaryText(job);
+    if (job.status === "succeeded") {
+      setBackupStatus(`备份恢复完成。${summary ? `\n${summary}` : ""}`, "ok");
+      toast(job.sessions_revoked ? "备份恢复完成，请重新登录" : "备份恢复完成", "ok");
+      if (job.sessions_revoked) { setTimeout(() => location.reload(), 1500); return; }
+      loadTargets();
+    } else if (job.status === "cancelled") {
+      setBackupStatus("恢复任务已取消，线上数据未变更。", "info");
+      toast("恢复任务已取消，线上数据未变更", "ok");
+    } else {
+      const message = job.error || "未知错误";
+      setBackupStatus(`备份恢复失败：${message}`, "err");
+      toast(`备份恢复失败：${message}`, "err");
+    }
   } catch (error) {
-    toast(error.message, "err");
+    setBackupStatus(`备份恢复失败：${error?.message || "未知错误"}`, "err");
+    toast(error?.message || "未知错误", "err");
   }
+}
+
+function isRestoreJobTerminal(job) {
+  return ["succeeded", "failed", "cancelled"].includes(String(job?.status || ""));
+}
+
+const RESTORE_CANCELLABLE_PHASES = ["queued", "staging", "preparing_apply", "ready_to_apply", "cancelling"];
+
+function restoreJobStatusText(job, notice = "") {
+  const labels = {
+    queued: "排队中",
+    staging: "正在校验并暂存恢复数据",
+    preparing_apply: "正在校验恢复计划",
+    ready_to_apply: "等待原子应用",
+    applying: "正在原子应用恢复数据",
+    runtime_cleanup: "正在清理运行时状态与 R2 历史",
+    finalizing: "正在清理临时数据并完成",
+    cleanup: "正在清理临时数据",
+    cancelling: "正在取消并清理临时数据",
+    done: "已完成",
+  };
+  const progress = job?.progress || {};
+  const parts = [labels[job?.phase] || job?.phase || "处理中"];
+  if (Number(progress.tables_total) > 0) parts.push(`数据表 ${Math.min(Number(progress.tables_done || 0), Number(progress.tables_total))}/${progress.tables_total}`);
+  if (Number(progress.rows_total) > 0) parts.push(`暂存行 ${progress.rows_done || 0}/${progress.rows_total}`);
+  if (job?.cancel_requested && !isRestoreJobTerminal(job)) parts.push("取消请求已记录");
+  let text = parts.join(" · ");
+  if (notice) text += `\n${notice}`;
+  if (job?.error) text += `\n${job.error}`;
+  return text;
+}
+
+function restoreJobSummaryText(job) {
+  const lines = [];
+  if (job?.status === "succeeded") {
+    const restored = job.restored || {};
+    const entries = Object.entries(restored).filter(([, count]) => Number(count) > 0);
+    if (entries.length) lines.push(`已恢复：${entries.map(([key, count]) => `${key} ${count}`).join("、")}`);
+    if (job.sessions_revoked) lines.push("管理员会话已吊销，需要重新登录。");
+  }
+  if (job?.status === "failed") lines.push(`恢复失败：${job.error || "未知错误"}`);
+  if (job?.status === "cancelled") lines.push("恢复任务已取消，线上数据未变更。");
+  if (job?.skipped?.sensitive) lines.push(`已跳过敏感数据：${job.skipped.sensitive.message || "需要显式批准"}`);
+  if (Array.isArray(job?.skipped?.protected_meta_keys) && job.skipped.protected_meta_keys.length) {
+    lines.push(`已跳过受保护配置：${job.skipped.protected_meta_keys.join("、")}`);
+  }
+  for (const warning of job?.warnings || []) lines.push(`提示：${warning}`);
+  for (const warning of job?.runtime_cleanup?.warnings || []) lines.push(`运行时清理：${warning}`);
+  for (const warning of job?.cleanup_warnings || []) lines.push(`临时数据清理：${warning}`);
+  return lines.join("\n");
+}
+
+async function monitorRestoreJob(jobId, initialJob) {
+  let job = initialJob || { id: jobId, status: "queued", phase: "queued", progress: {} };
+  let cancelRequested = false;
+  let cancelBusy = false;
+  let notice = "";
+  const modal = byId("modal");
+  modal.className = "modal backup-password-modal backup-restore-job-modal";
+  modal.innerHTML = `
+    <h3>正在恢复备份</h3>
+    <p class="hint">恢复任务已持久化到服务端，会分步校验、暂存并原子应用线上数据。开始原子应用前可以取消；请保持页面打开以查看进度。</p>
+    <div class="backup-status info" id="restoreJobProgress" role="status" aria-live="polite"></div>
+    <div class="ma"><button type="button" class="btn btn-danger" id="restoreJobCancel">取消恢复</button></div>`;
+  openModal();
+  modalCancelHandler = () => {};
+  const render = () => {
+    const progressEl = byId("restoreJobProgress");
+    const cancelBtn = byId("restoreJobCancel");
+    if (progressEl) {
+      progressEl.textContent = restoreJobStatusText(job, notice);
+      progressEl.className = `backup-status ${job?.status === "failed" ? "err" : "info"}`;
+    }
+    if (cancelBtn) {
+      const cancellable = RESTORE_CANCELLABLE_PHASES.includes(job?.phase) && !isRestoreJobTerminal(job);
+      cancelBtn.disabled = cancelBusy || cancelRequested || !cancellable;
+      cancelBtn.textContent = cancelBusy || cancelRequested ? "取消中..." : cancellable ? "取消恢复" : "已开始应用，无法取消";
+    }
+  };
+  const cancelButton = byId("restoreJobCancel");
+  if (cancelButton) {
+    cancelButton.onclick = async () => {
+      if (cancelBusy || cancelRequested || isRestoreJobTerminal(job)) return;
+      cancelBusy = true;
+      cancelRequested = true;
+      notice = "正在提交取消请求...";
+      render();
+      try {
+        const response = await apiAdmin(`/api/backup/restore/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }, 30000);
+        if (response?.job) job = response.job;
+        if (response?.cancel_accepted) {
+          notice = "已提交取消请求，正在等待清理完成...";
+        } else if (!isRestoreJobTerminal(job)) {
+          cancelRequested = false;
+          notice = response?.too_late ? "恢复已开始写入线上数据，无法取消，任务将继续完成。" : (response?.message || "取消失败，请稍后重试。");
+        } else {
+          notice = response?.message || "";
+        }
+      } catch (error) {
+        cancelRequested = false;
+        notice = `取消请求失败：${error?.message || "未知错误"}`;
+      } finally {
+        cancelBusy = false;
+        render();
+      }
+    };
+  }
+  render();
+  let transientErrors = 0;
+  for (let step = 0; step < 5000 && !isRestoreJobTerminal(job); step += 1) {
+    if (step > 0) await new Promise(resolve => setTimeout(resolve, 350));
+    try {
+      const response = await apiAdmin(`/api/backup/restore/${encodeURIComponent(jobId)}`, {}, 30000);
+      if (response?.job) job = response.job;
+      transientErrors = 0;
+    } catch (error) {
+      transientErrors += 1;
+      notice = `状态查询失败（${transientErrors}/5）：${error?.message || "未知错误"}`;
+      if (transientErrors >= 5) throw error;
+    }
+    render();
+  }
+  const summary = restoreJobSummaryText(job);
+  const title = job?.status === "succeeded" ? "备份恢复完成" : job?.status === "cancelled" ? "恢复已取消" : job?.status === "failed" ? "备份恢复失败" : "恢复任务仍在进行";
+  const type = job?.status === "succeeded" ? "ok" : job?.status === "failed" ? "err" : "info";
+  modal.className = "modal backup-password-modal backup-restore-job-modal";
+  modal.innerHTML = `<h3>${escapeHtml(title)}</h3><div class="backup-status ${type}" role="status" aria-live="polite">${escapeHtml(summary || (isRestoreJobTerminal(job) ? "" : "任务未在预期时间内结束，请关闭后重新打开本页并再次查询。"))}</div><div class="ma"><button type="button" class="btn btn-primary" data-close>关闭</button></div>`;
+  return job;
 }
 
 async function loadAppUpdate(refresh = false) {

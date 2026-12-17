@@ -6,7 +6,7 @@ import { ensureV6Schema } from '../src/admin/schema.js';
 import { parseJsonBytes } from '../src/r2-body.js';
 import { cleanupFinishedAgentTasks, createAgentTask, createAgentTasks, claimAgentTask, completeAgentTask, listAgentTasks, cancelAgentTask, agentTaskCancelStatus, normalizeRunnerInstanceId, normalizeTaskResult } from '../src/admin/agent-tasks.js';
 import { getGeoIpSettings, submitAgentLocation, updateGeoIpSettings, validateCustomGeoIpUrl } from '../src/admin/agent-location.js';
-import { exportBackup, previewBackup, restoreBackup } from '../src/admin/backup.js';
+import { exportBackup, previewBackup, restoreBackup, getRestoreJobStatus } from '../src/admin/backup.js';
 import { getOrCreateAgentToken, verifyAgentCredential } from '../src/agent-credentials.js';
 import { migrateNqImageHostEncryption } from '../src/nq-image-host.js';
 import { decryptSecretValue, ENCRYPTED_SECRET_PREFIX } from '../src/totp.js';
@@ -55,6 +55,21 @@ assert.deepEqual(
   },
   'manager heartbeat normalization must preserve the backroute capability',
 );
+
+async function driveRestore(targetEnv, body) {
+  const submitted = await restoreBackup(jsonRequest(body), targetEnv);
+  assert.equal(submitted.ok, true);
+  assert.equal(submitted.status, 'queued');
+  assert.match(submitted.job_id, /^[a-f0-9]{32}$/);
+  let job = submitted.job;
+  let steps = 0;
+  while (!['succeeded', 'failed', 'cancelled'].includes(job.status)) {
+    steps += 1;
+    if (steps > 3000) throw new Error('restore job did not reach a terminal state');
+    job = (await getRestoreJobStatus(targetEnv, submitted.job_id)).job;
+  }
+  return { ...job, ok: job.status === 'succeeded' };
+}
 
 const sqlite = new DatabaseSync(':memory:');
 sqlite.exec(`CREATE TABLE app_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)`);
@@ -515,7 +530,7 @@ assert.equal(JSON.stringify(portable.backup).includes('cf-usage-secret-token'), 
 assert.equal(portable.backup.portable.app_meta.some((row) => row.key.startsWith('nq_image_host_')), false);
 assert.equal(portable.backup.portable.app_meta.some((row) => row.key === 'cf_usage_api_token'), false);
 portable.backup.portable.targets[0].unknown_future_column = 'ignored';
-await restoreBackup(jsonRequest({ backup: portable.backup, mode: 'merge', confirm: 'RESTORE' }), env);
+assert.equal((await driveRestore(env, { backup: portable.backup, mode: 'merge', confirm: 'RESTORE' })).ok, true);
 const bulkBackup = structuredClone(portable.backup);
 const targetTemplate = bulkBackup.portable.targets[0];
 bulkBackup.portable.targets = Array.from({ length: 120 }, (_, index) => ({
@@ -530,12 +545,12 @@ bulkBackup.portable.app_meta = Array.from({ length: 80 }, (_, index) => ({
   updated_at: now,
 }));
 const batchesBeforeBulkRestore = d1Stats.batchSizes.length;
-await restoreBackup(jsonRequest({ backup: bulkBackup, mode: 'replace', confirm: 'RESTORE', current_password: env.ADMIN_PASSWORD }), env);
+assert.equal((await driveRestore(env, { backup: bulkBackup, mode: 'replace', confirm: 'RESTORE', current_password: env.ADMIN_PASSWORD })).ok, true);
 const bulkBatchSizes = d1Stats.batchSizes.slice(batchesBeforeBulkRestore);
 assert.equal(sqlite.prepare(`SELECT COUNT(*) AS count FROM targets WHERE id LIKE 'restore-bulk-%'`).get().count, 120);
 assert.ok(bulkBatchSizes.filter(size => size === 50).length >= 3, 'large restores must use bounded D1 batches');
 assert.ok(bulkBatchSizes.every(size => size <= 50), 'D1 restore batches must stay within the configured bound');
-await restoreBackup(jsonRequest({ backup: portable.backup, mode: 'replace', confirm: 'RESTORE', current_password: env.ADMIN_PASSWORD }), env);
+assert.equal((await driveRestore(env, { backup: portable.backup, mode: 'replace', confirm: 'RESTORE', current_password: env.ADMIN_PASSWORD })).ok, true);
 env.ARCHIVE.objects.clear();
 await assert.rejects(
   () => exportBackup(new Request('https://example.test/api/backup/export'), {
@@ -567,15 +582,16 @@ sqlite.prepare(`UPDATE targets SET name = 'Changed' WHERE id = 'vps-a'`).run();
 sqlite.prepare(`DELETE FROM agent_credentials`).run();
 sqlite.prepare(`DELETE FROM app_meta WHERE key LIKE 'nq_image_host_%'`).run();
 const restoredEnv = { ...env, TOTP_ENCRYPTION_KEY: 'new-deployment-key-that-is-long-enough' };
-const restored = await restoreBackup(jsonRequest({
+const restored = await driveRestore(restoredEnv, {
   backup: protectedBackup.backup,
   password: 'Backup-password-123!',
   mode: 'merge',
   confirm: 'RESTORE',
   allow_sensitive_restore: true,
   current_password: env.ADMIN_PASSWORD,
-}), restoredEnv);
+});
 assert.equal(restored.ok, true);
+assert.equal(restored.status, 'succeeded');
 assert.equal(sqlite.prepare(`SELECT name FROM targets WHERE id = 'vps-a'`).get().name, 'VPS A');
 assert.equal(sqlite.prepare(`SELECT COUNT(*) AS count FROM nodes WHERE id = 'vps-a'`).get().count, 1);
 assert.equal(sqlite.prepare(`SELECT COUNT(*) AS count FROM app_meta WHERE key LIKE 'nq_image_host_%'`).get().count, 2);
@@ -595,26 +611,22 @@ assert.equal(await verifyAgentCredential(restoredEnv, 'agent', 'vps-a', original
   assert.equal(decryptedUsage.secret, 'cf-usage-secret-token');
   assert.equal(decryptedUsage.needsMigration, false);
 }
-assert.equal(restored.restore_snapshot.stored, true);
-assert.equal(env.ARCHIVE.objects.size, 1);
-const storedSnapshot = [...env.ARCHIVE.objects.values()][0];
-const storedSnapshotBytes = typeof storedSnapshot === 'string' ? new TextEncoder().encode(storedSnapshot) : new Uint8Array(storedSnapshot);
-const internalSnapshot = await parseJsonBytes(storedSnapshotBytes);
-assert.equal(internalSnapshot.schema, 'nie-sla-internal-snapshot-v2');
-assert.equal(typeof internalSnapshot.encrypted?.ciphertext, 'string');
-assert.equal(JSON.stringify(internalSnapshot).includes('test-key-that-is-long-enough-for-encryption'), false);
-assert.equal(JSON.stringify(internalSnapshot).includes('token_ciphertext'), false);
-assert.equal(JSON.stringify(internalSnapshot).includes('ciphertext\"'), true);
+assert.equal([...env.ARCHIVE.objects.keys()].some(key => key.startsWith('backups/pre-restore-')), false, 'no full pre-restore snapshot may be written');
+assert.equal(env.ARCHIVE.objects.size, 0, 'restore job payload must be removed at terminal state');
 
-const replaced = await restoreBackup(jsonRequest({
+const replaced = await driveRestore(restoredEnv, {
   backup: protectedBackup.backup,
   password: 'Backup-password-123!',
   mode: 'replace',
   confirm: 'RESTORE',
   allow_sensitive_restore: true,
   current_password: env.ADMIN_PASSWORD,
-}), restoredEnv);
+});
+assert.equal(replaced.ok, true);
+assert.equal(replaced.status, 'succeeded');
 assert.deepEqual(replaced.runtime_cleanup, { d1_cleared: true, r2_cleared: true, warnings: [] });
+assert.equal([...env.ARCHIVE.objects.keys()].some(key => key.startsWith('backups/pre-restore-')), false);
+assert.equal(env.ARCHIVE.objects.size, 0);
 
 // --- agent_tasks retention cleanup (Bug fix: unbounded table growth) ---
 {
@@ -717,9 +729,16 @@ function d1(database, stats = null) {
     },
     async batch(statements) {
       if (stats) stats.batchSizes.push(statements.length);
-      const results = [];
-      for (const statement of statements) results.push(await statement.run());
-      return results;
+      database.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        try { database.exec('ROLLBACK'); } catch (_) {}
+        throw error;
+      }
     },
   };
 }

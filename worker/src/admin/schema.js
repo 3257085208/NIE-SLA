@@ -17,11 +17,32 @@ const LATENCY_PENDING_SCHEMA_MARKER = 'schema:worker-v34-latency-pending';
 const PING_EXPECTED_STATUS_SCHEMA_MARKER = 'schema:worker-v35-ping-expected-status';
 const INCIDENT_SORT_SCHEMA_MARKER = 'schema:worker-v36-incident-sort';
 const INCIDENT_SORT_KEY_SCHEMA_MARKER = 'schema:worker-v37-incident-sort-key';
+const RESTORE_JOBS_SCHEMA_MARKER = 'schema:worker-v38-restore-jobs';
 // Single positive marker written only after every check above has completed.
 // Cold isolates verify one row instead of re-reading all individual markers.
 // Bump this value whenever a new migration/marker is added below.
 const SCHEMA_BUNDLE_MARKER = 'schema:worker-bundle';
-const SCHEMA_BUNDLE_VERSION = 'v38-20261215';
+const SCHEMA_BUNDLE_VERSION = 'v39-20261217-restore-jobs';
+
+function createRestoreJobsTableSql(ifNotExists = false) {
+  return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}restore_jobs (
+    id TEXT PRIMARY KEY,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    phase TEXT NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('merge', 'replace')),
+    payload_key TEXT,
+    plan TEXT,
+    progress TEXT NOT NULL DEFAULT '{}',
+    summary TEXT NOT NULL DEFAULT '{}',
+    error TEXT,
+    cancel_requested_at INTEGER,
+    lease_owner TEXT,
+    lease_expires_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+  )`;
+}
 
 async function markSchemaBundleReady(env) {
   try {
@@ -156,6 +177,13 @@ export async function ensureV6Schema(env) {
           .bind(INCIDENT_SORT_KEY_SCHEMA_MARKER, nowSec()).run();
       }
     }
+    // Additive restore-job table for async restore jobs. Older deployments
+    // already have every v26-v37 marker, so this path is the only place they
+    // would ever receive the table; keep it idempotent and marked.
+    await runOptionalSchemaChange(env, createRestoreJobsTableSql(true));
+    await runOptionalSchemaChange(env, `CREATE INDEX IF NOT EXISTS idx_restore_jobs_status ON restore_jobs(status, updated_at)`);
+    await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`)
+      .bind(RESTORE_JOBS_SCHEMA_MARKER, nowSec()).run();
     await markSchemaBundleReady(env);
     schemaEnsured = true;
     return;
@@ -435,6 +463,8 @@ export async function ensureV6Schema(env) {
     used_at INTEGER
   )`).run();
   await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_agent_install_tickets_expiry ON agent_install_tickets(expires_at, used_at)`).run();
+  await env.DB.prepare(createRestoreJobsTableSql(true)).run();
+  await env.DB.prepare(`CREATE INDEX IF NOT EXISTS idx_restore_jobs_status ON restore_jobs(status, updated_at)`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS debug_logs (
     id TEXT PRIMARY KEY,
     ts INTEGER NOT NULL,
@@ -592,6 +622,8 @@ export async function ensureV6Schema(env) {
     .bind(INCIDENT_SORT_SCHEMA_MARKER, Math.floor(Date.now() / 1000)).run();
   await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`)
     .bind(INCIDENT_SORT_KEY_SCHEMA_MARKER, Math.floor(Date.now() / 1000)).run();
+  await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`)
+    .bind(RESTORE_JOBS_SCHEMA_MARKER, Math.floor(Date.now() / 1000)).run();
   await markSchemaBundleReady(env);
   schemaEnsured = true;
   } catch (e) { schemaPromise = null; throw e; }

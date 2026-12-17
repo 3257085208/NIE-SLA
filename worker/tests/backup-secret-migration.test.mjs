@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureV6Schema } from '../src/admin/schema.js';
-import { exportBackup, previewBackup, restoreBackup } from '../src/admin/backup.js';
+import { exportBackup, previewBackup, restoreBackup, getRestoreJobStatus } from '../src/admin/backup.js';
 import { encryptScopedSecret, decryptScopedSecret, getOrCreateAgentToken, verifyAgentCredential } from '../src/agent-credentials.js';
 import { encryptSecretValue, decryptSecretValue, migrateTOTPEncryption, ENCRYPTED_SECRET_PREFIX } from '../src/totp.js';
 import { getAlertSettings, migrateAlertEncryption } from '../src/alerts.js';
@@ -11,6 +11,21 @@ import { getUsageActualConfig, migrateUsageActualEncryption } from '../src/admin
 import { migrateNqImageHostEncryption } from '../src/nq-image-host.js';
 
 globalThis.crypto ||= webcrypto;
+
+async function driveRestore(env, body) {
+  const submitted = await restoreBackup(jsonRequest(body), env);
+  assert.equal(submitted.ok, true);
+  assert.equal(submitted.status, 'queued');
+  assert.match(submitted.job_id, /^[a-f0-9]{32}$/);
+  let job = submitted.job;
+  let steps = 0;
+  while (!['succeeded', 'failed', 'cancelled'].includes(job.status)) {
+    steps += 1;
+    if (steps > 3000) throw new Error('restore job did not reach a terminal state');
+    job = (await getRestoreJobStatus(env, submitted.job_id)).job;
+  }
+  return { ...job, ok: job.status === 'succeeded' };
+}
 
 const OLD_KEYS = {
   TOTP_ENCRYPTION_KEY: 'old-totp-backup-key-that-is-long-enough',
@@ -207,13 +222,16 @@ async function main() {
   await assert.rejects(() => previewBackup(jsonRequest({ backup: archive, password: 'wrong-password' })), (error) => error?.status === 400);
 
   const { sqlite: newSqlite, env: newEnv } = await createEnv(NEW_KEYS);
-  const restoredResult = await restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), newEnv);
+  const restoredResult = await driveRestore(newEnv, { backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD });
   assert.equal(restoredResult.ok, true);
+  assert.equal(restoredResult.status, 'succeeded');
   assert.equal(restoredResult.sessions_revoked, true);
   assert.equal(restoredResult.restored.agent_tokens, 1);
   assert.equal(restoredResult.restored.proxy_target_secrets, 1);
   assert.equal(restoredResult.restored.sensitive_meta, Object.keys(sensitiveSeeds).length);
-  assert.equal(restoredResult.restore_snapshot.stored, true);
+  assert.deepEqual(restoredResult.runtime_cleanup, { d1_cleared: true, r2_cleared: true, warnings: [] });
+  assert.equal([...newEnv.ARCHIVE.objects.keys()].some(key => key.startsWith('backups/pre-restore-')), false, 'async restore must not write a full pre-restore snapshot');
+  assert.equal(newEnv.ARCHIVE.objects.size, 0, 'restore job payload must be deleted at terminal state');
   const restoredMeta = new Map(newSqlite.prepare('SELECT key, value FROM app_meta').all().map((row) => [row.key, row.value]));
   for (const [key, value] of Object.entries(portableSeeds)) assert.equal(restoredMeta.get(key), value, `portable key ${key} must be restored`);
   for (const key of Object.keys(excludedSeeds)) assert.equal(restoredMeta.has(key), false, `excluded key ${key} must not be restored`);
@@ -290,8 +308,10 @@ async function main() {
   rollback.sqlite.prepare('INSERT INTO proxy_target_secrets (target_id, agent_id, secret_ciphertext, updated_at) VALUES (?, ?, ?, ?)').run('existing-proxy', PROXY_AGENT_ID, 'existing-proxy-ciphertext-placeholder', now);
   await assert.rejects(
     () => restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), rollback.env),
-    (error) => error?.status === 500 && /自动回滚/.test(error.message) && /TOTP_ENCRYPTION_KEY/.test(error.message),
+    (error) => (error?.status === 500 || error?.status === 503) && /TOTP_ENCRYPTION_KEY/.test(error.message),
   );
+  assert.equal(rollback.sqlite.prepare('SELECT COUNT(*) AS count FROM restore_jobs').get().count, 0, 'a rejected restore must not queue a job');
+  assert.equal(rollback.env.ARCHIVE.objects.size, 0, 'a rejected restore must not persist a job payload');
   assert.equal(rollback.sqlite.prepare("SELECT name FROM targets WHERE id = 'keep-me'").get()?.name, 'Keep Me');
   assert.equal(rollback.sqlite.prepare("SELECT COUNT(*) AS count FROM targets WHERE id = 'vps-a'").get().count, 0);
   assert.equal(rollback.sqlite.prepare("SELECT value FROM app_meta WHERE key = 'admin_path'").get()?.value, '/keep-existing-admin');
@@ -300,6 +320,20 @@ async function main() {
   assert.equal(rollback.sqlite.prepare('SELECT COUNT(*) AS count FROM proxy_target_secrets').get().count, 1);
   assert.equal(rollback.sqlite.prepare("SELECT value FROM app_meta WHERE key = 'cf_usage_api_token'").get()?.value, 'existing-usage-secret-placeholder');
   assert.equal(rollback.sqlite.prepare("SELECT COUNT(*) AS count FROM app_meta WHERE key = 'totp_secret'").get().count, 0);
+
+  // With a payload-encryption key but no TOTP_ENCRYPTION_KEY, re-encryption
+  // capability is validated synchronously and still leaves live data untouched.
+  const noTotp = await createEnv({ BACKUP_SNAPSHOT_KEY: 'snapshot-only-key-that-is-long-enough' });
+  noTotp.sqlite.prepare(`INSERT INTO targets (id, name, group_name, type, enabled, no_public_ip, created_at, updated_at, traffic_reset_day)
+    VALUES ('keep-no-totp', 'Keep No TOTP', 'Default', 'tcp', 1, 1, ?, ?, 1)`).run(now, now);
+  await assert.rejects(
+    () => restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'merge', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), noTotp.env),
+    (error) => error?.status === 500 && /TOTP_ENCRYPTION_KEY/.test(error.message),
+  );
+  assert.equal(noTotp.sqlite.prepare("SELECT name FROM targets WHERE id = 'keep-no-totp'").get()?.name, 'Keep No TOTP');
+  assert.equal(noTotp.sqlite.prepare("SELECT COUNT(*) AS count FROM targets WHERE id = 'vps-a'").get().count, 0);
+  assert.equal(noTotp.sqlite.prepare('SELECT COUNT(*) AS count FROM restore_jobs').get().count, 0);
+  assert.equal(noTotp.env.ARCHIVE.objects.size, 0);
 
   // Backups written before material_version=2 carried raw ciphertext in app_meta and are still accepted unchanged.
   const legacyPayload = {
@@ -319,7 +353,7 @@ async function main() {
   assert.equal(legacyPreview.preview.sensitive_counts.agent_tokens, 1);
   assert.equal(legacyPreview.preview.sensitive_counts.app_meta, 5, 'legacy preview keeps its raw row-count semantics');
   const legacyTarget = await createEnv(OLD_KEYS);
-  const legacyRestored = await restoreBackup(jsonRequest({ backup: legacyArchive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD }), legacyTarget.env);
+  const legacyRestored = await driveRestore(legacyTarget.env, { backup: legacyArchive, password: PASSWORD, mode: 'replace', confirm: 'RESTORE', allow_sensitive_restore: true, current_password: CURRENT_ADMIN_PASSWORD });
   assert.equal(legacyRestored.ok, true);
   assert.equal(legacyRestored.restored.agent_tokens, 1);
   assert.equal(legacyRestored.restored.sensitive_meta, 4);
@@ -336,7 +370,7 @@ async function main() {
   {
     const unprivileged = await createEnv(NEW_KEYS);
     unprivileged.sqlite.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES ('admin_path', '/keep-admin', ?), ('agent_public_base', 'https://keep.example', ?)`).run(now, now);
-    const partial = await restoreBackup(jsonRequest({ backup: archive, password: PASSWORD, mode: 'merge', confirm: 'RESTORE' }), unprivileged.env);
+    const partial = await driveRestore(unprivileged.env, { backup: archive, password: PASSWORD, mode: 'merge', confirm: 'RESTORE' });
     assert.equal(partial.ok, true);
     assert.ok(partial.skipped?.sensitive, 'sensitive archive section must be skipped without explicit approval');
     assert.deepEqual(partial.skipped.protected_meta_keys.sort(), ['admin_path', 'agent_public_base', 'frontend_appearance']);
@@ -360,10 +394,7 @@ async function main() {
   // not leave every login returning 503.
   const portableOnly = await exportBackup(jsonRequest({}), oldEnv);
   const { sqlite: portableSqlite, env: portableEnv } = await createEnv(NEW_KEYS);
-  const portableRestore = await restoreBackup(
-    jsonRequest({ backup: portableOnly.backup, mode: 'replace', confirm: 'RESTORE', current_password: CURRENT_ADMIN_PASSWORD }),
-    portableEnv,
-  );
+  const portableRestore = await driveRestore(portableEnv, { backup: portableOnly.backup, mode: 'replace', confirm: 'RESTORE', current_password: CURRENT_ADMIN_PASSWORD });
   assert.equal(portableRestore.ok, true);
   assert.match(String(portableRestore.warnings?.[0] || ''), /Turnstile/);
   const portableMeta = new Map(portableSqlite.prepare('SELECT key, value FROM app_meta').all().map((row) => [row.key, row.value]));
@@ -395,9 +426,18 @@ function d1(database) {
       };
     },
     async batch(statements) {
-      const results = [];
-      for (const statement of statements) results.push(await statement.run());
-      return results;
+      // D1 batches run inside a single transaction; mirror that so atomic
+      // apply/rollback behavior is exercised by these tests.
+      database.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        try { database.exec('ROLLBACK'); } catch (_) {}
+        throw error;
+      }
     },
   };
 }

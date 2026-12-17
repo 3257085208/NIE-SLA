@@ -5,7 +5,7 @@ NIE-SLA ships as a single Cloudflare Worker application that serves the static f
 ```text
 Worker + Static Assets
   |-- D1: configuration, current state, SLA buckets, sessions, alert state
-  |-- R2: metric history, ping history, state snapshots, pre-restore snapshots
+  |-- R2: metric history, ping history, state snapshots, restore job payloads (encrypted, temporary)
   |-- Durable Objects: regional probes (REGION_PROXY), per-agent hourly telemetry buffer (TELEMETRY_BUFFER)
   |-- Cron: every minute
 

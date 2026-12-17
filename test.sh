@@ -88,6 +88,8 @@ run_check "admin authentication tests" node "$ROOT/worker/tests/admin-auth.test.
 run_check "credential policy tests" node "$ROOT/worker/tests/credential-policy.test.mjs"
 run_check "encryption key rotation tests" node "$ROOT/worker/tests/encryption-maintenance.test.mjs"
 run_check "backup allowlist and secret re-encryption tests" node "$ROOT/worker/tests/backup-secret-migration.test.mjs"
+run_check "async backup restore job tests" node "$ROOT/worker/tests/backup-restore-job.test.mjs"
+run_check "async backup restore route tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/backup-restore-route.test.mjs"
 run_check "custom admin path tests" node "$ROOT/worker/tests/admin-path.test.mjs"
 run_check "admin reset tests" node "$ROOT/worker/tests/reset-admin.test.mjs"
 run_check "application update tests" node "$ROOT/worker/tests/app-update.test.mjs"

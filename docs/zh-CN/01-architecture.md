@@ -5,7 +5,7 @@ NIE-SLA 的部署形态是一个 Cloudflare Worker 应用同时承载静态前�
 ```text
 Worker + Static Assets
   |-- D1：配置、当前状态、SLA 桶、会话、告警状态
-  |-- R2：指标历史、Ping 历史、状态快照、恢复前快照
+  |-- R2：指标历史、Ping 历史、状态快照、恢复任务载荷（加密临时对象）
   |-- Durable Objects：区域探测（REGION_PROXY）、每 Agent 小时遥测缓冲（TELEMETRY_BUFFER）
   |-- Cron：每分钟调度
 

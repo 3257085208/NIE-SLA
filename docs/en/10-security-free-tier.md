@@ -26,7 +26,7 @@ Agent update manifest hashes come from the same Worker policy. They prevent tran
 
 ## Backups
 
-Normal backups contain no credentials. Sensitive backup passwords need at least 10 characters; keep file and password apart. A pre-restore R2 snapshot is automatic but does not replace an offline backup.
+Normal backups contain no credentials. Sensitive backup passwords need at least 10 characters; keep file and password apart. Async restore job payloads are encrypted in R2 and removed at terminal state, with no full pre-restore snapshot; offline backups are still required.
 
 ## Free-tier budget
 

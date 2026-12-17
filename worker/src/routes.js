@@ -2,7 +2,7 @@ import { ALLOWED_REGIONS, assertPublicHttpUrl, clamp, fetchPublicHttpsWithValida
 import { requireAgentForId, requireAnyAgent, requireAnyLatencyAgent, requireLatencyAgentForId, requireProbeAgent, requireAgentResultIdentity, safeJson, json, corsPreflight, ApiError, internalRequestHeaders, resolveCorsOrigin } from './auth.js';
 import { getStatusCached, getChecksCached, writeStatusSnapshot, bumpStatusSnapshotGeneration } from './status.js';
 import { submitAgentMetrics, getAgentMetricsCached, cleanupAgentMetricsR2, backfillPublicHistoryRollups } from './metrics.js';
-import { listTargets, createTarget, updateTarget, bulkUpdateTargets, reorderTargets, deleteTarget, getAgentTargets, submitAgentResults, probeNow, archiveDay, ensureV6Schema, shouldEnsureSchemaForRequest, syncEnvTargets, archiveYesterdayOncePerLocalDay, getPingTargets, submitAgentPings, getAgentPings, getAgentPingsBatch, createPingTarget, updatePingTarget, deletePingTarget, updatePingConfig, getAgentProxyTargets, getStats, cleanupVolatileHistory, getPublicSettings, getPublicAppearanceScript, updatePublicSettings, getAgentUpdatePolicy, getAgentInstallCommand, getAgentInstallScript, getLatencyHealth, listLatencyAgents, createLatencyAgent, updateLatencyAgent, deleteLatencyAgent, getLatencyAgentInstallCommand, getLatencyAgentInstallScript, getLatencyAgentUpdatePolicy, getLatencyAgentTargets, submitLatencyAgentResults, getPublicLatency, createAgentTask, listAgentTasks, claimAgentTask, completeAgentTask, cancelAgentTask, agentTaskCancelStatus, getGeoIpSettings, updateGeoIpSettings, getAgentRuntimeConfig, submitAgentLocation, exportBackup, previewBackup, restoreBackup, cleanupDebugLogs, debugClientIp, debugSummary, listDebugLogs, recordDebugLog, shouldLogDebugOperation, allowDebugLogWrite, estimateUsageFromEnv, getUsageActualConfig, saveUsageActualConfig, fetchActualUsage, getFleetVersions, listTrafficCorrections, saveTrafficCorrection, getFinanceSummary, getTurnstileConfig, getTurnstileSecret, saveTurnstileConfig, getAgentReportInterval, setAgentReportInterval, getMeta, getRetentionHours, updateRetentionConfig, RETENTION_MIN_HOURS, RETENTION_MAX_HOURS, listProbeHistoryDeadLetters, replayProbeHistoryDeadLetter, drainProbeHistoryDeadLetters, previewNezhaMigration, importNezhaMigration, previewKomariMigration, importKomariMigration, previewNodeGetMigration, importNodeGetMigration, getStorageUsage } from './admin.js';
+import { listTargets, createTarget, updateTarget, bulkUpdateTargets, reorderTargets, deleteTarget, getAgentTargets, submitAgentResults, probeNow, archiveDay, ensureV6Schema, shouldEnsureSchemaForRequest, syncEnvTargets, archiveYesterdayOncePerLocalDay, getPingTargets, submitAgentPings, getAgentPings, getAgentPingsBatch, createPingTarget, updatePingTarget, deletePingTarget, updatePingConfig, getAgentProxyTargets, getStats, cleanupVolatileHistory, getPublicSettings, getPublicAppearanceScript, updatePublicSettings, getAgentUpdatePolicy, getAgentInstallCommand, getAgentInstallScript, getLatencyHealth, listLatencyAgents, createLatencyAgent, updateLatencyAgent, deleteLatencyAgent, getLatencyAgentInstallCommand, getLatencyAgentInstallScript, getLatencyAgentUpdatePolicy, getLatencyAgentTargets, submitLatencyAgentResults, getPublicLatency, createAgentTask, listAgentTasks, claimAgentTask, completeAgentTask, cancelAgentTask, agentTaskCancelStatus, getGeoIpSettings, updateGeoIpSettings, getAgentRuntimeConfig, submitAgentLocation, exportBackup, previewBackup, restoreBackup, getRestoreJobStatus, cancelRestoreJob, cleanupDebugLogs, debugClientIp, debugSummary, listDebugLogs, recordDebugLog, shouldLogDebugOperation, allowDebugLogWrite, estimateUsageFromEnv, getUsageActualConfig, saveUsageActualConfig, fetchActualUsage, getFleetVersions, listTrafficCorrections, saveTrafficCorrection, getFinanceSummary, getTurnstileConfig, getTurnstileSecret, saveTurnstileConfig, getAgentReportInterval, setAgentReportInterval, getMeta, getRetentionHours, updateRetentionConfig, RETENTION_MIN_HOURS, RETENTION_MAX_HOURS, listProbeHistoryDeadLetters, replayProbeHistoryDeadLetter, drainProbeHistoryDeadLetters, previewNezhaMigration, importNezhaMigration, previewKomariMigration, importKomariMigration, previewNodeGetMigration, importNodeGetMigration, getStorageUsage } from './admin.js';
 import { createUsageSummaryAccess, getDebugLogSummary, getUsageSummaryAccessStatus, revokeUsageSummaryAccess, usageSummaryBearerToken, validateUsageSummaryAccess } from './admin.js';
 import { enrichCfContext } from './probe.js';
 import { rateLimitByIp, rateLimitGlobal, rateLimitD1 } from './ratelimit.js';
@@ -141,6 +141,8 @@ const ROUTES = [
   { method: 'POST', path: '/api/backup/export', rl: 'write' },
   { method: 'POST', path: '/api/backup/preview', rl: 'write' },
   { method: 'POST', path: '/api/backup/restore', rl: 'write' },
+  { method: 'GET', path: '/api/backup/restore/:id', rl: 'write' },
+  { method: 'POST', path: '/api/backup/restore/:id/cancel', rl: 'write' },
   { method: 'GET', path: '/api/stats', rl: 'write' },
   { method: 'GET', path: '/api/agent/install-command', rl: 'write' },
   { method: 'GET', path: '/api/agent/install-script', rl: 'write' },
@@ -468,7 +470,21 @@ async function dispatchStatic(env, url, request, ctx) {
     await withAdmin(request, env);
     await ensureV6Schema(env);
     if (!await rateLimitD1(env, `backup-restore:${debugClientIp(request)}`, 3, 300)) return deny();
-    return json(await restoreBackup(request, env), 200, env, { 'cache-control': 'no-store' });
+    return json(await restoreBackup(request, env), 202, env, { 'cache-control': 'no-store' });
+  }
+  const restoreJobMatch = path.match(/^\/api\/backup\/restore\/([^/]+)$/);
+  if (restoreJobMatch && m === 'GET') {
+    await withAdmin(request, env);
+    await ensureV6Schema(env);
+    if (!await rateLimitD1(env, `backup-restore-status:${debugClientIp(request)}`, 600, 60)) return deny();
+    return json(await getRestoreJobStatus(env, pathParam(restoreJobMatch[1])), 200, env, { 'cache-control': 'no-store' });
+  }
+  const restoreJobCancelMatch = path.match(/^\/api\/backup\/restore\/([^/]+)\/cancel$/);
+  if (restoreJobCancelMatch && m === 'POST') {
+    await withAdmin(request, env);
+    await ensureV6Schema(env);
+    if (!await rateLimitD1(env, `backup-restore-cancel:${debugClientIp(request)}`, 20, 60)) return deny();
+    return json(await cancelRestoreJob(env, pathParam(restoreJobCancelMatch[1])), 200, env, { 'cache-control': 'no-store' });
   }
 
 
