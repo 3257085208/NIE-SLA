@@ -54,6 +54,8 @@ The three `PUBLIC_STATUS_*_DETAILS` switches default to off. With Agent details 
 
 The `TELEMETRY_BUFFER` Durable Object binding is required for the default architecture. It does not change the 5-minute upload interval; the current hour is read from the buffer and merged to R2 at hour boundaries. Removing it falls back to per-upload R2 writes that no longer fit the 100-VPS free-tier budget.
 
+Public history is tiered away from raw history: when an hourly object is archived to R2, the Worker also writes bounded public day rollups (30-second buckets for metrics, 5-minute buckets for pings). Public queries wider than 2 hours read only these day rollups plus the live buffer; narrow windows of 2 hours or less may read the bounded raw hourly objects for live precision. Only the authenticated, D1-rate-limited admin endpoint `POST /api/maintenance/public-rollups/backfill` projects legacy raw hours on demand within a per-call hour budget; anonymous requests never trigger a raw history scan.
+
 ## Install and update vars
 
 | Name | Purpose |

@@ -65,7 +65,7 @@ test('batch probe history collector avoids per-target hub requests and keeps buc
 
 test('cold schema check accepts the single bundle marker', async () => {
   let queries = 0;
-  const env = { DB: { prepare() { queries += 1; return { bind() { return this; }, async first() { return { value: 'v38-20261215' }; } }; } } };
+  const env = { DB: { prepare() { queries += 1; return { bind() { return this; }, async first() { return { value: 'v39-20261217-restore-jobs' }; } }; } } };
   const { ensureV6Schema: freshEnsure } = await import(`../src/admin/schema.js?quota-bundle=${Date.now()}`);
   await freshEnsure(env);
   assert.equal(queries, 1);
