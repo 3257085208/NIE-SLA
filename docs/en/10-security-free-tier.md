@@ -3,6 +3,7 @@
 ## Credentials and auth
 
 - Admin UI: password with short-lived sessions, optional GitHub OAuth (exact callback and username allowlist required) and TOTP.
+- Admin password policy is shared by the Worker and `reset-admin`: 12+ characters with upper/lowercase, digits, and symbols, different from the username; weak environment passwords fail login with a configuration error. New DB credentials use an `ADMIN_PASSWORD_PEPPER` HMAC-SHA256 pre-hash before PBKDF2 (50,000 rounds free profile, 600,000 for `paid`/`hardened`); legacy version 1 records upgrade transparently after a successful login.
 - Each Agent uses an independent scoped token; install tickets are single-use and expire after redemption.
 - Agents make outbound-only HTTPS calls; no remote admin port.
 - Public responses strip secret fields and can mask IPs/ports.

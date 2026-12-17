@@ -35,8 +35,9 @@
       "TELEMETRY_BUFFER": { "description": "合并 Agent 高频历史数据的 Durable Object；Cloudflare 会自动配置，无需填写。" },
       "PROBE_HISTORY": { "description": "缓冲探针历史并批量归档的 Durable Object；Cloudflare 会自动配置，无需填写。" },
       "STATUS_STREAM": { "description": "推送公开状态实时更新的 Durable Object；Cloudflare 会自动配置，无需填写。" },
-      "ADMIN_USERNAME": { "description": "必填：后台管理员账号，使用 3-64 位字母、数字或 . _ @ -。" },
-      "ADMIN_PASSWORD": { "description": "必填：至少 12 位，并同时包含大写字母、小写字母、数字和特殊符号；请勿与其他服务复用。" },
+      "ADMIN_USERNAME": { "description": "必填：后台管理员账号，使用 3-64 位字母、数字或 . _ @ -；旧部署未设置时回退为 admin。" },
+      "ADMIN_PASSWORD": { "description": "必填：至少 12 位，并同时包含大写字母、小写字母、数字和特殊符号，且不能与账号相同；环境回退密码按同一策略校验，请勿与其他服务复用。" },
+      "ADMIN_PASSWORD_PEPPER": { "description": "必填：至少 32 位独立随机值，用于管理员密码的密钥化预哈希（HMAC-SHA256 + PBKDF2），只存于 Worker Secret、不写入 D1；修改或重置管理员密码以及运行 reset-admin 时必须使用同一值，轮换时先配置 PREVIOUS_ADMIN_PASSWORD_PEPPER。" },
       "ADMIN_PATH": { "description": "必填：后台入口路径，使用 3-64 位字母、数字、连字符或下划线，例如 /console-7f3a。" },
       "TOTP_ENCRYPTION_KEY": { "description": "必填：独立长期加密密钥，至少 32 位随机字符；不要与管理员密码相同，后续修改密码时保持不变。" }
     }

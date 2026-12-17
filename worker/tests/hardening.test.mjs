@@ -13,6 +13,8 @@ const indexSource = await readFile(new URL('../src/index.js', import.meta.url), 
 const metricsSource = await readFile(new URL('../src/metrics.js', import.meta.url), 'utf8');
 const wranglerSource = await readFile(new URL('../wrangler.toml', import.meta.url), 'utf8');
 const adminAuthSource = await readFile(new URL('../src/admin-auth.js', import.meta.url), 'utf8');
+const credentialPolicySource = await readFile(new URL('../src/credential-policy.js', import.meta.url), 'utf8');
+const resetAdminSource = await readFile(new URL('../scripts/reset-admin.mjs', import.meta.url), 'utf8');
 const telemetrySource = await readFile(new URL('../src/telemetry-buffer.js', import.meta.url), 'utf8');
 const agentTasksSource = await readFile(new URL('../src/admin/agent-tasks.js', import.meta.url), 'utf8');
 const settingsSource = await readFile(new URL('../src/admin/settings.js', import.meta.url), 'utf8');
@@ -137,6 +139,13 @@ assert.doesNotMatch(wranglerSource, /!\/\*\.(?:css|js|json)"/, 'dynamic theme fi
 assert.doesNotMatch(adminAuthSource.slice(adminAuthSource.indexOf('export async function adminAuthConfig'), adminAuthSource.indexOf('export async function passwordLogin')), /admin_path/, 'anonymous auth config must not expose the admin path');
 assert.match(adminAuthSource, /if \(!githubEnabled\(env\)\) return new Response\(null, \{ status: 404/, 'a disabled OAuth callback must return 404 before resolving the admin path');
 assert.match(adminAuthSource, /throw new ApiError\(404, '未找到'\)/, 'disabled OAuth start and complete endpoints must return 404');
+assert.match(adminAuthSource, /from '\.\/credential-policy\.js'/, 'admin auth must reuse the central credential policy');
+assert.doesNotMatch(adminAuthSource, /const MIN_PASSWORD_LENGTH\s*=/, 'admin auth must not duplicate the password policy length');
+assert.match(resetAdminSource, /from '\.\.\/src\/credential-policy\.js'/, 'reset-admin must reuse the central credential policy');
+assert.doesNotMatch(resetAdminSource, /密码至少 12 位/, 'reset-admin must not duplicate policy error messages');
+assert.match(credentialPolicySource, /ADMIN_PASSWORD_PEPPER/, 'the credential policy must own the keyed pre-hash pepper configuration');
+assert.match(credentialPolicySource, /PASSWORD_PREHASH_HMAC_SHA256/, 'the credential policy must version the keyed pre-hash KDF');
+assert.match(credentialPolicySource, /PASSWORD_ITERATIONS_PAID = 600_000/, 'the credential policy must expose a 600k paid/hardened profile');
 assert.match(routesSource, /rateLimitByIp\(request, env, 5, 60,[\s\S]{0,180}rateLimitByIp\(request, env, 8, 300/, 'password login must enforce short and cumulative IP windows');
 assert.match(routesSource, /return deny\(60\)[\s\S]{0,180}return deny\(300\)/, 'password login rate limits must include Retry-After values');
 assert.match(routesSource, /if \(path === '\/api\/v1\/latency' && m === 'GET'\) \{[\s\S]{0,220}allowPublicLatencyRequest\(request, env\)/, 'developer latency alias must share the durable public latency limiter');

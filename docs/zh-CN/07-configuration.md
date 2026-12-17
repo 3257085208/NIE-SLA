@@ -51,7 +51,8 @@
 | `PING_HISTORY_RETENTION_HOURS` | `6` | D1 Ping 临时历史 |
 | `AGENT_CREDENTIAL_TOUCH_SEC` | `21600` | 每节点 Token 最近使用时间的最小写入间隔 |
 | `TRAFFIC_PERSIST_INTERVAL_SEC` | `1800` | 流量周期行最大落盘间隔；页面合并未落盘差值 |
-| `ADMIN_PASSWORD_ITERATIONS` | `50000` | 管理员密码 PBKDF2 迭代次数（50000-1000000，可选）。免费版保持默认以适配 10ms CPU 预算；付费版建议提高到 `600000`，旧哈希会在下次成功登录时自动升级 |
+| `ADMIN_PASSWORD_PROFILE` | `free` | 管理员凭据 KDF 档位：`free` 使用 `HMAC-SHA256(ADMIN_PASSWORD_PEPPER)` 预哈希 + 50,000 次 PBKDF2，保持免费版 10ms CPU 预算；`paid` 或 `hardened` 使用同一预哈希 + 600,000 次 PBKDF2。非法值按配置错误拒绝（503） |
+| `ADMIN_PASSWORD_ITERATIONS` | 按档位（`free` 50000 / `paid` 600000） | 显式覆盖 PBKDF2 迭代次数（50000-1000000，可选，优先级高于 `ADMIN_PASSWORD_PROFILE`）。非法或越界值回退到所选档位；付费或自托管部署可在确认 CPU 余量后设为 `600000` |
 
 `TELEMETRY_BUFFER` Durable Object 绑定属于默认架构必需项。它不改变 Agent 的 5 分钟上传间隔；当前小时直接从缓冲读取，结束后按小时写入 R2。删除绑定会回退到兼容的逐上报 R2 写入，但不再适合 100 台免费额度预算。
 
@@ -71,7 +72,9 @@
 
 | 名称 | 必需 | 用途 |
 | --- | --- | --- |
-| `ADMIN_PASSWORD` | 新部署必需 | 后台密码；旧部署可暂时回退 `ADMIN_TOKEN` |
+| `ADMIN_PASSWORD` | 新部署必需 | 后台环境密码；旧部署可回退 `ADMIN_TOKEN`。环境密码同样必须满足 12 位与四类字符、且不能与账号相同；不满足时密码登录/凭据解析返回 503 配置错误而不是认证通过 |
+| `ADMIN_PASSWORD_PEPPER` | 新部署必填（创建或更新 DB 凭据、运行 reset-admin 时必需） | 至少 32 位独立随机 Secret；版本 2 管理员凭据使用 `HMAC-SHA256(pepper, 上下文+密码)` 再做 PBKDF2，D1 只保存非敏感的 `pepper_id`。使用环境 `ADMIN_PASSWORD` 登录不依赖它；修改/重置管理员密码时必须与 Worker 使用同一值 |
+| `PREVIOUS_ADMIN_PASSWORD_PEPPER` | 轮换期可选 | 上一把 pepper；旧版本 2 记录用当前或上一把 pepper 验证，成功登录后自动改写为当前 pepper，迁移完成后移除 |
 | `TOTP_ENCRYPTION_KEY` | 新部署必需 | TOTP、可恢复每节点 Token 与默认通知密钥的长期加密材料；至少 32 位，不随管理员密码轮换 |
 | `PREVIOUS_ENCRYPTION_KEY` | 轮换期可选 | 上一把长期密钥；迁移成功后移除 |
 | `AGENT_TOKEN` | 仅旧部署兼容 | 旧版全局及派生 scoped Token；新部署不要配置 |
@@ -90,10 +93,21 @@
 
 ```bash
 npx wrangler secret put ADMIN_PASSWORD
+npx wrangler secret put ADMIN_PASSWORD_PEPPER
 npx wrangler secret put TOTP_ENCRYPTION_KEY
 npx wrangler secret put INTERNAL_CRON_SECRET
 npx wrangler secret list
 ```
+
+## 管理员凭据策略与迁移
+
+- **统一密码策略**：后台修改账号、`reset-admin` 重置脚本、环境 `ADMIN_PASSWORD`（以及旧部署的 `ADMIN_TOKEN` 回退）共用同一套规则：12–256 位，必须同时包含大写字母、小写字母、数字和非字母数字符号，且不能与账号相同（不区分大小写）。后台与 CLI 的报错文案来自同一个策略模块。
+- **凭据版本**：D1 的 `admin_credentials_v1` 记录继续使用该键名。版本 1 是旧的纯 PBKDF2-SHA256 记录；版本 2 记录包含 `version: 2`、`prehash: "hmac-sha256"`、`pepper_id` 与 PBKDF2 迭代次数。免费档默认值仍为 50,000 次 PBKDF2（实测约 5–8ms），但先做带 Worker Secret pepper 的 HMAC-SHA256 预哈希，因此单独泄露 D1 记录无法离线直接爆破，强度明显高于旧的纯 PBKDF2-50k。付费档可设置 `ADMIN_PASSWORD_PROFILE=paid` 或 `hardened` 提高到 600,000 次 PBKDF2（仍带 pepper 预哈希）。
+- **旧记录兼容**：版本 1 记录在没有任何 pepper 时仍可正常登录，不会被批量锁死。配置 `ADMIN_PASSWORD_PEPPER` 后，版本 1 记录在下次成功登录时自动升级为版本 2（当前 pepper + 当前档位迭代次数）；旧策略下创建的弱密码版本 1 记录也允许登录并升级哈希，但密码本身只会在管理员主动改密时被新策略替换，建议登录升级后立即修改弱密码。迭代次数只升不降。
+- **缺少或轮换 pepper**：创建/更新 DB 凭据和运行 `reset-admin` 必须提供至少 32 位 `ADMIN_PASSWORD_PEPPER`，缺失或过短会直接报配置错误；`ADMIN_PASSWORD_PEPPER` 也不能与 `ADMIN_PASSWORD` 相同。若现有版本 2 记录匹配不到当前或 `PREVIOUS_ADMIN_PASSWORD_PEPPER`，密码登录返回带修复指引的 503 配置错误，不会悄悄回退到环境密码。恢复原 pepper、配置上一把 pepper，或使用 `reset-admin` 写入新凭据即可恢复访问。
+- **轮换步骤**：先把新的随机值写入 `ADMIN_PASSWORD_PEPPER`，把旧值写入 `PREVIOUS_ADMIN_PASSWORD_PEPPER`；管理员登录一次完成记录改写；确认不再需要旧值后删除 `PREVIOUS_ADMIN_PASSWORD_PEPPER`。
+- **本地重置**：在 `worker/` 目录执行 `ADMIN_PASSWORD_PEPPER='<与 Worker 相同>' NIE_SLA_ADMIN_PASSWORD='<符合策略的新密码>' node scripts/reset-admin.mjs`。脚本与 Worker 共用策略模块并生成版本 2 记录；SQL 中不包含明文密码或原始 pepper，只包含随机盐、哈希与 `pepper_id`。可用 `ADMIN_PASSWORD_PROFILE=paid` 或 `ADMIN_PASSWORD_ITERATIONS=600000` 指定档位。
+- **备份恢复**：敏感备份包含 `admin_credentials_v1` 原始 JSON。恢复到另一部署后，目标 Worker 必须配置相同的 `ADMIN_PASSWORD_PEPPER`（或把它放入 `PREVIOUS_ADMIN_PASSWORD_PEPPER` 完成一次登录轮换），否则需恢复原 pepper 或执行 `reset-admin`。
 
 `NQ_IMGBED_*` 只在设置 `NQ_PUBLIC_BROKER_ENABLED=true` 的官方 Worker 生效。普通部署的 NQ 图片链路固定在代码中，不能通过变量、图床地址或 Token 覆盖，也看不到共享 Token。普通部署默认关闭外部 Broker 上传，报告仅以文本保存和展示；只有显式设置 `NQ_EXTERNAL_BROKER_ENABLED=true`（或 `1`）时，才会把有界的 `network`/`route` 文本按公开页面同等级别清理控制序列并脱敏 IP 后提交到该固定公益 Broker，且不携带任何 Token。`NQ_PUBLIC_BROKER_ENABLED` 只控制公益接收端点是否开放，不控制非官方实例是否上传。
 

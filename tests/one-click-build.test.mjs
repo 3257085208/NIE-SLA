@@ -99,19 +99,21 @@ assert.match(packageJson.cloudflare?.label || '', /\p{Script=Han}/u);
 assert.deepEqual(Object.keys(wrangler.vars || {}).filter(name => name !== 'INTERNAL_CRON_SECRET'), []);
 assert.deepEqual(
   Object.keys(describedBindings).sort(),
-  ['ADMIN_PASSWORD', 'ADMIN_PATH', 'ADMIN_USERNAME', 'ARCHIVE', 'ASSETS', 'DB', 'PROBE_HISTORY', 'REGION_PROXY', 'STATUS_STREAM', 'TELEMETRY_BUFFER', 'TOTP_ENCRYPTION_KEY'].sort(),
+  ['ADMIN_PASSWORD', 'ADMIN_PASSWORD_PEPPER', 'ADMIN_PATH', 'ADMIN_USERNAME', 'ARCHIVE', 'ASSETS', 'DB', 'PROBE_HISTORY', 'REGION_PROXY', 'STATUS_STREAM', 'TELEMETRY_BUFFER', 'TOTP_ENCRYPTION_KEY'].sort(),
 );
 for (const name of Object.keys(describedBindings)) assert.match(describedBindings[name]?.description || '', /\p{Script=Han}/u);
 assert.equal('AGENT_TOKEN' in describedBindings, false);
 assert.match(describedBindings.TOTP_ENCRYPTION_KEY.description, /长期|32/);
+assert.match(describedBindings.ADMIN_PASSWORD_PEPPER.description, /32|PEPPER/);
 
 const pnpmWorkspace = await readFile(path.join(root, 'pnpm-workspace.yaml'), 'utf8');
 assert.match(pnpmWorkspace, /^packages:\s*\n\s+-\s+["']?\.["']?\s*$/m);
 const secretExample = await readFile(path.join(root, '.dev.vars.example'), 'utf8');
-for (const name of ['ADMIN_USERNAME', 'ADMIN_PASSWORD', 'ADMIN_PATH', 'TOTP_ENCRYPTION_KEY', 'INTERNAL_CRON_SECRET']) {
+for (const name of ['ADMIN_USERNAME', 'ADMIN_PASSWORD', 'ADMIN_PASSWORD_PEPPER', 'ADMIN_PATH', 'TOTP_ENCRYPTION_KEY', 'INTERNAL_CRON_SECRET']) {
   assert.match(secretExample, new RegExp(`^${name}=\\s*(?:#.*)?$`, 'm'));
 }
 assert.doesNotMatch(secretExample, /^AGENT_TOKEN=/m);
 assert.match(secretExample, /^# PREVIOUS_ENCRYPTION_KEY=/m);
+assert.match(secretExample, /^# PREVIOUS_ADMIN_PASSWORD_PEPPER=/m);
 
 console.log(`one-click build passed (${verified} verified release assets, ${version})`);

@@ -20,11 +20,12 @@
 | 变量 | 要求 |
 | --- | --- |
 | `ADMIN_USERNAME` | 3-64 位允许字符 |
-| `ADMIN_PASSWORD` | 至少 12 位，包含大小写字母、数字和特殊符号 |
+| `ADMIN_PASSWORD` | 至少 12 位，包含大小写字母、数字和特殊符号，且不能与账号相同；环境回退密码按同一策略校验 |
+| `ADMIN_PASSWORD_PEPPER` | 至少 32 位独立随机 Secret，用于管理员凭据的密钥化预哈希；修改/重置管理员密码或运行 reset-admin 时必须与 Worker 使用同一值 |
 | `ADMIN_PATH` | 3-64 位字母、数字、连字符或下划线，可带前导斜杠 |
 | `TOTP_ENCRYPTION_KEY` | 至少 32 位独立随机值，长期不变 |
 
-Agent Token 由后台按节点自动生成，不需要配置全局 `AGENT_TOKEN`。TOTP 默认关闭。长期密钥用于 TOTP、可恢复的每节点 Token 与通知凭据，不要与管理员密码复用。
+免费版默认使用 `ADMIN_PASSWORD_PEPPER` 预哈希 + 50,000 次 PBKDF2 以适配 10ms CPU 预算；付费部署可在确认 CPU 余量后设置 `ADMIN_PASSWORD_PROFILE=paid`（600,000 次 PBKDF2）。Agent Token 由后台按节点自动生成，不需要配置全局 `AGENT_TOKEN`。TOTP 默认关闭。长期密钥用于 TOTP、可恢复的每节点 Token 与通知凭据，不要与管理员密码或 pepper 复用。详细迁移、旧哈希升级与 pepper 轮换说明见[配置参考](07-configuration.md#管理员凭据策略与迁移)。
 
 ## 自定义域名
 

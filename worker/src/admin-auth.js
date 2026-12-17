@@ -1,10 +1,23 @@
-import { ApiError, constantTimeEqual, safeJson } from './auth.js';
-import { nowSec, sha256Hex, bytesToBase64, base64ToBytes } from './utils.js';
+import { ApiError, safeJson } from './auth.js';
+import { nowSec, sha256Hex } from './utils.js';
 import { checkTOTP, createAdminSession, revokeAdminSession, revokeAllAdminSessions, verifyActiveTOTPDetailed } from './totp.js';
 import { revokeUsageSummaryAccess } from './admin/usage-summary-access.js';
 import { getAdminPath } from './admin-path.js';
 import { clearRateLimitD1, rateLimitD1, rateLimitStatusD1 } from './ratelimit.js';
 import { requireTurnstile, turnstileTokenFromBody, turnstileTokenFromUrl } from './turnstile.js';
+import {
+  CredentialPolicyError,
+  MIN_PASSWORD_LENGTH,
+  assertNewAdminCredentials,
+  constantTimeEqual,
+  createAdminCredentialRecord as createPolicyAdminCredentialRecord,
+  createCredentialRecord,
+  isValidCredentialRecord,
+  normalizeUsername,
+  planCredentialUpgrade,
+  resolveEnvAdminCredential,
+  verifyCredentialPassword,
+} from './credential-policy.js';
 
 const OAUTH_STATES_KEY = 'github_oauth_states';
 const OAUTH_TICKETS_KEY = 'github_oauth_tickets';
@@ -14,23 +27,10 @@ const OAUTH_STATE_TTL_SEC = 600;
 const OAUTH_TICKET_TTL_SEC = 300;
 const MAX_PENDING_OAUTH = 10;
 const ADMIN_CREDENTIALS_KEY = 'admin_credentials_v1';
-const PASSWORD_ALGORITHM = 'pbkdf2-sha256';
 const PASSWORD_FAILURE_LIMIT = 10;
 const PASSWORD_FAILURE_WINDOW_SEC = 15 * 60;
 const TOTP_TICKET_FAILURE_LIMIT = 5;
 const TOTP_TICKET_FAILURE_WINDOW_SEC = 300;
-
-
-// Free Workers plans get ~10 ms of CPU per request, so the default stays at
-// 50k PBKDF2 rounds (~7.5 ms locally). Paid deployments may raise the target
-// through ADMIN_PASSWORD_ITERATIONS (50k-1M); stored hashes are upgraded
-// transparently on the next successful password login.
-const PASSWORD_ITERATIONS_DEFAULT = 50_000;
-const PASSWORD_ITERATIONS_MIN = 50_000;
-const PASSWORD_ITERATIONS_MAX = 1_000_000;
-const MIN_PASSWORD_LENGTH = 12;
-const MAX_PASSWORD_LENGTH = 256;
-const PASSWORD_POLICY_MESSAGE = '密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号';
 
 export async function adminAuthConfig(env) {
   const credentials = await resolveAdminCredentials(env);
@@ -135,7 +135,11 @@ export async function updateAdminAccount(request, env) {
   if (hasUsernameChangeIntent && !changeUsername && username !== current.username) {
     throw new ApiError(400, '账号变更状态不一致，请刷新页面后重试');
   }
-  validateNewCredentials(username, password, confirmPassword);
+  try {
+    assertNewAdminCredentials(username, password, confirmPassword);
+  } catch (error) {
+    throw toApiError(error);
+  }
 
   const totp = await checkTOTP(env);
   if (totp.totp_enabled) {
@@ -177,6 +181,9 @@ export async function updateAdminAccount(request, env) {
     || stored.source !== 'db'
     || stored.username !== username
     || stored.algorithm !== record.algorithm
+    || Number(stored.version) !== Number(record.version)
+    || stored.prehash !== record.prehash
+    || stored.pepper_id !== record.pepper_id
     || Number(stored.iterations) !== record.iterations
     || !constantTimeEqual(stored.salt, record.salt)
     || !constantTimeEqual(stored.password_hash, record.password_hash)) {
@@ -203,20 +210,11 @@ export async function updateAdminAccount(request, env) {
 }
 
 export async function createAdminCredentialRecord(username, password, options = {}) {
-  const normalizedUsername = normalizeUsername(username);
-  validateNewCredentials(normalizedUsername, String(password || ''), String(password || ''));
-  const iterations = passwordIterations(options);
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const passwordHash = await derivePasswordHash(password, salt, iterations);
-  return {
-    version: 1,
-    username: normalizedUsername,
-    algorithm: PASSWORD_ALGORITHM,
-    iterations,
-    salt: bytesToBase64(salt),
-    password_hash: bytesToBase64(passwordHash),
-    updated_at: nowSec(),
-  };
+  try {
+    return await createPolicyAdminCredentialRecord(username, password, options);
+  } catch (error) {
+    throw toApiError(error);
+  }
 }
 
 export async function startGitHubOAuth(request, env) {
@@ -368,14 +366,6 @@ function loginResult(session, totpEnabled, provider, subject) {
   };
 }
 
-function envAdminUsername(env) {
-  return String(env.ADMIN_USERNAME || 'admin').trim() || 'admin';
-}
-
-function envAdminPassword(env) {
-  return String(env.ADMIN_PASSWORD || env.ADMIN_TOKEN || '');
-}
-
 // Used by high-risk operations (sensitive backup restore, replace-mode wipe)
 // to re-authenticate the current administrator even though the session is valid.
 export async function verifyCurrentAdminPassword(env, password) {
@@ -390,39 +380,45 @@ async function resolveAdminCredentials(env) {
     if (row?.value) {
       try {
         const record = JSON.parse(row.value);
-        if (validCredentialRecord(record)) return { ...record, source: 'db', _storedRaw: String(row.value) };
+        if (isValidCredentialRecord(record)) {
+          const credentials = { ...record, source: 'db', _storedRaw: String(row.value) };
+          Object.defineProperty(credentials, '_env', { value: env, enumerable: false });
+          return credentials;
+        }
       } catch (_) {}
     }
   }
-  const password = envAdminPassword(env);
-  return password ? { username: envAdminUsername(env), password, source: 'env' } : null;
+  let credential;
+  try {
+    credential = resolveEnvAdminCredential(env);
+  } catch (error) {
+    throw toApiError(error);
+  }
+  if (!credential) return null;
+  const credentials = { ...credential };
+  Object.defineProperty(credentials, '_env', { value: env, enumerable: false });
+  return credentials;
 }
 
 async function verifyPassword(password, credentials) {
   const candidate = String(password || '');
   if (credentials?.source === 'db') {
     try {
-      const salt = base64ToBytes(credentials.salt);
-      const expected = base64ToBytes(credentials.password_hash);
-      const actual = await derivePasswordHash(candidate, salt, Number(credentials.iterations));
-      return constantTimeEqual(bytesToBase64(actual), bytesToBase64(expected));
-    } catch (_) {
+      return await verifyCredentialPassword(candidate, credentials, credentials._env || {});
+    } catch (error) {
+      if (error instanceof CredentialPolicyError) throw toApiError(error);
       return false;
     }
   }
   return Boolean(credentials?.password) && constantTimeEqual(candidate, credentials.password);
 }
 
-function passwordIterations(options = {}) {
-  const requested = Math.floor(Number(options?.iterations ?? options?.env?.ADMIN_PASSWORD_ITERATIONS ?? 0));
-  if (Number.isFinite(requested) && requested >= PASSWORD_ITERATIONS_MIN && requested <= PASSWORD_ITERATIONS_MAX) {
-    return requested;
-  }
-  return PASSWORD_ITERATIONS_DEFAULT;
+function toApiError(error) {
+  return error instanceof CredentialPolicyError ? new ApiError(error.status || 400, error.message) : error;
 }
 
-// Best-effort upgrade of an older hash after the operator raised
-// ADMIN_PASSWORD_ITERATIONS. A failure must never block a valid login.
+// Best-effort upgrade of an older record to the current keyed KDF, pepper and
+// iteration profile. A failure must never block a valid login.
 async function upgradePasswordHashIfNeeded(env, credentials, password) {
   if (!env?.DB || credentials?.source !== 'db') return true;
   // Revalidate the exact row after the (potentially slow) password/TOTP checks.
@@ -437,11 +433,24 @@ async function upgradePasswordHashIfNeeded(env, credentials, password) {
     return true;
   }
   if (currentRaw !== credentials._storedRaw) return false;
-  const stored = Math.floor(Number(credentials.iterations || 0));
-  const target = passwordIterations({ env });
-  if (!Number.isFinite(stored) || stored <= 0 || stored >= target) return true;
+  let plan;
   try {
-    const record = await createAdminCredentialRecord(credentials.username, password, { env });
+    plan = await planCredentialUpgrade(credentials, env);
+  } catch (error) {
+    console.error('admin password hash upgrade plan failed:', String(error?.message || error));
+    return true;
+  }
+  if (!plan.needed) return true;
+  try {
+    // Use the internal record builder: a legacy record may carry a password
+    // created under the old policy, and its hash still needs transparent
+    // strengthening without forcing an immediate password reset.
+    const record = await createCredentialRecord(credentials.username, password, {
+      env,
+      iterations: plan.iterations,
+      pepper: plan.pepper || '',
+      requirePepper: false,
+    });
     const upgradedRaw = JSON.stringify(record);
     const updated = await env.DB.prepare('UPDATE app_meta SET value = ?, updated_at = ? WHERE key = ? AND value = ?')
       .bind(upgradedRaw, nowSec(), ADMIN_CREDENTIALS_KEY, credentials._storedRaw).run();
@@ -452,50 +461,6 @@ async function upgradePasswordHashIfNeeded(env, credentials, password) {
     console.error('admin password hash upgrade failed:', String(error?.message || error));
     return true;
   }
-}
-
-async function derivePasswordHash(password, salt, iterations) {
-  const key = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(String(password || '')),
-    'PBKDF2',
-    false,
-    ['deriveBits'],
-  );
-  return new Uint8Array(await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', hash: 'SHA-256', salt, iterations },
-    key,
-    256,
-  ));
-}
-
-function validCredentialRecord(record) {
-  return record
-    && record.version === 1
-    && record.algorithm === PASSWORD_ALGORITHM
-    && normalizeUsername(record.username) === record.username
-    && Number.isInteger(record.iterations)
-    && record.iterations >= PASSWORD_ITERATIONS_MIN
-    && record.iterations <= PASSWORD_ITERATIONS_MAX
-    && /^[A-Za-z0-9+/]{20,}={0,2}$/.test(String(record.salt || ''))
-    && /^[A-Za-z0-9+/]{40,}={0,2}$/.test(String(record.password_hash || ''));
-}
-
-function validateNewCredentials(username, password, confirmation) {
-  if (!username) throw new ApiError(400, '账号需为 3-64 位字母、数字或 . _ @ -');
-  if (password.length < MIN_PASSWORD_LENGTH
-    || password.length > MAX_PASSWORD_LENGTH
-    || !/[a-z]/.test(password)
-    || !/[A-Z]/.test(password)
-    || !/[0-9]/.test(password)
-    || !/[^A-Za-z0-9]/.test(password)) throw new ApiError(400, PASSWORD_POLICY_MESSAGE);
-  if (password !== confirmation) throw new ApiError(400, '两次输入的新密码不一致');
-  if (constantTimeEqual(username.toLowerCase(), password.toLowerCase())) throw new ApiError(400, '密码不能与账号相同');
-}
-
-function normalizeUsername(value) {
-  const username = String(value || '').trim();
-  return /^[A-Za-z0-9._@-]{3,64}$/.test(username) ? username : '';
 }
 
 function githubEnabled(env) {

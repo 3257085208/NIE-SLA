@@ -2,6 +2,14 @@
 
 The admin UI uses a username/password login with short-lived sessions, optional GitHub OAuth, and optional TOTP. The admin path is configurable; the old path returns 404 after a change. The path is not authentication.
 
+## Administrator credential policy
+
+- New passwords must be 12-256 characters with uppercase, lowercase, digit, and non-alphanumeric symbol classes, and must not equal the username (case-insensitive). The account API, `reset-admin`, and environment `ADMIN_PASSWORD` (legacy `ADMIN_TOKEN` fallback) share one policy and message set; a weak environment password makes password login and credential resolution fail with an actionable 503 configuration error rather than authenticating.
+- Environment-password login does not depend on the pepper. Once a DB credential is written by the account API or `reset-admin`, it is a version 2 record: the password is pre-hashed with HMAC-SHA256 using the Worker Secret `ADMIN_PASSWORD_PEPPER` (at least 32 random characters), then PBKDF2. The free default is 50,000 PBKDF2 rounds (inside the 10 ms CPU budget); paid deployments can set `ADMIN_PASSWORD_PROFILE=paid` for 600,000 rounds. Password changes and local resets must use the same pepper as the Worker, otherwise they fail with a clear configuration error.
+- Legacy version 1 records (plain PBKDF2) keep logging in and upgrade automatically to version 2 on the first successful login after a pepper is configured. Legacy weak passwords created under the old policy may also log in and get their hash upgraded, but should be changed in the admin UI immediately afterwards. Iteration counts are never lowered.
+- Pepper rotation: keep the old value in `PREVIOUS_ADMIN_PASSWORD_PEPPER` while setting the new `ADMIN_PASSWORD_PEPPER`; one successful admin login rewrites the record to the new pepper, after which the old value can be removed. If a version 2 record matches neither pepper, login returns an actionable 503 configuration error (never a silent fallback to environment credentials); restore the original pepper or reset with `reset-admin`.
+- Local reset (from `worker/`): `ADMIN_PASSWORD_PEPPER='<same as Worker>' NIE_SLA_ADMIN_PASSWORD='<new password>' node scripts/reset-admin.mjs`. The CLI shares the policy module with the Worker, writes a version 2 record and revokes admin sessions; the SQL contains neither the plaintext password nor the raw pepper. Restoring a sensitive backup into another deployment requires the same pepper, or the old one configured as the previous pepper.
+
 ## Probes
 
 TCP/VPS targets support name, group, ordering, provider, machine type, price, currency, billing cycle, expiry, an independent traffic reset day, quota, accounting mode, tags, alert thresholds, and a public address toggle. Name is the only required field.

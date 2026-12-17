@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { createAdminCredentialRecord } from '../src/admin-auth.js';
+import { createAdminCredentialRecord } from '../src/credential-policy.js';
 
 const args = new Set(process.argv.slice(2));
 const local = args.has('--local');
@@ -18,14 +18,31 @@ const username = String(
   || await ask('新管理员账号 [admin]: ')
   || 'admin',
 ).trim();
-const password = process.env.NIE_SLA_ADMIN_PASSWORD || process.env.NSTATUS_ADMIN_PASSWORD || await askHidden('新管理员密码: ');
-const confirmation = process.env.NIE_SLA_ADMIN_PASSWORD || process.env.NSTATUS_ADMIN_PASSWORD || await askHidden('再次输入新密码: ');
+const envPassword = process.env.NIE_SLA_ADMIN_PASSWORD || process.env.NSTATUS_ADMIN_PASSWORD || '';
+const password = envPassword || await askHidden('新管理员密码: ');
+const confirmation = envPassword || await askHidden('再次输入新密码: ');
 
 if (password !== confirmation) fail('两次输入的密码不一致');
 
+let pepper = String(
+  process.env.ADMIN_PASSWORD_PEPPER
+  || process.env.NIE_SLA_ADMIN_PASSWORD_PEPPER
+  || process.env.NSTATUS_ADMIN_PASSWORD_PEPPER
+  || '',
+).trim();
+if (!pepper && process.stdin.isTTY && process.stdin.setRawMode) {
+  pepper = String(await askHidden('管理员凭据 pepper（与 Worker Secret ADMIN_PASSWORD_PEPPER 相同，至少 32 位）: ')).trim();
+}
+
 let record;
 try {
-  record = await createAdminCredentialRecord(username, password);
+  record = await createAdminCredentialRecord(username, password, {
+    env: {
+      ADMIN_PASSWORD_PEPPER: pepper,
+      ADMIN_PASSWORD_ITERATIONS: process.env.ADMIN_PASSWORD_ITERATIONS,
+      ADMIN_PASSWORD_PROFILE: process.env.ADMIN_PASSWORD_PROFILE,
+    },
+  });
 } catch (error) {
   fail(error?.message || error);
 }

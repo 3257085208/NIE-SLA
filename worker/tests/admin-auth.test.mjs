@@ -2,6 +2,19 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { adminAuthConfig, completeGitHubOAuth, createAdminCredentialRecord, finishGitHubOAuth, getAdminAccount, passwordLogin, startGitHubOAuth, updateAdminAccount } from '../src/admin-auth.js';
 import { checkTOTP, createAdminSession, disableTOTP, migrateTOTPEncryption, setupTOTP, validateAdminSession, verifyActiveTOTP, verifyActiveTOTPDetailed, verifyTOTP } from '../src/totp.js';
+import {
+  PASSWORD_ITERATIONS_FREE,
+  PASSWORD_ITERATIONS_PAID,
+  createCredentialRecord,
+  pepperId,
+  resolvePasswordIterations,
+  verifyCredentialPassword,
+} from '../src/credential-policy.js';
+
+const ENV_PASSWORD = 'Correct-Horse1!Battery';
+const TEST_PEPPER = 'test-admin-pepper-0123456789abcdef0123456789';
+const ROTATED_PEPPER = 'rotated-admin-pepper-9876543210fedcba9876543210';
+const WRONG_PEPPER = 'wrong-admin-pepper-1111111111111111111111111111';
 
 function memoryDb() {
   const meta = new Map();
@@ -132,12 +145,12 @@ async function encryptLegacySecret(secret, material) {
 }
 
 {
-  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD, ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
   assert.deepEqual(await checkTOTP(env), { ok: true, totp_enabled: false });
   assert.deepEqual(await adminAuthConfig(env), { ok: true, password_enabled: true, github_enabled: false });
   const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'correct horse battery staple',
+    password: ENV_PASSWORD,
   }), env);
   assert.equal(login.session_valid, true);
   assert.equal(login.provider, 'password');
@@ -158,7 +171,7 @@ async function encryptLegacySecret(secret, material) {
 
 {
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD };
   for (let attempt = 0; attempt < 10; attempt++) {
     const username = attempt % 2 ? 'OWNER' : 'owner';
     await assert.rejects(
@@ -174,7 +187,7 @@ async function encryptLegacySecret(secret, material) {
   // and the successful login clears the stored failures.
   const recovered = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'correct horse battery staple',
+    password: ENV_PASSWORD,
   }), env);
   assert.equal(recovered.session_valid, true);
   assert.equal(db.rateLimits.length, 0, 'a successful login clears the failure window');
@@ -193,7 +206,7 @@ async function encryptLegacySecret(secret, material) {
 
 {
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD };
   await assert.rejects(
     passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'wrong' }), env),
     /账号或密码错误/,
@@ -201,14 +214,14 @@ async function encryptLegacySecret(secret, material) {
   assert.equal(db.rateLimits.length, 1);
   const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'correct horse battery staple',
+    password: ENV_PASSWORD,
   }), env);
   assert.equal(login.session_valid, true);
   assert.equal(db.rateLimits.length, 0, 'a completed password login must clear account failures');
 }
 
 {
-  const env = { DB: memoryDb(), ADMIN_PASSWORD: 'password' };
+  const env = { DB: memoryDb(), ADMIN_PASSWORD: ENV_PASSWORD };
   await assert.rejects(
     startGitHubOAuth(new Request('https://status.example/api/auth/github/start'), env),
     error => error?.status === 404,
@@ -256,16 +269,16 @@ async function encryptLegacySecret(secret, material) {
 }
 
 {
-  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD, ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
   const oldLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
-    password: 'correct horse battery staple',
+    password: ENV_PASSWORD,
   }), env);
   const changed = await updateAdminAccount(jsonRequest('https://status.example/api/auth/account', {
     username: 'new.owner',
     current_username: 'owner',
     change_username: true,
-    current_password: 'correct horse battery staple',
+    current_password: ENV_PASSWORD,
     new_password: 'A-much-stronger-replacement1',
     confirm_password: 'A-much-stronger-replacement1',
   }), env);
@@ -280,7 +293,7 @@ async function encryptLegacySecret(secret, material) {
   await assert.rejects(
     passwordLogin(jsonRequest('https://status.example/api/auth/login', {
       username: 'owner',
-      password: 'correct horse battery staple',
+      password: ENV_PASSWORD,
     }), env),
     /账号或密码错误/,
   );
@@ -290,9 +303,13 @@ async function encryptLegacySecret(secret, material) {
   }), env);
   assert.equal(newLogin.session_valid, true);
   const stored = JSON.parse(env.DB.meta.get('admin_credentials_v1'));
+  assert.equal(stored.version, 2);
   assert.equal(stored.algorithm, 'pbkdf2-sha256');
-  assert.equal(stored.iterations, 50_000, 'password hashing must fit the free Worker CPU budget');
-  assert.ok(stored.password_hash && !JSON.stringify(stored).includes('replacement password'));
+  assert.equal(stored.prehash, 'hmac-sha256');
+  assert.equal(stored.pepper_id, await pepperId(TEST_PEPPER));
+  assert.equal(stored.iterations, 50_000, 'the free profile must keep PBKDF2 cost inside the free Worker CPU budget');
+  assert.ok(stored.password_hash && !JSON.stringify(stored).includes('A-much-stronger-replacement1'));
+  assert.equal(JSON.stringify(stored).includes(TEST_PEPPER), false, 'the record must store only a non-secret pepper id');
   await assert.rejects(
     updateAdminAccount(jsonRequest('https://status.example/api/auth/account', {
       username: 'new.owner',
@@ -316,7 +333,7 @@ async function encryptLegacySecret(secret, material) {
 }
 
 {
-  const env = { DB: memoryDb(), ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'Admin-current1!' };
+  const env = { DB: memoryDb(), ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'Admin-current1!', ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
   const passwordOnly = await updateAdminAccount(jsonRequest('https://status.example/api/auth/account', {
     username: 'admin',
     current_username: 'admin',
@@ -358,29 +375,138 @@ async function encryptLegacySecret(secret, material) {
 }
 
 {
-  const accepted = await createAdminCredentialRecord('owner', 'Abcdef1234!x');
+  const pepperEnv = { ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
+  const accepted = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { env: pepperEnv });
   assert.equal(accepted.username, 'owner');
+  assert.equal(accepted.version, 2);
   for (const password of ['Abcd1!xy', 'abcdef1!x', 'ABCDEF1!X', 'Abcdefg!x', 'Abcdef12x']) {
     await assert.rejects(
-      createAdminCredentialRecord('owner', password),
+      createAdminCredentialRecord('owner', password, { env: pepperEnv }),
       /密码至少 12 位，且必须包含大写字母、小写字母、数字和特殊符号/,
     );
   }
+  await assert.rejects(
+    createAdminCredentialRecord('owner', 'Abcdef1234!x'),
+    error => error?.status === 503 && /ADMIN_PASSWORD_PEPPER/.test(error.message),
+    'creating a new DB credential without a configured pepper must fail closed',
+  );
+  await assert.rejects(
+    createAdminCredentialRecord('owner', 'Abcdef1234!x', { env: { ADMIN_PASSWORD_PEPPER: 'too-short-pepper' } }),
+    error => error?.status === 503 && /ADMIN_PASSWORD_PEPPER/.test(error.message),
+    'a short pepper must not be accepted for new credentials',
+  );
+  await assert.rejects(
+    createAdminCredentialRecord('owner', 'Abcdef1234!x', {
+      env: {
+        ADMIN_USERNAME: 'owner',
+        ADMIN_PASSWORD: 'Abcdef1234!Valid-Password-Long-Enough',
+        ADMIN_PASSWORD_PEPPER: 'Abcdef1234!Valid-Password-Long-Enough',
+      },
+    }),
+    error => error?.status === 503 && /不能与 ADMIN_PASSWORD 相同/.test(error.message),
+    'the pepper must be independent from the administrator password',
+  );
 }
 
 {
-  const env = { DB: memoryDb(), ADMIN_TOKEN: 'legacy-password' };
-  const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+  // Environment passwords are active credentials: weak/short values fail
+  // closed with an actionable configuration error instead of authenticating.
+  const weakEnv = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'W3ak!short' };
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'owner',
+      password: 'W3ak!short',
+    }), weakEnv),
+    error => error?.status === 503
+      && /ADMIN_PASSWORD/.test(error.message)
+      && /密码策略/.test(error.message)
+      && /12 位/.test(error.message)
+      && !error.message.includes('W3ak!short'),
+  );
+  await assert.rejects(adminAuthConfig(weakEnv), error => error?.status === 503 && /ADMIN_PASSWORD/.test(error.message));
+  await assert.rejects(getAdminAccount(weakEnv), error => error?.status === 503 && /ADMIN_PASSWORD/.test(error.message));
+  await assert.rejects(
+    updateAdminAccount(jsonRequest('https://status.example/api/auth/account', {
+      username: 'owner',
+      current_password: 'W3ak!short',
+      new_password: 'Abcdef1234!x',
+      confirm_password: 'Abcdef1234!x',
+    }), weakEnv),
+    error => error?.status === 503 && /ADMIN_PASSWORD/.test(error.message),
+  );
+
+  // Legacy ADMIN_TOKEN is treated as a password fallback and follows the same policy.
+  const weakTokenEnv = { DB: memoryDb(), ADMIN_TOKEN: 'legacy-password' };
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'admin',
+      password: 'legacy-password',
+    }), weakTokenEnv),
+    error => error?.status === 503 && /ADMIN_TOKEN/.test(error.message) && /密码策略/.test(error.message),
+  );
+  const tokenEnv = { DB: memoryDb(), ADMIN_TOKEN: 'Legacy-Token1!Password' };
+  const tokenLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'admin',
-    password: 'legacy-password',
-  }), env);
-  assert.equal(login.session_valid, true);
+    password: 'Legacy-Token1!Password',
+  }), tokenEnv);
+  assert.equal(tokenLogin.session_valid, true, 'a compliant legacy ADMIN_TOKEN remains usable as a password');
+
+  // A password equal to the account name fails the shared username rule for env credentials too.
+  const sameEnv = { DB: memoryDb(), ADMIN_USERNAME: 'Admin.Pass12', ADMIN_PASSWORD: 'Admin.Pass12' };
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'Admin.Pass12',
+      password: 'Admin.Pass12',
+    }), sameEnv),
+    error => error?.status === 503 && /不能与账号相同/.test(error.message),
+  );
+
+  // ADMIN_PASSWORD takes precedence over a stale legacy ADMIN_TOKEN.
+  const precedenceEnv = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD, ADMIN_TOKEN: 'legacy-password' };
+  const precedenceLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'owner',
+    password: ENV_PASSWORD,
+  }), precedenceEnv);
+  assert.equal(precedenceLogin.session_valid, true);
+}
+
+{
+  // Unset ADMIN_USERNAME keeps the legacy constant "admin"; an invalid
+  // configured username fails closed with a configuration error.
+  const defaultEnv = { DB: memoryDb(), ADMIN_PASSWORD: ENV_PASSWORD };
+  const defaultLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'admin',
+    password: ENV_PASSWORD,
+  }), defaultEnv);
+  assert.equal(defaultLogin.session_valid, true);
+  assert.equal(defaultLogin.subject, 'admin');
+  assert.equal((await getAdminAccount(defaultEnv)).username, 'admin');
+
+  const invalidNameEnv = { DB: memoryDb(), ADMIN_USERNAME: 'x!', ADMIN_PASSWORD: ENV_PASSWORD };
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'x!',
+      password: ENV_PASSWORD,
+    }), invalidNameEnv),
+    error => error?.status === 503 && /ADMIN_USERNAME/.test(error.message),
+  );
+  await assert.rejects(adminAuthConfig(invalidNameEnv), error => error?.status === 503 && /ADMIN_USERNAME/.test(error.message));
+
+  // Username matching stays exact/case-sensitive with constant-time comparison.
+  const caseEnv = { DB: memoryDb(), ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: ENV_PASSWORD };
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'ADMIN',
+      password: ENV_PASSWORD,
+    }), caseEnv),
+    error => error?.status === 401,
+  );
 }
 
 {
   const env = {
     DB: memoryDb(),
-    ADMIN_PASSWORD: 'password',
+    ADMIN_PASSWORD: ENV_PASSWORD,
     GITHUB_OAUTH_CLIENT_ID: 'client-id',
     GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
     GITHUB_OAUTH_ALLOWED_USERS: 'AllowedUser, second-user',
@@ -427,7 +553,7 @@ async function encryptLegacySecret(secret, material) {
 {
   const env = {
     DB: memoryDb(),
-    ADMIN_PASSWORD: 'password',
+    ADMIN_PASSWORD: ENV_PASSWORD,
     GITHUB_OAUTH_CLIENT_ID: 'client-id',
     GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
     GITHUB_OAUTH_ALLOWED_USERS: 'owner',
@@ -439,17 +565,30 @@ async function encryptLegacySecret(secret, material) {
 }
 
 {
-  // ADMIN_PASSWORD_ITERATIONS is an opt-in hardening knob: the default stays
-  // at the free-plan CPU budget, and a higher configured target upgrades the
-  // stored hash transparently on the next successful password login.
-  const custom = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 200_000 });
+  // The default free profile uses the keyed pre-hash at 50k PBKDF2; the paid
+  // profile selects 600k and explicit valid overrides win. Malformed or
+  // out-of-range overrides fall back to the selected profile.
+  const pep = { ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
+  assert.equal(resolvePasswordIterations({}), PASSWORD_ITERATIONS_FREE);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_PROFILE: 'free' }), PASSWORD_ITERATIONS_FREE);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_PROFILE: 'paid' }), PASSWORD_ITERATIONS_PAID);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_PROFILE: 'hardened' }), PASSWORD_ITERATIONS_PAID);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_PROFILE: 'paid', ADMIN_PASSWORD_ITERATIONS: '200000' }), 200_000);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_ITERATIONS: '1' }), PASSWORD_ITERATIONS_FREE);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_ITERATIONS: '1000001' }), PASSWORD_ITERATIONS_FREE);
+  assert.equal(resolvePasswordIterations({ ADMIN_PASSWORD_PROFILE: 'paid', ADMIN_PASSWORD_ITERATIONS: '1' }), PASSWORD_ITERATIONS_PAID);
+  assert.throws(
+    () => resolvePasswordIterations({ ADMIN_PASSWORD_PROFILE: 'unknown' }),
+    error => error?.status === 503 && /ADMIN_PASSWORD_PROFILE/.test(error.message),
+  );
+
+  const custom = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 200_000, env: pep });
+  assert.equal(custom.version, 2);
+  assert.equal(custom.prehash, 'hmac-sha256');
   assert.equal(custom.iterations, 200_000);
 
-  const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '200000' };
-  env.DB.meta.set('admin_credentials_v1', JSON.stringify({
-    ...custom,
-    iterations: 200_000,
-  }));
+  const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '200000', ...pep };
+  env.DB.meta.set('admin_credentials_v1', JSON.stringify(custom));
   const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
     password: 'Abcdef1234!x',
@@ -457,34 +596,168 @@ async function encryptLegacySecret(secret, material) {
   assert.equal(login.session_valid, true);
   assert.equal(JSON.parse(env.DB.meta.get('admin_credentials_v1')).iterations, 200_000);
 
-  // A legacy 50k record is upgraded on login when the operator opted in.
-  const legacy = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 50_000 });
-  const upgradeEnv = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000' };
+  // A legacy v1 50k record upgrades to v2 with the configured target iterations
+  // and the current pepper on the next successful login.
+  const legacy = await createCredentialRecord('owner', 'Abcdef1234!x', { iterations: 50_000, requirePepper: false });
+  assert.equal(legacy.version, 1);
+  const upgradeEnv = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000', ...pep };
   upgradeEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
   const upgraded = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
     password: 'Abcdef1234!x',
   }), upgradeEnv);
   assert.equal(upgraded.session_valid, true);
-  assert.equal(JSON.parse(upgradeEnv.DB.meta.get('admin_credentials_v1')).iterations, 300_000);
+  const upgradedRecord = JSON.parse(upgradeEnv.DB.meta.get('admin_credentials_v1'));
+  assert.equal(upgradedRecord.version, 2);
+  assert.equal(upgradedRecord.prehash, 'hmac-sha256');
+  assert.equal(upgradedRecord.iterations, 300_000);
+  assert.equal(upgradedRecord.pepper_id, await pepperId(TEST_PEPPER));
+  assert.equal(await verifyCredentialPassword('Abcdef1234!x', upgradedRecord, pep), true);
   const relogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
     username: 'owner',
     password: 'Abcdef1234!x',
   }), upgradeEnv);
   assert.equal(relogin.session_valid, true, 'upgraded hash must still verify');
 
-  // Out-of-range or malformed overrides fall back to the 50k default.
-  const fallback = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 1 });
-  assert.equal(fallback.iterations, 50_000);
+  // Out-of-range or malformed overrides fall back to the free default.
+  const fallback = await createAdminCredentialRecord('owner', 'Abcdef1234!x', { iterations: 1, env: pep });
+  assert.equal(fallback.iterations, PASSWORD_ITERATIONS_FREE);
+  assert.equal(fallback.version, 2);
+
+  // The paid/hardened profile produces 600k records and upgrades a legacy
+  // record to the paid target on login.
+  const paid = await createAdminCredentialRecord('owner', 'Abcdef1234!x', {
+    env: { ...pep, ADMIN_PASSWORD_PROFILE: 'hardened' },
+  });
+  assert.equal(paid.iterations, PASSWORD_ITERATIONS_PAID);
+  assert.equal(paid.version, 2);
+  const paidEnv = { DB: memoryDb(), ADMIN_PASSWORD_PROFILE: 'paid', ...pep };
+  paidEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
+  const paidLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'owner',
+    password: 'Abcdef1234!x',
+  }), paidEnv);
+  assert.equal(paidLogin.session_valid, true);
+  const paidRecord = JSON.parse(paidEnv.DB.meta.get('admin_credentials_v1'));
+  assert.equal(paidRecord.version, 2);
+  assert.equal(paidRecord.iterations, PASSWORD_ITERATIONS_PAID);
+}
+
+{
+  // A legacy v1 record whose password predates the policy may still log in
+  // (no mass lockout). Its hash is upgraded to v2 with pepper on successful
+  // login; the weak password itself is only replaced by an explicit change.
+  const weakLegacyPassword = 'legacy-password';
+  const legacy = await createCredentialRecord('admin', weakLegacyPassword, { iterations: 50_000, requirePepper: false });
+  assert.equal(legacy.version, 1);
+  const env = { DB: memoryDb(), ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
+  env.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
+  const login = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'admin',
+    password: weakLegacyPassword,
+  }), env);
+  assert.equal(login.session_valid, true);
+  const upgraded = JSON.parse(env.DB.meta.get('admin_credentials_v1'));
+  assert.equal(upgraded.version, 2);
+  assert.equal(upgraded.prehash, 'hmac-sha256');
+  assert.equal(upgraded.pepper_id, await pepperId(TEST_PEPPER));
+  assert.equal(await verifyCredentialPassword(weakLegacyPassword, upgraded, { ADMIN_PASSWORD_PEPPER: TEST_PEPPER }), true);
+  const relogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'admin',
+    password: weakLegacyPassword,
+  }), env);
+  assert.equal(relogin.session_valid, true, 'the upgraded legacy credential must keep working');
+  await assert.rejects(
+    updateAdminAccount(jsonRequest('https://status.example/api/auth/account', {
+      current_password: weakLegacyPassword,
+      username: 'admin',
+      new_password: 'weak-password1',
+      confirm_password: 'weak-password1',
+    }), env),
+    /密码至少 12 位/,
+    'an explicit password change must still meet the new policy',
+  );
+
+  // Without any pepper the legacy v1 record still logs in unchanged; it is
+  // upgraded to v2 on the first login after ADMIN_PASSWORD_PEPPER is configured.
+  const noPepperEnv = { DB: memoryDb() };
+  noPepperEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
+  const plainLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'admin',
+    password: weakLegacyPassword,
+  }), noPepperEnv);
+  assert.equal(plainLogin.session_valid, true);
+  assert.equal(JSON.parse(noPepperEnv.DB.meta.get('admin_credentials_v1')).version, 1);
+}
+
+{
+  // Version 2 records require the matching pepper. Missing/wrong peppers are
+  // actionable configuration errors (not wrong-password attempts), rotation
+  // with PREVIOUS_ADMIN_PASSWORD_PEPPER works and upgrades to the new pepper.
+  const record = await createAdminCredentialRecord('owner', 'Abcdef1234!x', {
+    env: { ADMIN_PASSWORD_PEPPER: TEST_PEPPER },
+  });
+
+  const missingEnv = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD };
+  missingEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(record));
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'owner',
+      password: 'Abcdef1234!x',
+    }), missingEnv),
+    error => error?.status === 503 && /ADMIN_PASSWORD_PEPPER/.test(error.message),
+    'a v2 record must fail closed instead of falling back to env credentials when its pepper is missing',
+  );
+  assert.equal(missingEnv.DB.rateLimits.length, 0, 'a pepper configuration error must not burn the password failure window');
+
+  const wrongEnv = { DB: memoryDb(), ADMIN_PASSWORD_PEPPER: WRONG_PEPPER };
+  wrongEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(record));
+  await assert.rejects(
+    passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+      username: 'owner',
+      password: 'Abcdef1234!x',
+    }), wrongEnv),
+    error => error?.status === 503 && /ADMIN_PASSWORD_PEPPER/.test(error.message),
+  );
+
+  const previousOnlyEnv = { DB: memoryDb(), PREVIOUS_ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
+  previousOnlyEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(record));
+  const previousOnlyLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'owner',
+    password: 'Abcdef1234!x',
+  }), previousOnlyEnv);
+  assert.equal(previousOnlyLogin.session_valid, true, 'previous pepper alone must keep existing accounts accessible');
+
+  const rotateEnv = {
+    DB: memoryDb(),
+    ADMIN_PASSWORD_PEPPER: ROTATED_PEPPER,
+    PREVIOUS_ADMIN_PASSWORD_PEPPER: TEST_PEPPER,
+  };
+  rotateEnv.DB.meta.set('admin_credentials_v1', JSON.stringify(record));
+  const rotatedLogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'owner',
+    password: 'Abcdef1234!x',
+  }), rotateEnv);
+  assert.equal(rotatedLogin.session_valid, true);
+  const rotatedRecord = JSON.parse(rotateEnv.DB.meta.get('admin_credentials_v1'));
+  assert.equal(rotatedRecord.version, 2);
+  assert.equal(rotatedRecord.pepper_id, await pepperId(ROTATED_PEPPER));
+  assert.equal(await verifyCredentialPassword('Abcdef1234!x', rotatedRecord, { ADMIN_PASSWORD_PEPPER: ROTATED_PEPPER }), true);
+  delete rotateEnv.PREVIOUS_ADMIN_PASSWORD_PEPPER;
+  const relogin = await passwordLogin(jsonRequest('https://status.example/api/auth/login', {
+    username: 'owner',
+    password: 'Abcdef1234!x',
+  }), rotateEnv);
+  assert.equal(relogin.session_valid, true, 'the record must work with only the rotated current pepper');
 }
 
 {
   // An in-flight login must never write an old password back over a concurrent
-  // credential change while performing the transparent PBKDF2 upgrade.
+  // credential change while performing the transparent KDF upgrade.
   const oldPassword = 'Abcdef1234!x';
   const newPassword = 'Zyxwvu9!y123';
-  const legacy = await createAdminCredentialRecord('owner', oldPassword, { iterations: 50_000 });
-  const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000' };
+  const legacy = await createCredentialRecord('owner', oldPassword, { iterations: 50_000, requirePepper: false });
+  const env = { DB: memoryDb(), ADMIN_PASSWORD_ITERATIONS: '300000', ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
   env.DB.meta.set('admin_credentials_v1', JSON.stringify(legacy));
   const [loginResult, updateResult] = await Promise.allSettled([
     passwordLogin(jsonRequest('https://status.example/api/auth/login', {
@@ -525,7 +798,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   // password login, disable) shares the same replay guard. A brand-new secret
   // can still be enabled in the same time step after a legitimate disable.
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple', TOTP_ENCRYPTION_KEY: 'stable-test-key-with-at-least-32-characters' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD, TOTP_ENCRYPTION_KEY: 'stable-test-key-with-at-least-32-characters' };
   await withClock(FIXED_CLOCK, async () => {
     const setup = await setupTOTP(env);
     assert.equal(setup.status, 200);
@@ -547,17 +820,17 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
     assert.equal(replayEnable.status, 401);
     assert.equal(await verifyActiveTOTP(env, code0), false, 'verifyActiveTOTP must reject a replayed code');
     await assert.rejects(
-      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: code0 }), env),
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: code0 }), env),
       error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
     );
 
     const code1 = await totpCodeFor(secret, FIXED_CLOCK + 30_000);
     await withClock(FIXED_CLOCK + 30_000, async () => {
-      const loggedIn = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: code1 }), env);
+      const loggedIn = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: code1 }), env);
       assert.equal(loggedIn.session_valid, true);
       assert.equal(loggedIn.provider, 'password');
       await assert.rejects(
-        passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: code1 }), env),
+        passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: code1 }), env),
         error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
       );
 
@@ -610,32 +883,32 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   // Correct password + wrong TOTP is throttled per account (10 / 15 min);
   // a successful second-factor login clears that counter.
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD };
   const secret = 'JBSWY3DPEHPK3PXP';
   db.meta.set('totp_secret', secret);
   await withClock(FIXED_CLOCK, async () => {
     const wrong = await wrongCodeFor(secret, FIXED_CLOCK);
     await assert.rejects(
-      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: wrong }), env),
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: wrong }), env),
       error => error?.status === 401 && /TOTP 验证码无效/.test(error.message),
     );
     assert.equal(db.rateLimits.filter((row) => /^login-totp:[a-f0-9]{64}$/.test(row.key)).length, 1);
     assert.equal(db.rateLimits.filter((row) => /^login-account:/.test(row.key)).length, 0, 'a TOTP failure must not consume the password failure window');
     const right = await totpCodeFor(secret, FIXED_CLOCK);
-    const loggedIn = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: right }), env);
+    const loggedIn = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: right }), env);
     assert.equal(loggedIn.session_valid, true);
     assert.equal(db.rateLimits.filter((row) => /^login-totp:/.test(row.key)).length, 0, 'a valid TOTP login clears the TOTP failure window');
   });
 
   const throttleDb = memoryDb();
-  const throttleEnv = { DB: throttleDb, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const throttleEnv = { DB: throttleDb, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD };
   throttleDb.meta.set('totp_secret', secret);
   const throttleAt = FIXED_CLOCK + 30_000;
   await withClock(throttleAt, async () => {
     const wrong = await wrongCodeFor(secret, throttleAt);
     for (let attempt = 0; attempt < 10; attempt += 1) {
       await assert.rejects(
-        passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: wrong }), throttleEnv),
+        passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: wrong }), throttleEnv),
         error => error?.status === 401,
       );
     }
@@ -643,13 +916,13 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
     assert.equal(throttleDb.rateLimits.filter((row) => /^login-account:/.test(row.key)).length, 0);
     const right = await totpCodeFor(secret, throttleAt);
     await assert.rejects(
-      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: right }), throttleEnv),
+      passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: right }), throttleEnv),
       error => error?.status === 429 && Number(error?.headers?.['retry-after']) > 0,
     );
   });
   await withClock(throttleAt + 15 * 60 * 1000 + 1000, async () => {
     const right = await totpCodeFor(secret, Date.now());
-    const recovered = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: 'correct horse battery staple', totp: right }), throttleEnv);
+    const recovered = await passwordLogin(jsonRequest('https://status.example/api/auth/login', { username: 'owner', password: ENV_PASSWORD, totp: right }), throttleEnv);
     assert.equal(recovered.session_valid, true, 'the TOTP throttle must recover after its window');
     assert.equal(throttleDb.rateLimits.filter((row) => /^login-totp:/.test(row.key)).length, 0);
   });
@@ -659,7 +932,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   // Verify/disable are independent TOTP entry points and must share a
   // secret-scoped failure window instead of trusting per-IP route limits.
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: ENV_PASSWORD };
   const secret = 'JBSWY3DPEHPK3PXP';
   db.meta.set('totp_secret', secret);
   const at = FIXED_CLOCK + 240_000;
@@ -684,7 +957,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   // Account updates are also a TOTP entry point: replayed and wrong codes are
   // rejected through the same shared helper and fresh codes still work.
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Current!Pass1' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Current!Pass1', ADMIN_PASSWORD_PEPPER: TEST_PEPPER };
   db.meta.set('totp_secret', 'JBSWY3DPEHPK3PXP');
   const secret = 'JBSWY3DPEHPK3PXP';
   const updateBody = (totp) => ({
@@ -717,7 +990,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   const db = memoryDb();
   const env = {
     DB: db,
-    ADMIN_PASSWORD: 'password',
+    ADMIN_PASSWORD: ENV_PASSWORD,
     GITHUB_OAUTH_CLIENT_ID: 'client-id',
     GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
     GITHUB_OAUTH_ALLOWED_USERS: 'owner',
@@ -793,7 +1066,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   // must not silently drop each other's entries.
   const env = {
     DB: memoryDb(),
-    ADMIN_PASSWORD: 'password',
+    ADMIN_PASSWORD: ENV_PASSWORD,
     GITHUB_OAUTH_CLIENT_ID: 'client-id',
     GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
     GITHUB_OAUTH_ALLOWED_USERS: 'owner',
@@ -821,7 +1094,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
   const db = memoryDb();
   const env = {
     DB: db,
-    ADMIN_PASSWORD: 'password',
+    ADMIN_PASSWORD: ENV_PASSWORD,
     GITHUB_OAUTH_CLIENT_ID: 'client-id',
     GITHUB_OAUTH_CLIENT_SECRET: 'client-secret',
     GITHUB_OAUTH_ALLOWED_USERS: 'owner',
@@ -885,7 +1158,7 @@ const FIXED_CLOCK = 1_800_000_000_000; // exact 30-second boundary
       };
     },
   };
-  const env = { DB: db, ADMIN_PASSWORD: 'password', ADMIN_USERNAME: 'owner' };
+  const env = { DB: db, ADMIN_PASSWORD: ENV_PASSWORD, ADMIN_USERNAME: 'owner' };
   env.DB.metaSet = (key, value) => {
     database.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at').run(key, value, 1);
   };

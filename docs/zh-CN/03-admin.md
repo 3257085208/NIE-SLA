@@ -2,6 +2,14 @@
 
 后台使用账号密码与短期 Session，可选 GitHub OAuth 与 TOTP。后台路径可在设置中修改，修改后旧入口返回 404；路径不是身份认证，真正的边界仍是账号密码与 Session。
 
+## 管理员凭据策略
+
+- 新密码必须为 12–256 位，同时包含大写字母、小写字母、数字和非字母数字符号，且不能与账号相同（不区分大小写）。后台修改账号、`reset-admin` 与环境 `ADMIN_PASSWORD`（旧部署兼容 `ADMIN_TOKEN`）使用同一套策略与错误文案；弱环境密码会让密码登录与凭据解析以 503 配置错误失败，不会悄悄允许登录。
+- 使用环境 `ADMIN_PASSWORD` 登录时不依赖 pepper；一旦通过后台修改账号或运行 `reset-admin` 写入 D1 凭据，就会生成版本 2 记录：先以 Worker Secret `ADMIN_PASSWORD_PEPPER`（至少 32 位随机值）做 HMAC-SHA256 预哈希，再做 PBKDF2。免费版默认 50,000 次 PBKDF2（适配 10ms CPU 预算），付费版可设置 `ADMIN_PASSWORD_PROFILE=paid` 使用 600,000 次。修改密码与本地重置必须配置与 Worker 相同的 pepper，否则会给出明确的配置错误。
+- 旧的版本 1 记录（纯 PBKDF2）继续可登录，并在配置 pepper 后的下次成功登录时自动升级为版本 2；旧策略下的弱密码也允许登录并升级哈希，但建议升级后立即在后台改密。迭代次数只升不降。
+- 轮换 pepper：把旧值保留在 `PREVIOUS_ADMIN_PASSWORD_PEPPER` 并设置新的 `ADMIN_PASSWORD_PEPPER`；管理员登录一次后记录自动改用新 pepper，随后可删除旧值。若当前与上一把 pepper 都匹配不到 D1 中的版本 2 记录，登录会返回带修复指引的 503 配置错误（不会回退到环境密码）；恢复原 pepper 或使用 `reset-admin` 重置即可。
+- 本地重置（在 `worker/` 目录）：`ADMIN_PASSWORD_PEPPER='<与 Worker 相同>' NIE_SLA_ADMIN_PASSWORD='<新密码>' node scripts/reset-admin.mjs`。脚本与 Worker 共用策略模块，生成版本 2 记录并清除管理会话；SQL 不包含明文密码或原始 pepper。敏感备份恢复到新部署时，目标 Worker 也需要相同或作为上一把配置的 pepper。
+
 ## 探针
 
 TCP/VPS 节点支持名称、分组、排序、商家、机器类型、价格、币种、计费周期、到期时间、独立流量重置日、额度、统计方式、标签、报警阈值与公开地址开关。名称是主要必填项；国家、城市与到期时间未设置时仍可保存。

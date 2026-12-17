@@ -97,7 +97,12 @@ assert.equal((await getUsageSummaryAccessStatus(env)).active_count, 0);
   assert.equal((await validateUsageSummaryAccess(raceEnv, oldToken)).valid, false, 'revocation must not resurrect the old token');
 }
 
-const accountEnv = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Current!Pass1' };
+const accountEnv = {
+  DB: memoryDb(),
+  ADMIN_USERNAME: 'owner',
+  ADMIN_PASSWORD: 'Current!Pass1',
+  ADMIN_PASSWORD_PEPPER: 'usage-summary-test-pepper-0123456789abcdef',
+};
 await createUsageSummaryAccess(accountEnv);
 await updateAdminAccount(new Request('https://status.example/api/auth/account', {
   method: 'PATCH',

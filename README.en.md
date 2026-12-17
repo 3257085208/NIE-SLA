@@ -35,11 +35,11 @@ Both options deploy one Worker only: static frontend, admin panel, API, D1, R2, 
 
 1. Click **Deploy to Cloudflare**.
 2. Authorize GitHub and Cloudflare.
-3. Set the admin username, password, path, and an independent long-term encryption key.
+3. Set the admin username, password, password-pepper, path, and an independent long-term encryption key.
 4. Open the deployed Worker and sign in.
 5. Add a VPS and run its generated per-node Agent command.
 
-Agent tokens are generated automatically. Keep `TOTP_ENCRYPTION_KEY` as an independent random value of at least 32 characters; changing the admin password must not change it. TOTP is disabled by default.
+Agent tokens are generated automatically. `ADMIN_PASSWORD` must be at least 12 characters with uppercase, lowercase, digit, and symbol classes and must differ from the username; `ADMIN_PASSWORD_PEPPER` is an independent random value of at least 32 characters used for the keyed credential pre-hash and must match between the Worker and `reset-admin`. Keep `TOTP_ENCRYPTION_KEY` as an independent random value of at least 32 characters; changing the admin password must not change it. TOTP is disabled by default. See the [configuration reference](docs/en/07-configuration.md#administrator-credential-policy-and-migration).
 
 ## Agent distribution
 

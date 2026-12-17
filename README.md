@@ -50,11 +50,11 @@ flowchart LR
 
 1. 点击上方 **Deploy to Cloudflare**。
 2. 登录并授权 GitHub、Cloudflare。
-3. 填写后台账号、后台密码、后台路径和独立长期加密密钥。
+3. 填写后台账号、后台密码、密码预哈希 pepper、后台路径和独立长期加密密钥。
 4. 等待构建完成，打开 Worker 地址。
 5. 访问 `Worker 地址 + 后台路径`；首次登录会自动弹出新手向导（环境自检 → 接入第一台 VPS → 验证心跳 → 安全建议），老用户在向导首屏选「我已熟悉」即可跳过，之后可在 设置 → 安全 重新打开。
 
-不需要填写 Agent Token。每台 VPS 的 Token 在后台首次生成部署命令时随机创建。`TOTP_ENCRYPTION_KEY` 使用至少 32 位随机值并长期保持不变；TOTP 默认关闭。
+不需要填写 Agent Token。每台 VPS 的 Token 在后台首次生成部署命令时随机创建。`ADMIN_PASSWORD` 至少 12 位并同时包含大写字母、小写字母、数字和特殊符号，且不能与账号相同；`ADMIN_PASSWORD_PEPPER` 使用至少 32 位独立随机值，用于管理员凭据的密钥化预哈希，修改或重置管理员密码时需与 Worker 使用同一值。`TOTP_ENCRYPTION_KEY` 使用至少 32 位随机值并长期保持不变；TOTP 默认关闭。详见[配置参考](docs/zh-CN/07-configuration.md#管理员凭据策略与迁移)。
 
 新部署用一个 Worker 同时承载静态前端、管理后台、API、D1、R2、Durable Objects 与每分钟 Cron，不需要单独创建 Pages。
 

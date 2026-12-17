@@ -1,5 +1,8 @@
 ADMIN_USERNAME=
 ADMIN_PASSWORD=
+ADMIN_PASSWORD_PEPPER=
+# Optional during password-pepper rotation; keep the old pepper until the DB admin credential has logged in once.
+# PREVIOUS_ADMIN_PASSWORD_PEPPER=
 ADMIN_PATH=
 TOTP_ENCRYPTION_KEY=
 # Required for internal Durable Object calls; one-click Cloudflare builds inject a generated value.

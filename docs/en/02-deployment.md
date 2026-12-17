@@ -16,11 +16,12 @@ Required variables:
 | Variable | Requirement |
 | --- | --- |
 | `ADMIN_USERNAME` | 3-64 allowed characters |
-| `ADMIN_PASSWORD` | at least 12 characters with upper/lowercase, digits, and symbols |
+| `ADMIN_PASSWORD` | at least 12 characters with upper/lowercase, digits, and symbols, and different from the username; environment fallback passwords follow the same policy |
+| `ADMIN_PASSWORD_PEPPER` | independent random Worker Secret of at least 32 characters for the keyed password pre-hash; use the same value in the Worker and in `reset-admin` whenever the password is changed or reset |
 | `ADMIN_PATH` | 3-64 letters, digits, hyphens, or underscores; leading slash allowed |
 | `TOTP_ENCRYPTION_KEY` | independent random value of at least 32 characters, kept stable |
 
-Agent tokens are generated per node in the admin UI; do not configure a global `AGENT_TOKEN`. TOTP is off by default. The long-term key protects TOTP, recoverable per-node tokens, and notification credentials; do not reuse the admin password.
+The free profile applies the `ADMIN_PASSWORD_PEPPER` pre-hash plus 50,000 PBKDF2 rounds to stay inside the 10 ms CPU budget; paid deployments with CPU headroom can set `ADMIN_PASSWORD_PROFILE=paid` for 600,000 PBKDF2 rounds. Agent tokens are generated per node in the admin UI; do not configure a global `AGENT_TOKEN`. TOTP is off by default. The long-term key protects TOTP, recoverable per-node tokens, and notification credentials; do not reuse the admin password or pepper. See the [configuration reference](07-configuration.md#administrator-credential-policy-and-migration) for migration, legacy-hash upgrades, and pepper rotation.
 
 ## Custom domains
 

@@ -1,6 +1,7 @@
 import { json, safeJson, constantTimeEqual } from './auth.js';
 import { nowSec, sha256Hex, bytesToBase64, base64ToBytes } from './utils.js';
 import { clearRateLimitD1, rateLimitD1, rateLimitStatusD1 } from './ratelimit.js';
+import { envAdminUsername } from './credential-policy.js';
 
 const ACTIVE_SECRET_KEY = 'totp_secret';
 const PENDING_SECRET_KEY = 'totp_pending_secret';
@@ -433,7 +434,7 @@ async function resolveAdminSubject(env, explicit) {
       if (username) return username.slice(0, 100);
     }
   } catch (_) {}
-  return String(env?.ADMIN_USERNAME || 'admin').trim().slice(0, 100) || 'admin';
+  return envAdminUsername(env).slice(0, 100) || 'admin';
 }
 
 function parseRecordedStep(raw) {

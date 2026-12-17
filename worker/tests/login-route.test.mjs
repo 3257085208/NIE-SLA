@@ -63,7 +63,7 @@ function loginRequest(ip) {
 }
 
 {
-  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   for (let attempt = 0; attempt < 5; attempt++) {
     await assert.rejects(handleRequest(loginRequest('192.0.2.10'), env), error => error?.status === 401);
   }
@@ -74,7 +74,7 @@ function loginRequest(ip) {
 
 {
   const db = memoryDb();
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   for (let attempt = 0; attempt < 8; attempt++) {
     await assert.rejects(handleRequest(loginRequest('192.0.2.11'), env), error => error?.status === 401);
     for (const row of db.rateLimits) if (row.key === 'login-ip-short:192.0.2.11') row.ts -= 61;
@@ -103,12 +103,12 @@ function seedTurnstile(db) {
 
 {
   // Disabled Turnstile must not require a token or call siteverify.
-  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: memoryDb(), ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   const originalFetch = globalThis.fetch;
   let siteverifyCalls = 0;
   globalThis.fetch = async (url) => { siteverifyCalls += 1; throw new Error('unexpected fetch: ' + url); };
   try {
-    const response = await handleRequest(loginRequestWith('192.0.2.40', { username: 'owner', password: 'correct horse battery staple' }), env);
+    const response = await handleRequest(loginRequestWith('192.0.2.40', { username: 'owner', password: 'Correct-Horse1!Battery' }), env);
     assert.equal(response.status, 200);
     const data = await response.json();
     assert.equal(data.session_valid, true);
@@ -123,7 +123,7 @@ function seedTurnstile(db) {
   // token is checked server-side once and its replay never reaches upstream.
   const db = memoryDb();
   seedTurnstile(db);
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   const calls = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
@@ -136,13 +136,13 @@ function seedTurnstile(db) {
   };
   try {
     await assert.rejects(
-      handleRequest(loginRequestWith('192.0.2.41', { username: 'owner', password: 'correct horse battery staple' }), env),
+      handleRequest(loginRequestWith('192.0.2.41', { username: 'owner', password: 'Correct-Horse1!Battery' }), env),
       error => error?.status === 400 && /人机验证/.test(error.message),
     );
     assert.equal(calls.length, 0, 'missing token must not call siteverify');
 
     await assert.rejects(
-      handleRequest(loginRequestWith('192.0.2.42', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'invalid-login-token' }), env),
+      handleRequest(loginRequestWith('192.0.2.42', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'invalid-login-token' }), env),
       error => error?.status === 403,
     );
     assert.equal(calls.length, 1, 'invalid token must call siteverify exactly once');
@@ -151,12 +151,12 @@ function seedTurnstile(db) {
       body: { secret: 'turnstile-secret', response: 'invalid-login-token', remoteip: '192.0.2.42' },
     });
     await assert.rejects(
-      handleRequest(loginRequestWith('192.0.2.43', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'invalid-login-token' }), env),
+      handleRequest(loginRequestWith('192.0.2.43', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'invalid-login-token' }), env),
       error => error?.status === 403,
     );
     assert.equal(calls.length, 1, 'a replayed invalid token must not call siteverify again');
 
-    const valid = await handleRequest(loginRequestWith('192.0.2.44', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'valid-login-token' }), env);
+    const valid = await handleRequest(loginRequestWith('192.0.2.44', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'valid-login-token' }), env);
     assert.equal(valid.status, 200);
     const validData = await valid.json();
     assert.equal(validData.session_valid, true);
@@ -165,7 +165,7 @@ function seedTurnstile(db) {
     assert.deepEqual(calls[1].body, { secret: 'turnstile-secret', response: 'valid-login-token', remoteip: '192.0.2.44' });
 
     await assert.rejects(
-      handleRequest(loginRequestWith('192.0.2.45', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'valid-login-token' }), env),
+      handleRequest(loginRequestWith('192.0.2.45', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'valid-login-token' }), env),
       error => error?.status === 403,
     );
     assert.equal(calls.length, 2, 'a replayed valid token must be rejected without another siteverify call');
@@ -180,7 +180,7 @@ function seedTurnstile(db) {
   // single-use and makes only one siteverify call per token.
   const db = memoryDb();
   seedTurnstile(db);
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   const calls = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url, init = {}) => {
@@ -204,7 +204,7 @@ function seedTurnstile(db) {
     assert.equal(calls.length, 1, 'replayed /api/turnstile/verify token must not reach siteverify twice');
 
     await assert.rejects(
-      handleRequest(loginRequestWith('192.0.2.51', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'public-token' }), env),
+      handleRequest(loginRequestWith('192.0.2.51', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'public-token' }), env),
       error => error?.status === 403,
     );
     assert.equal(calls.length, 1, 'a token spent by the public verify endpoint must not be accepted for admin login');
@@ -218,16 +218,16 @@ function seedTurnstile(db) {
   const db = memoryDb();
   seedTurnstile(db);
   db.failMetaReads = true;
-  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const env = { DB: db, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   await assert.rejects(
-    handleRequest(loginRequestWith('192.0.2.60', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'anything' }), env),
+    handleRequest(loginRequestWith('192.0.2.60', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'anything' }), env),
     error => error?.status === 503,
   );
   const half = memoryDb();
   half.meta.set('turnstile_enabled', '1');
-  const halfEnv = { DB: half, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'correct horse battery staple' };
+  const halfEnv = { DB: half, ADMIN_USERNAME: 'owner', ADMIN_PASSWORD: 'Correct-Horse1!Battery' };
   await assert.rejects(
-    handleRequest(loginRequestWith('192.0.2.61', { username: 'owner', password: 'correct horse battery staple', turnstile_token: 'anything' }), halfEnv),
+    handleRequest(loginRequestWith('192.0.2.61', { username: 'owner', password: 'Correct-Horse1!Battery', turnstile_token: 'anything' }), halfEnv),
     error => error?.status === 503,
   );
 }

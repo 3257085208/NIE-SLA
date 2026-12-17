@@ -3,6 +3,7 @@
 ## 凭据与认证
 
 - 后台使用账号密码与短期 Session，可选 GitHub OAuth（必须配置精确 callback 与用户名白名单）与 TOTP。
+- 管理员密码策略由 Worker 与 `reset-admin` 共用：至少 12 位、同时包含大小写字母/数字/特殊符号且不能与账号相同，弱环境密码会以配置错误拒绝登录。新 DB 凭据使用 `ADMIN_PASSWORD_PEPPER` 做 HMAC-SHA256 预哈希后再进行 PBKDF2（免费档 50,000 次，`paid`/`hardened` 档 600,000 次），旧版本 1 记录在成功登录后透明升级。
 - 每台 Agent 使用独立 scoped Token；安装票据一次性有效，兑换后即失效。
 - Agent 只主动访问 Worker，不监听远程管理端口。
 - 公共接口裁剪秘密字段，并按设置掩码 IP/端口。

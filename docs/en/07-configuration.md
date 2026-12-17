@@ -49,7 +49,8 @@ The three `PUBLIC_STATUS_*_DETAILS` switches default to off. With Agent details 
 | `PING_HISTORY_RETENTION_HOURS` | `6` | D1 ping temporary history |
 | `AGENT_CREDENTIAL_TOUCH_SEC` | `21600` | min interval between token last-used writes |
 | `TRAFFIC_PERSIST_INTERVAL_SEC` | `1800` | max interval for traffic period rows; page merges unpersisted deltas |
-| `ADMIN_PASSWORD_ITERATIONS` | `50000` | admin password PBKDF2 rounds (50000-1000000, optional). Keep the default on free plans to stay inside the 10 ms CPU budget; paid plans should raise it to `600000`; stored hashes upgrade on the next successful login |
+| `ADMIN_PASSWORD_PROFILE` | `free` | admin credential KDF profile: `free` uses an `HMAC-SHA256(ADMIN_PASSWORD_PEPPER)` pre-hash plus 50,000 PBKDF2 rounds to stay inside the free 10 ms CPU budget; `paid` or `hardened` uses the same pre-hash plus 600,000 PBKDF2 rounds. Invalid values fail with a 503 configuration error |
+| `ADMIN_PASSWORD_ITERATIONS` | profile default (`free` 50000 / `paid` 600000) | explicit PBKDF2 override (50000-1000000, optional, takes precedence over `ADMIN_PASSWORD_PROFILE`). Malformed or out-of-range values fall back to the selected profile; paid or self-hosted deployments with CPU headroom may set `600000` |
 
 The `TELEMETRY_BUFFER` Durable Object binding is required for the default architecture. It does not change the 5-minute upload interval; the current hour is read from the buffer and merged to R2 at hour boundaries. Removing it falls back to per-upload R2 writes that no longer fit the 100-VPS free-tier budget.
 
@@ -69,7 +70,9 @@ The `TELEMETRY_BUFFER` Durable Object binding is required for the default archit
 
 | Name | Required | Purpose |
 | --- | --- | --- |
-| `ADMIN_PASSWORD` | new deploys | admin password; old deploys may fall back to `ADMIN_TOKEN` |
+| `ADMIN_PASSWORD` | new deploys | environment admin password; old deploys may fall back to `ADMIN_TOKEN`. Environment passwords must also be 12+ characters with all four character classes and must not equal the account name; otherwise password login/credential resolution returns an actionable 503 configuration error instead of authenticating |
+| `ADMIN_PASSWORD_PEPPER` | required for new deploys and whenever DB credentials are created/updated or `reset-admin` runs | independent random Worker Secret of at least 32 characters. Version 2 admin credentials apply `HMAC-SHA256(pepper, context + password)` before PBKDF2 and D1 stores only the non-secret `pepper_id`. Environment-password login does not depend on it; use the same value in the Worker and in `reset-admin` when changing/resetting the password |
+| `PREVIOUS_ADMIN_PASSWORD_PEPPER` | optional during rotation | previous pepper. Version 2 records verify with the current or previous pepper and are transparently rewritten to the current pepper after a successful login; remove it once rotation is complete |
 | `TOTP_ENCRYPTION_KEY` | new deploys | long-term material for TOTP, recoverable per-node tokens, default notification keys; 32+ chars, independent of the admin password |
 | `PREVIOUS_ENCRYPTION_KEY` | during rotation | previous long-term key; remove after migration |
 | `AGENT_TOKEN` | legacy only | old global and derived scoped tokens; do not set on new deploys |
@@ -86,10 +89,21 @@ The `TELEMETRY_BUFFER` Durable Object binding is required for the default archit
 
 ```bash
 npx wrangler secret put ADMIN_PASSWORD
+npx wrangler secret put ADMIN_PASSWORD_PEPPER
 npx wrangler secret put TOTP_ENCRYPTION_KEY
 npx wrangler secret put INTERNAL_CRON_SECRET
 npx wrangler secret list
 ```
+
+## Administrator credential policy and migration
+
+- **One password policy everywhere**: the account API, the `reset-admin` CLI, environment `ADMIN_PASSWORD`, and the legacy `ADMIN_TOKEN` fallback share one policy module and the same rules: 12-256 characters, at least one uppercase letter, lowercase letter, digit, and non-alphanumeric symbol, and not equal to the username (case-insensitive). API and CLI error messages come from the same module.
+- **Versioned records**: the D1 key remains `admin_credentials_v1`. Version 1 is the legacy plain PBKDF2-SHA256 record. Version 2 records carry `version: 2`, `prehash: "hmac-sha256"`, `pepper_id`, and the PBKDF2 iteration count. The free default stays at 50,000 PBKDF2 rounds (~5-8 ms measured in WebCrypto) but first applies a keyed HMAC-SHA256 pre-hash using the Worker-secret pepper, so a leaked D1 row alone cannot be attacked offline without the secret; this is materially stronger than the previous plain PBKDF2-50k. Paid deployments can set `ADMIN_PASSWORD_PROFILE=paid` or `hardened` to raise the target to 600,000 PBKDF2 rounds, still with the keyed pre-hash.
+- **Legacy compatibility**: version 1 records keep logging in without any pepper configured, so there is no mass lockout. Once `ADMIN_PASSWORD_PEPPER` is configured, a version 1 record upgrades transparently to version 2 (current pepper and selected profile iterations) on the next successful login. A legacy weak password created under the old policy is likewise allowed to log in and have its hash upgraded; the password itself is only replaced by an explicit change under the new policy, so rotate weak legacy passwords immediately after upgrading. Iteration counts are never lowered.
+- **Missing or rotating pepper**: creating/updating DB credentials and running `reset-admin` require an `ADMIN_PASSWORD_PEPPER` of at least 32 characters; missing or short values fail with a configuration error, and the pepper must not equal `ADMIN_PASSWORD`. If a version 2 record matches neither the current nor `PREVIOUS_ADMIN_PASSWORD_PEPPER`, password login returns an actionable 503 configuration error instead of silently falling back to environment credentials. Restore the original pepper, configure the previous pepper, or use `reset-admin` with a new password to restore access.
+- **Rotation steps**: write the new random value to `ADMIN_PASSWORD_PEPPER` and the old value to `PREVIOUS_ADMIN_PASSWORD_PEPPER`; log in once as the administrator to rewrite the record; remove `PREVIOUS_ADMIN_PASSWORD_PEPPER` when the old value is no longer needed.
+- **Local reset**: from `worker/`, run `ADMIN_PASSWORD_PEPPER='<same as Worker>' NIE_SLA_ADMIN_PASSWORD='<policy-compliant new password>' node scripts/reset-admin.mjs`. The CLI shares the policy module with the Worker and writes a version 2 record; the SQL never contains the plaintext password or raw pepper, only a random salt, password hash, and `pepper_id`. Use `ADMIN_PASSWORD_PROFILE=paid` or `ADMIN_PASSWORD_ITERATIONS=600000` to select a profile.
+- **Backup restore**: sensitive backups contain the raw `admin_credentials_v1` JSON. After restoring to another deployment, that Worker needs the same `ADMIN_PASSWORD_PEPPER` (or the old value in `PREVIOUS_ADMIN_PASSWORD_PEPPER` for one login-driven rotation); otherwise restore the original pepper or run `reset-admin`.
 
 The NQ image chain is fixed in code for ordinary deployments; variables, custom image hosts, or tokens cannot override it, and shared tokens never enter source, backups, forks, or broker requests. External broker uploads are off by default for ordinary deployments and the report stays local as text; only when `NQ_EXTERNAL_BROKER_ENABLED=true` (or `1`) is set does the Worker submit bounded `network`/`route` text to that fixed public broker after cleaning control sequences and masking IPs to the same level as the public page, without any token. `NQ_PUBLIC_BROKER_ENABLED` only controls whether the public receiver endpoint is open; it does not control uploads from non-official instances.
 
