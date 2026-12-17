@@ -791,7 +791,7 @@ assert.equal(metricPointsFromPayload(telemetryObject.value.metrics).length, 600,
 assert.deepEqual(metricPointsFromPayload(telemetryObject.value.metrics)[0].process_count, 99, 'process history must survive R2 normalization');
 assert.deepEqual(metricPointsFromPayload(telemetryObject.value.metrics)[0].load5, 0.2, '5-minute load history must survive R2 normalization');
 assert.deepEqual(metricPointsFromPayload(telemetryObject.value.metrics)[0].load15, 0.3, '15-minute load history must survive R2 normalization');
-assert.equal(r2Env._puts, 2, 'each report should use one R2 write');
+assert.equal(r2Env._puts, 4, 'two reports write two raw hourly objects plus two metric rollup day projections');
 const proxyPoints = [
   { target_id: 'proxy-a', name: 'Proxy A', protocol: 'vless', ts: hourStart + 600, handshake_ms: 12, first_byte_ms: 31, total_ms: 43, ok: 1, stage: 'canary', error: null },
   { target_id: 'proxy-a', name: 'Proxy A', protocol: 'vless', ts: hourStart + 900, handshake_ms: null, first_byte_ms: null, total_ms: 5000, ok: 0, stage: 'connect', error: 'timeout' },

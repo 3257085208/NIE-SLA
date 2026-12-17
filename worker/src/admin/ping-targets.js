@@ -6,7 +6,8 @@ import { rateLimitByIp } from '../ratelimit.js';
 import { getPingIntervalSec, pingConfigPayload } from '../ping-config.js';
 import { normalizePingTarget, normalizeProbeProtocols, pingTargetProtocol } from '../ping-target-protocol.js';
 import { bufferedAgentStateEnabled, newerAgentMetricRow } from '../agent-state.js';
-import { readBufferedAgentLatestState } from '../telemetry-buffer.js';
+import { readBufferedAgentLatestState, readBufferedAgentTelemetry } from '../telemetry-buffer.js';
+import { PUBLIC_HISTORY_RAW_TIER_MAX_HOURS, PUBLIC_PING_ROLLUP_SEC, readPublicPingRollups, buildPingPublicRollup } from '../public-history-rollups.js';
 import { getRetentionHours } from './retention.js';
 import { isPublicTargetVisible } from '../public-target-visibility.js';
 
@@ -192,50 +193,101 @@ export async function getAgentPings(env, url, ctx = null) {
     const latestTs = Math.floor(new Date(latest?.updated_at || 0).getTime() / 1000);
     if (latestTs > 0) until = Math.min(requestedUntil, latestTs + 600);
   } catch (_) {}
-  const byKey = new Map();
   const targets = await env.DB.prepare(`SELECT id, name, color FROM ping_targets WHERE enabled = 1`).all();
   const enabledTargetIds = new Set((targets.results || []).map(t => String(t.id)));
-  const r2 = await loadAgentPingsR2History(env, agentId, since, until, [], ctx, { maxPerTarget });
-  for (const p of r2.pings || []) if (enabledTargetIds.has(String(p.target_id))) byKey.set(`${p.target_id}:${p.ts}`, p);
-  try {
-    const pings = await env.DB.prepare(
-      `SELECT target_id, ts, latency_ms, ok FROM ping_history WHERE agent_id = ? AND ts >= ? ORDER BY ts ASC`
-    ).bind(agentId, since).all();
-    for (const p of pings.results || []) if (enabledTargetIds.has(String(p.target_id))) byKey.set(`${p.target_id}:${p.ts}`, {
-      target_id: p.target_id,
-      ts: Number(p.ts),
-      latency_ms: p.latency_ms == null ? null : Number(p.latency_ms),
-      ok: Number(p.ok || 0),
+  let rawPoints;
+  let rawCount;
+  let pingStats;
+  let source;
+  let rollupServed = false;
+  if (env.ARCHIVE && hours > PUBLIC_HISTORY_RAW_TIER_MAX_HOURS) {
+    // Wide public windows never iterate raw hourly objects. They consume the
+    // 5-minute day rollups plus the bounded live buffer; exact raw counts stay
+    // in the rollup stats so loss summaries remain accurate.
+    rollupServed = true;
+    const rollup = await readPublicPingRollups(env, agentId, since, until);
+    const pointsByKey = new Map();
+    for (const point of rollup.points) {
+      const key = `${point.target_id}:${point.ts}`;
+      if (enabledTargetIds.has(String(point.target_id))) pointsByKey.set(key, point);
+    }
+    const statMap = new Map();
+    for (const stat of rollup.stats) {
+      if (!enabledTargetIds.has(String(stat.target_id))) continue;
+      statMap.set(stat.target_id, { target_id: stat.target_id, total: Number(stat.total || 0), ok: Number(stat.ok || 0) });
+    }
+    rawCount = rollup.raw_count;
+    let buffered = { pings: [] };
+    try { buffered = await readBufferedAgentTelemetry(env, agentId, since, until); } catch (_) {}
+    const liveRaw = (buffered.pings || []).filter(ping => {
+      const ts = Number(ping?.ts || 0);
+      return ping?.target_id && enabledTargetIds.has(String(ping.target_id)) && ts >= since && ts <= until;
     });
-  } catch (_) {}
-  if (!byKey.size) try {
-    const fallbackRows = await env.DB.prepare(
-      `SELECT ts, data FROM agent_metrics_history WHERE agent_id = ? AND ts >= ? ORDER BY ts ASC LIMIT 10000`
-    ).bind(agentId, since).all();
-    for (const row of fallbackRows.results || []) {
-      let data;
-      try { data = JSON.parse(row.data); } catch (_) { continue; }
-      for (const p of pingPointsFromPayload(data?.pings)) {
-        const normalized = {
-          target_id: String(p.target_id || ''),
-          ts: Number(p.ts || row.ts || 0),
-          latency_ms: p.latency_ms == null ? null : Number(p.latency_ms),
-          ok: Number(p.ok || 0),
-        };
-        if (normalized.target_id && normalized.ts >= since && normalized.ts <= until && enabledTargetIds.has(normalized.target_id)) {
-          byKey.set(`${normalized.target_id}:${normalized.ts}`, normalized);
+    if (liveRaw.length) {
+      const live = buildPingPublicRollup(liveRaw, PUBLIC_PING_ROLLUP_SEC);
+      rawCount += live.raw_count;
+      for (const point of live.points) {
+        if (point.ts >= since - PUBLIC_PING_ROLLUP_SEC && point.ts <= until) {
+          pointsByKey.set(`${point.target_id}:${point.ts}`, point);
         }
       }
+      for (const stat of live.stats) {
+        const current = statMap.get(stat.target_id) || { target_id: stat.target_id, total: 0, ok: 0 };
+        current.total += stat.total;
+        current.ok += stat.ok;
+        statMap.set(stat.target_id, current);
+      }
     }
-  } catch (_) {}
-  const rawPings = [...byKey.values()].sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id));
-  // D1 fallback rows are also bounded per target. R2 rows were already folded
-  // into time buckets while reading, so this is a no-op for them.
-  const pings = boundPublicPingPoints(rawPings, maxPerTarget, since, until);
-  const rawCount = r2.raw_count > 0 ? r2.raw_count : rawPings.length;
-  const pingStats = Array.isArray(r2.stats) && r2.stats.length ? r2.stats : summarizePingPointsByTarget(rawPings);
+    rawPoints = [...pointsByKey.values()].sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id));
+    pingStats = [...statMap.values()].sort((a, b) => a.target_id.localeCompare(b.target_id)).map(item => ({
+      ...item,
+      lost: item.total - item.ok,
+      loss_rate: item.total ? Number((((item.total - item.ok) / item.total) * 100).toFixed(4)) : null,
+    }));
+    source = rollup.days || liveRaw.length ? 'r2-ping-rollups' : 'r2-ping-rollup-empty';
+  } else {
+    const byKey = new Map();
+    const r2 = await loadAgentPingsR2History(env, agentId, since, until, [], ctx);
+    for (const p of r2.pings || []) if (enabledTargetIds.has(String(p.target_id))) byKey.set(`${p.target_id}:${p.ts}`, p);
+    try {
+      const pings = await env.DB.prepare(
+        `SELECT target_id, ts, latency_ms, ok FROM ping_history WHERE agent_id = ? AND ts >= ? ORDER BY ts ASC`
+      ).bind(agentId, since).all();
+      for (const p of pings.results || []) if (enabledTargetIds.has(String(p.target_id))) byKey.set(`${p.target_id}:${p.ts}`, {
+        target_id: p.target_id,
+        ts: Number(p.ts),
+        latency_ms: p.latency_ms == null ? null : Number(p.latency_ms),
+        ok: Number(p.ok || 0),
+      });
+    } catch (_) {}
+    if (!byKey.size) try {
+      const fallbackRows = await env.DB.prepare(
+        `SELECT ts, data FROM agent_metrics_history WHERE agent_id = ? AND ts >= ? ORDER BY ts ASC LIMIT 10000`
+      ).bind(agentId, since).all();
+      for (const row of fallbackRows.results || []) {
+        let data;
+        try { data = JSON.parse(row.data); } catch (_) { continue; }
+        for (const p of pingPointsFromPayload(data?.pings)) {
+          const normalized = {
+            target_id: String(p.target_id || ''),
+            ts: Number(p.ts || row.ts || 0),
+            latency_ms: p.latency_ms == null ? null : Number(p.latency_ms),
+            ok: Number(p.ok || 0),
+          };
+          if (normalized.target_id && normalized.ts >= since && normalized.ts <= until && enabledTargetIds.has(normalized.target_id)) {
+            byKey.set(`${normalized.target_id}:${normalized.ts}`, normalized);
+          }
+        }
+      }
+    } catch (_) {}
+    rawPoints = [...byKey.values()].sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id));
+    rawCount = rawPoints.length;
+    pingStats = summarizePingPointsByTarget(rawPoints);
+    source = r2.loaded ? 'r2+d1-fallback' : 'd1';
+  }
+  const pings = boundPublicPingPoints(rawPoints, maxPerTarget, since, until);
   const pingIntervalSec = await getPingIntervalSec(env);
-  const downsampled = rawCount > pings.length;
+  const downsampled = rawCount > pings.length || rollupServed;
   const payload = {
     ok: true,
     targets: targets.results || [],
@@ -246,7 +298,7 @@ export async function getAgentPings(env, url, ctx = null) {
     pings_raw: !downsampled,
     max_points_per_target: maxPerTarget,
     ping_interval_sec: pingIntervalSec,
-    source: r2.loaded ? 'r2+d1-fallback' : 'd1',
+    source,
   };
   if (responseFormat === 'series') payload.series = pingPointsToSeries(pings);
   if (includeLoss) {

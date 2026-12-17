@@ -12,6 +12,7 @@ import { getAdaptiveReportInterval } from './adaptive-report.js';
 import { getRetentionHours } from './admin/retention.js';
 import { getTrafficCorrection } from './admin/traffic-corrections.js';
 import { normalizePublicProxyChecks } from './admin/proxy-targets.js';
+import { PUBLIC_HISTORY_RAW_TIER_MAX_HOURS, storePublicMetricRollupHour, storePublicPingRollupHour, readPublicMetricRollups, readPublicPingRollups, buildMetricPublicRollup, buildPingPublicRollup, publicRollupDayFromKey } from './public-history-rollups.js';
 import { isPublicTargetVisible, hiddenPublicTargetResponse } from './public-target-visibility.js';
 
 const MAX_AGENT_SAMPLES_PER_REPORT = 910;
@@ -519,10 +520,50 @@ export async function getAgentMetrics(env, url, ctx = null) {
   const until = includeHistory && latestTs > 0 ? Math.min(requestedUntil, latestTs + 600) : requestedUntil;
   const since = requestedUntil - hours * 3600;
   const historyByTs = new Map();
-  const r2 = includeHistory ? await loadAgentMetricsR2History(env, agentId, since, until, historyByTs, fields, ctx, maxPoints) : { loaded: false, count: 0 };
-  const d1Fallback = includeHistory && parseBoolean(env.AGENT_METRICS_D1_FALLBACK ?? !env.ARCHIVE, !env.ARCHIVE);
-  if (includeHistory && d1Fallback) {
-    await loadAgentMetricsD1History(env, agentId, since, historyByTs);
+  let source = env.ARCHIVE ? 'r2-empty' : 'd1';
+  let d1Fallback = false;
+  let reportedRawCount = 0;
+  let latestPointAdded = false;
+  if (includeHistory && env.ARCHIVE) {
+    if (hours <= PUBLIC_HISTORY_RAW_TIER_MAX_HOURS) {
+      // A narrow live window touches at most two hourly objects; this keeps
+      // high-resolution current charts without allowing multi-day raw scans.
+      const r2 = await loadAgentMetricsR2History(env, agentId, since, until, historyByTs, fields, ctx);
+      d1Fallback = parseBoolean(env.AGENT_METRICS_D1_FALLBACK ?? false, false);
+      if (d1Fallback) await loadAgentMetricsD1History(env, agentId, since, historyByTs);
+      source = r2.loaded ? (d1Fallback ? 'r2+d1-fallback' : 'r2') : (d1Fallback ? 'd1-fallback' : 'r2-empty');
+    } else {
+      // Broad public windows consume only persisted day rollups (fixed 30s
+      // buckets) plus the current buffered chunk. No raw hourly object is
+      // read or decoded by this path.
+      const rollup = await readPublicMetricRollups(env, agentId, since, until);
+      for (const warning of rollup.warnings) warnings.push(warning);
+      for (const point of rollup.points) {
+        const ts = Number(point?.ts || 0);
+        if (ts > 0) historyByTs.set(ts, point);
+      }
+      reportedRawCount = rollup.raw_count;
+      let buffered = { points: [] };
+      try {
+        buffered = await readBufferedAgentTelemetry(env, agentId, since, until);
+      } catch (_) {}
+      const livePoints = (buffered.points || []).filter(point => {
+        const ts = Number(point?.ts || 0);
+        return ts >= since && ts <= until;
+      });
+      if (livePoints.length) {
+        reportedRawCount += livePoints.length;
+        const liveRollup = buildMetricPublicRollup(livePoints, 30).points;
+        for (const point of liveRollup) {
+          if (point.ts >= since - 30 && point.ts <= until) historyByTs.set(point.ts, point);
+        }
+      }
+      source = rollup.days || livePoints.length ? 'r2-rollups' : 'r2-rollup-empty';
+    }
+  } else if (includeHistory && !env.ARCHIVE) {
+    d1Fallback = parseBoolean(env.AGENT_METRICS_D1_FALLBACK ?? true, true);
+    if (d1Fallback) await loadAgentMetricsD1History(env, agentId, since, historyByTs);
+    source = 'd1';
   }
   if (includeHistory && latest && latestTs >= since) {
     const latestPoint = toPoint(latest, latestTs, parseJsonSafe(latest.vps_info));
@@ -531,20 +572,21 @@ export async function getAgentMetrics(env, url, ctx = null) {
     // latest state; toPoint() now carries load5/load15/process/temperature/GPU
     // fields instead of replacing the newest bucket with a sparse point.
     historyByTs.set(latestTs, existing ? { ...existing, ...latestPoint, ts: latestTs } : latestPoint);
+    latestPointAdded = true;
   }
   const rawHistory = [...historyByTs.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([, pt]) => selectMetricFields(pt, fields));
   const history = compactMetricPoints(rawHistory, maxPoints);
-  const source = env.ARCHIVE
-    ? (r2.loaded ? (d1Fallback ? 'r2+d1-fallback' : 'r2') : (d1Fallback ? 'd1-fallback' : 'r2-empty'))
-    : 'd1';
+  const rawHistoryCount = source === 'r2-rollups' || source === 'r2-rollup-empty'
+    ? reportedRawCount + (latestPointAdded ? 1 : 0)
+    : rawHistory.length;
   const payload = {
     ok: true,
     latest: sanitizePublicAgentMetrics(latest, env),
     history: responseFormat === 'columns' ? [] : history,
-    history_raw_count: rawHistory.length,
-    history_downsampled: rawHistory.length > history.length,
+    history_raw_count: rawHistoryCount,
+    history_downsampled: rawHistoryCount > history.length,
     source,
     warnings,
   };
@@ -1037,32 +1079,14 @@ async function loadAgentMetricsD1History(env, agentId, since, historyByTs) {
   } catch (_) {}
 }
 
-async function loadAgentMetricsR2History(env, agentId, since, until, historyByTs, fields = null, ctx = null, budget = 0) {
+async function loadAgentMetricsR2History(env, agentId, since, until, historyByTs, fields = null, ctx = null) {
   if (!env.ARCHIVE) return { loaded: false, count: 0 };
-  // The public history endpoint bounds its response with compactMetricPoints,
-  // but the raw points were accumulated in memory first: a 168-hour window of
-  // a one-second-sampling agent builds a ~600k-point map before compression.
-  // Bucket points during accumulation so peak memory stays near the final
-  // response budget (2x maxPoints keeps thin windows untouched in practice).
-  const maxBudget = Number(budget) > 0 ? Number(budget) : 0;
-  const bucketSec = maxBudget
-    ? Math.max(1, Math.ceil(Math.max(1, Number(until) - Number(since)) / (maxBudget * 2)))
-    : 0;
-  const bucketSeen = maxBudget ? new Set() : null;
-  const keepPoint = (ts) => {
-    if (!maxBudget) return true;
-    const bucket = Math.floor(ts / bucketSec);
-    if (bucketSeen.has(bucket)) return false;
-    bucketSeen.add(bucket);
-    return true;
-  };
   const counts = await mapWithConcurrency(historyHours(since, until), 24, async (hour) => {
     let localCount = 0;
     const telemetry = await readR2Json(env, agentTelemetryHourKey(env, agentId, hour), null);
     const payload = telemetry?.metrics || await readR2Json(env, agentMetricsHourKey(env, agentId, hour), null);
     if (!telemetry) scheduleMetricPayloadUpgrade(env, agentId, hour, payload, ctx);
-    const rows = metricPointsFromPayload(payload, fields, (ts) => ts >= since && ts <= until && keepPoint(ts));
-    for (const point of rows) {
+    for (const point of metricPointsFromPayload(payload, fields)) {
       const ts = Number(point?.ts || 0);
       if (ts >= since && ts <= until) {
         historyByTs.set(ts, selectMetricFields(point, fields));
@@ -1074,7 +1098,7 @@ async function loadAgentMetricsR2History(env, agentId, since, until, historyByTs
   const buffered = await readBufferedAgentTelemetry(env, agentId, since, until).catch(() => ({ points: [] }));
   for (const point of buffered.points || []) {
     const ts = Number(point?.ts || 0);
-    if (ts >= since && ts <= until && keepPoint(ts)) historyByTs.set(ts, selectMetricFields(point, fields));
+    if (ts >= since && ts <= until) historyByTs.set(ts, selectMetricFields(point, fields));
   }
   const count = counts.reduce((a, b) => a + b, 0) + (buffered.points?.length || 0);
   return { loaded: count > 0, count };
@@ -1191,6 +1215,8 @@ export async function writeAgentTelemetryR2History(env, agentId, points = [], pi
       pings: { schema: 'nie-sla-agent-pings-hour-v2', series: pingPointsToSeries(mergedPings) },
       proxy_checks: { schema: 'nie-sla-proxy-checks-hour-v1', series: proxyCheckPointsToSeries(mergedProxyChecks) },
     }, { schema: 'nie-sla-agent-telemetry-hour-v1', agent_id: sanitizeAgentId(agentId), day: dayHour.day, hour: dayHour.hour });
+    await storePublicMetricRollupHour(env, agentId, hour, merged);
+    await storePublicPingRollupHour(env, agentId, hour, mergedPings);
     written += merged.length;
     pingWritten += mergedPings.length;
     proxyWritten += mergedProxyChecks.length;
@@ -1279,7 +1305,13 @@ export async function cleanupAgentMetricsR2(env, options = {}) {
         const listed = await env.ARCHIVE.list({ prefix, cursor, limit: 1000 });
         const stale = (listed.objects || []).map(obj => obj.key).filter(key => {
           const hour = hourFromAgentMetricsKey(key);
-          return hour && hour < cutoffHour;
+          if (hour) return hour < cutoffHour;
+          const rollupDay = publicRollupDayFromKey(key);
+          if (rollupDay) {
+            const start = Math.floor(Date.parse(`${rollupDay}T00:00:00.000Z`) / 1000);
+            return Number.isFinite(start) && start + 86400 <= cutoffHour;
+          }
+          return false;
         }).slice(0, Math.max(0, maxDeletes - deleted));
         for (let i = 0; i < stale.length; i += 100) await env.ARCHIVE.delete(stale.slice(i, i + 100));
         deleted += stale.length;
@@ -1347,6 +1379,44 @@ export async function readAgentLatestStatesR2(env, agentIds = []) {
     }
   });
   return Object.fromEntries(entries.filter(Boolean));
+}
+
+// Administrative migration for history written before rollups existed. It is
+// never reachable from anonymous routes and does bounded work per invocation.
+export async function backfillPublicHistoryRollups(env, options = {}) {
+  if (!env?.ARCHIVE || !env?.DB) throw new ApiError(503, '缺少 R2 或 D1 绑定');
+  const agentId = sanitizeAgentId(options.agent_id || options.agentId || '');
+  if (!agentId) throw new ApiError(400, '必须提供 agent_id');
+  const now = nowSec();
+  const currentHour = hourStartSec(now);
+  const requestedUntil = Number(options.until) > 0 ? Number(options.until) : now;
+  const untilHour = Math.min(hourStartSec(requestedUntil), currentHour - 3600);
+  const requestedSince = Number(options.since) > 0 ? Number(options.since) : untilHour - 24 * 3600 + 3600;
+  const maxHours = clamp(Number(options.max_hours || options.maxHours || 24), 1, 48);
+  const startHour = Math.max(hourStartSec(requestedSince), untilHour - (maxHours - 1) * 3600);
+  let hours = 0;
+  let metricPoints = 0;
+  let pingPoints = 0;
+  for (let hour = startHour; hour <= untilHour; hour += 3600) {
+    const dh = utcDayHour(hour);
+    let telemetry = null;
+    try {
+      telemetry = await readR2JsonStrict(env, agentTelemetryHourKey(env, agentId, hour));
+    } catch (error) {
+      throw new ApiError(502, `读取原始遥测小时失败（${dh.day}/${dh.hour}）`);
+    }
+    const metricsPayload = telemetry?.metrics || await readR2Json(env, agentMetricsHourKey(env, agentId, hour), null);
+    const pingsPayload = telemetry?.pings || await readR2Json(env, agentPingsHourKey(env, agentId, hour), null);
+    const points = metricPointsFromPayload(metricsPayload);
+    const pings = pingPointsFromPayload(pingsPayload);
+    if (!points.length && !pings.length) continue;
+    if (points.length) await storePublicMetricRollupHour(env, agentId, hour, points);
+    if (pings.length) await storePublicPingRollupHour(env, agentId, hour, pings);
+    metricPoints += points.length;
+    pingPoints += pings.length;
+    hours += 1;
+  }
+  return { ok: true, agent_id: agentId, hours, metric_points: metricPoints, ping_points: pingPoints, window_start_hour: startHour };
 }
 
 function hourFromAgentMetricsKey(key) {
@@ -1463,32 +1533,21 @@ export function metricPointsToColumns(points, fields = null) {
   };
 }
 
-export function metricPointsFromPayload(payload, fields = null, accept = null) {
+export function metricPointsFromPayload(payload, fields = null) {
   if (!payload) return [];
-  if (payload.series && Array.isArray(payload.series.dt)) return metricColumnsToPoints(payload.series, fields, accept);
-  const rows = Array.isArray(payload.points) ? payload.points : [];
-  const out = [];
-  for (const row of rows) {
-    const ts = Number(row?.ts || 0);
-    if (accept && !accept(ts)) continue;
-    out.push(selectMetricFields(row, fields));
-  }
-  return out;
+  if (payload.series && Array.isArray(payload.series.dt)) return metricColumnsToPoints(payload.series, fields);
+  return (Array.isArray(payload.points) ? payload.points : []).map(point => selectMetricFields(point, fields));
 }
 
-function metricColumnsToPoints(series, fields = null, accept = null) {
+function metricColumnsToPoints(series, fields = null) {
   const values = series?.values || {};
   const usedFields = Array.isArray(fields) && fields.length
     ? fields
     : Array.isArray(series?.fields) ? series.fields : Object.keys(values);
   const temperatureSensors = Array.isArray(series?.temperature_sensors) ? series.temperature_sensors : [];
   const t0 = Number(series?.t0 || 0);
-  const out = [];
-  const dt = series?.dt || [];
-  for (let index = 0; index < dt.length; index += 1) {
-    const ts = t0 + Number(dt[index] || 0);
-    if (accept && !accept(ts)) continue;
-    const point = { ts };
+  return (series?.dt || []).map((delta, index) => {
+    const point = { ts: t0 + Number(delta || 0) };
     for (const field of usedFields) point[field] = Number(values?.[field]?.[index] || 0);
     const sensors = temperatureSensors.flatMap((sensor) => {
       const id = String(sensor?.id || '').trim().slice(0, 64);
@@ -1505,9 +1564,8 @@ function metricColumnsToPoints(series, fields = null, accept = null) {
       }];
     });
     if (sensors.length) point.temperature_sensors = sensors;
-    out.push(point);
-  }
-  return out;
+    return point;
+  });
 }
 
 export function compactMetricPoints(points, maxPoints = 900) {
@@ -1643,73 +1701,33 @@ function pingKey(point) {
   return `${point.target_id}:${point.ts}`;
 }
 
-export async function loadAgentPingsR2History(env, agentId, since, until, out = [], ctx = null, options = {}) {
-  const maxPerTarget = Number(options?.maxPerTarget) > 0 ? Math.floor(Number(options.maxPerTarget)) : 0;
-  if (!env.ARCHIVE) return { loaded: false, count: 0, raw_count: 0, pings: out, stats: null };
+export async function loadAgentPingsR2History(env, agentId, since, until, out = [], ctx = null) {
+  if (!env.ARCHIVE) return { loaded: false, count: 0, pings: out };
   const id = sanitizeAgentId(agentId);
-  const spanSec = Math.max(1, Number(until) - Number(since));
-  const bucketSec = maxPerTarget > 0 ? Math.max(1, Math.ceil(spanSec / maxPerTarget)) : 0;
-  const buckets = new Map();
-  const rawStats = new Map();
-  let rawCount = 0;
-  const accept = (raw) => {
-    const normalized = normalizePingPoint(raw);
-    if (!normalized.target_id || normalized.ts < since || normalized.ts > until) return false;
-    rawCount += 1;
-    const stat = rawStats.get(normalized.target_id) || { target_id: normalized.target_id, total: 0, ok: 0 };
-    stat.total += 1;
-    stat.ok += Number(normalized.ok) === 1 ? 1 : 0;
-    rawStats.set(normalized.target_id, stat);
-    if (!bucketSec) { out.push(normalized); return true; }
-    // Aggregate while reading: dense windows never materialize or return one
-    // object per raw sample. The bucket keeps the success ratio and average
-    // latency so losses remain visible without returning tens of thousands of
-    // points to an anonymous caller.
-    const bucketKey = `${normalized.target_id}|${Math.floor((normalized.ts - since) / bucketSec)}`;
-    const bucket = buckets.get(bucketKey) || {
-      target_id: normalized.target_id, sumTs: 0, count: 0, okCount: 0,
-      latencySum: 0, latencyCount: 0,
-    };
-    bucket.sumTs += normalized.ts;
-    bucket.count += 1;
-    bucket.okCount += Number(normalized.ok) === 1 ? 1 : 0;
-    if (normalized.latency_ms != null) { bucket.latencySum += normalized.latency_ms; bucket.latencyCount += 1; }
-    buckets.set(bucketKey, bucket);
-    return true;
-  };
   await mapWithConcurrency(historyHours(since, until), 24, async (hour) => {
     let localCount = 0;
     const telemetry = await readR2Json(env, agentTelemetryHourKey(env, id, hour), null);
     const payload = telemetry?.pings || await readR2Json(env, agentPingsHourKey(env, id, hour), null);
     if (!telemetry) schedulePingPayloadUpgrade(env, id, hour, payload, ctx);
     for (const ping of pingPointsFromPayload(payload)) {
-      const before = rawCount;
-      accept(ping);
-      if (rawCount > before) localCount++;
+      const normalized = normalizePingPoint(ping);
+      if (normalized.target_id && normalized.ts >= since && normalized.ts <= until) {
+        out.push(normalized);
+        localCount++;
+      }
     }
     return localCount;
   });
   const buffered = await readBufferedAgentTelemetry(env, id, since, until).catch(() => ({ pings: [] }));
-  for (const ping of buffered.pings || []) accept(ping);
-  if (bucketSec) {
-    for (const bucket of buckets.values()) {
-      out.push({
-        target_id: bucket.target_id,
-        ts: Math.round(bucket.sumTs / bucket.count),
-        latency_ms: bucket.latencyCount ? Math.round(bucket.latencySum / bucket.latencyCount) : null,
-        ok: bucket.okCount === bucket.count ? 1 : 0,
-      });
-    }
+  for (const ping of buffered.pings || []) {
+    const normalized = normalizePingPoint(ping);
+    if (normalized.target_id && normalized.ts >= since && normalized.ts <= until) out.push(normalized);
   }
   const unique = new Map();
-  for (const ping of out) unique.set(maxPerTarget > 0 ? `${ping.target_id}|${Math.floor((ping.ts - since) / Math.max(1, bucketSec))}` : pingKey(ping), ping);
+  for (const ping of out) unique.set(pingKey(ping), ping);
   out.splice(0, out.length, ...[...unique.values()].sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id)));
-  const stats = [...rawStats.values()].sort((a, b) => a.target_id.localeCompare(b.target_id)).map((item) => ({
-    ...item,
-    lost: item.total - item.ok,
-    loss_rate: item.total ? Number((((item.total - item.ok) / item.total) * 100).toFixed(4)) : null,
-  }));
-  return { loaded: rawCount > 0, count: out.length, raw_count: rawCount, pings: out, stats };
+  const count = out.length;
+  return { loaded: count > 0, count, pings: out };
 }
 
 export function compactPingPointsByTarget(pings, maxPerTarget = 360) {

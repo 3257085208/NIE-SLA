@@ -411,7 +411,7 @@ await sendAgentMetrics(wssBuffer, socketB, {
 assert.equal((await readLatest(wssBuffer, 'vps-b')).cpu_percent, 99, 'a stale WSS message must not overwrite a newer latest state');
 
 await buffer.flushCompletedHours(currentHour + 4600);
-assert.equal(archive.puts, 1, 'multiple chunks in one completed hour use one R2 write');
+assert.equal(archive.rawPuts, 1, 'multiple chunks in one completed hour use one raw R2 write');
 assert.equal((await storage.list({ prefix: 'chunk:' })).size, 0);
 const payload = JSON.parse([...archive.objects.values()][0]);
 assert.equal(payload.metrics.series.dt.length, 2);
@@ -455,7 +455,7 @@ const legacyArchive = memoryR2();
 const legacyBuffer = new TelemetryBuffer({ storage: legacyStorage }, testEnv({ ARCHIVE: legacyArchive }));
 assert.equal((await legacyBuffer.read(completedHour + 3600, completedHour + 7199)).points.length, 1, 'legacy hour buffers remain readable');
 await legacyBuffer.flushCompletedHours(currentHour + 3600);
-assert.equal(legacyArchive.puts, 1, 'legacy hour buffers migrate to compact R2');
+assert.equal(legacyArchive.rawPuts, 1, 'legacy hour buffers migrate to compact R2');
 assert.equal((await legacyStorage.list({ prefix: 'hour:' })).size, 0);
 
 const crossStorage = memoryStorage();
@@ -467,7 +467,7 @@ await append(crossBuffer, {
   pings: [],
 });
 await crossBuffer.flushCompletedHours(currentHour + 3600);
-assert.equal(crossArchive.puts, 2, 'cross-hour input flushes into separate hourly objects');
+assert.equal(crossArchive.rawPuts, 2, 'cross-hour input flushes into separate hourly objects');
 
 const corruptStorage = memoryStorage();
 const corruptArchive = memoryR2();
@@ -490,11 +490,11 @@ const splitBuffer = new TelemetryBuffer({ storage: splitStorage }, testEnv({ ARC
 splitArchive.readable = false;
 await append(splitBuffer, { agent_id: 'vps-split', points: [{ ts: completedHour + 10, cpu: 77 }], pings: [] });
 assert.equal((await splitStorage.list({ prefix: 'chunk:' })).size, 1, 'split test must start with one buffered chunk');
-assert.equal(splitArchive.puts, 1, 'a HEAD/GET split still attempts the archive write');
+assert.equal(splitArchive.rawPuts, 1, 'a HEAD/GET split still attempts the archive write');
 assert.equal((await splitStorage.list({ prefix: 'chunk:' })).size, 1, 'a HEAD/GET split must retain the source chunk');
 splitArchive.readable = true;
 await splitBuffer.flushCompletedHours(currentHour + 4600);
-assert.equal(splitArchive.puts, 2, 'the retained chunk must retry after archive reads recover');
+assert.equal(splitArchive.rawPuts, 2, 'the retained chunk must retry after archive reads recover');
 assert.equal((await splitStorage.list({ prefix: 'chunk:' })).size, 0, 'the source chunk releases only after GET readback succeeds');
 
 const exportStorage = memoryStorage();
@@ -513,7 +513,7 @@ const originalFetch = globalThis.fetch;
 globalThis.fetch = async () => { throw new Error('export temporarily unavailable'); };
 await exportBuffer.flushCompletedHours(currentHour + 4600);
 globalThis.fetch = originalFetch;
-assert.equal(exportArchive.puts, 1, 'R2 remains authoritative when optional export fails');
+assert.equal(exportArchive.rawPuts, 1, 'R2 remains authoritative when optional export fails');
 assert.equal((await exportStorage.list({ prefix: 'chunk:' })).size, 0, 'export failure must not retain acknowledged ingest chunks');
 const exportRetries = await exportStorage.list({ prefix: 'export:' });
 assert.equal(exportRetries.size, 1, 'export failure retains an independent retry marker');
@@ -607,7 +607,7 @@ assert.equal(deleteOneResponse.ok, true);
 assert.equal((await scopedStorage.list({ prefix: 'chunk:' })).size, 1, 'deleting one Agent keeps other buffered chunks');
 assert.equal((await scopedBuffer.read(currentHour, currentHour + 3599, 'vps-one')).points.length, 0);
 await scopedBuffer.flushCompletedHours(currentHour + 4600);
-assert.equal(scopedArchive.puts, 1, 'only the surviving Agent hour is archived');
+assert.equal(scopedArchive.rawPuts, 1, 'only the surviving Agent hour is archived');
 assert.match([...scopedArchive.objects.keys()][0], /agent-metrics-v1\/vps-two\//);
 
 // Transitional migration: the shared stream instance pulls the former
@@ -677,7 +677,7 @@ assert.equal(legacyReadRequests.length, 1, 'migration runs once per Agent');
   const liveAfterFlush = await raceBuffer.read(completedHour, completedHour + 3599, 'vps-race');
   assert.deepEqual(liveAfterFlush.points.map(point => point.cpu), [99], 'a point appended during R2 flush must remain buffered');
   await raceBuffer.flushCompletedHours(currentHour + 3600);
-  const archived = JSON.parse([...raceArchive.objects.values()].at(-1));
+  const archived = JSON.parse([...raceArchive.objects.entries()].find(([key]) => key.includes('/vps-race/') && key.endsWith('/telemetry.json'))[1]);
   assert.deepEqual(archived.metrics.series.values.cpu, [1, 99], 'both the original and concurrently appended points must reach the archive');
   assert.equal((await raceStorage.list({ prefix: 'chunk:' })).size, 0, 'the flushed chunk is removed only after archiving both points');
 }
@@ -819,6 +819,7 @@ function memoryR2() {
   return {
     objects: new Map(),
     puts: 0,
+    rawPuts: 0,
     readable: true,
     async get(key) {
       if (!this.readable) return null;
@@ -827,6 +828,7 @@ function memoryR2() {
     },
     async put(key, body) {
       this.puts += 1;
+      if (String(key).endsWith('/telemetry.json')) this.rawPuts += 1;
       this.objects.set(key, String(body));
     },
   };

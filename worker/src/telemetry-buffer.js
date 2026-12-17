@@ -14,6 +14,7 @@ import { trafficSettingsFromTarget } from './traffic.js';
 import { pingTargetProtocol } from './ping-target-protocol.js';
 import { getCachedProxyControl, getProxyControlRows } from './admin/proxy-targets.js';
 import { decodeAgentMetricsProtobuf } from './telemetry-protobuf.js';
+import { storePublicMetricRollupHour, storePublicPingRollupHour } from './public-history-rollups.js';
 
 const HOUR_SEC = 3600;
 const CHUNK_SEC = 300;
@@ -1603,6 +1604,10 @@ async function flushHour(env, buffered) {
     || !persisted.metrics || !persisted.pings || !persisted.proxy_checks) {
     throw new Error(`R2 telemetry hour readback validation failed (${agentId} ${dayHour.day}/${dayHour.hour})`);
   }
+  // Materialize the bounded public projections in the same write path. Public
+  // readers consume these day rollups instead of decoding raw hourly history.
+  await storePublicMetricRollupHour(env, agentId, hour, merged.points);
+  await storePublicPingRollupHour(env, agentId, hour, merged.pings);
 }
 
 async function readR2Object(bucket, key) {
