@@ -212,11 +212,18 @@ export async function getAgentPings(env, url, ctx = null) {
       if (enabledTargetIds.has(String(point.target_id))) pointsByKey.set(key, point);
     }
     const statMap = new Map();
+    let rollupRawCount = 0;
     for (const stat of rollup.stats) {
       if (!enabledTargetIds.has(String(stat.target_id))) continue;
-      statMap.set(stat.target_id, { target_id: stat.target_id, total: Number(stat.total || 0), ok: Number(stat.ok || 0) });
+      const total = Number(stat.total || 0);
+      statMap.set(stat.target_id, { target_id: stat.target_id, total, ok: Number(stat.ok || 0) });
+      rollupRawCount += total;
     }
-    rawCount = rollup.raw_count;
+    // raw_count on the day rollup covers every stored target, including
+    // targets that are now disabled/hidden. The public payload must count the
+    // same enabled-target samples as the raw tier, so derive it from the
+    // included target stats instead.
+    rawCount = rollupRawCount;
     let buffered = { pings: [] };
     try { buffered = await readBufferedAgentTelemetry(env, agentId, since, until); } catch (_) {}
     const liveRaw = (buffered.pings || []).filter(ping => {
