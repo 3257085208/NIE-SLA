@@ -46,7 +46,9 @@ function bufferedEnv(states, extra = {}) {
       idFromName: (name) => name,
       get: () => ({
         async fetch() {
-          return new Response(JSON.stringify({ states, last_seen: {} }), {
+          // Match the real /fleet/latest envelope: the explicit ok flag is
+          // what lets readers distinguish a valid snapshot from a malformed one.
+          return new Response(JSON.stringify({ ok: true, states, last_seen: {} }), {
             headers: { 'content-type': 'application/json' },
           });
         },

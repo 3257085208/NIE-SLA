@@ -27,7 +27,13 @@ export async function readR2JsonResult(env, key) {
   try {
     const value = await decodeJsonBody(object);
     const etag = object.etag == null ? (object.httpEtag == null ? null : String(object.httpEtag)) : String(object.etag);
-    return { ok: true, found: true, value: value || null, key, etag: etag || null };
+    // Keep the historical result shape for minimal bindings/test doubles that
+    // do not expose an ETag. Real R2 objects always carry one, which enables
+    // conditional read-modify-write in updateR2JsonWithCas.
+    return {
+      ok: true, found: true, value: value || null, key,
+      ...(etag ? { etag } : {}),
+    };
   } catch (error) {
     return { ok: false, error: String(error?.message || error), key };
   }
