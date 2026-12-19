@@ -233,11 +233,16 @@ export async function runScheduledTasks(env, cron, options = {}) {
       results.status_stream_error = String(err?.message || err);
     }
   }
+  // Alert rules are a minute-level product promise (docs/zh-CN/06-alerts.md).
+  // They must not depend on a Worker probe having run: Agent-only targets
+  // (no_public_ip = 1) are never probed by the Worker, and a probe outage must
+  // not silence Agent offline / expiry / traffic alerts. Only the status
+  // snapshot stays gated on fresh probe work.
+  try { results.alerts = await measure('alerts', () => runAlertChecks(env)); } catch (err) { results.alerts_error = String(err?.message || err); }
   const hasCurrentStatus = historyProbeCount > 0 || Number(results.fast_status?.count || 0) > 0;
   if (!shouldRunScheduledFollowups(results.probe) && !hasCurrentStatus) {
     results.followups = { ok: true, skipped: true, reason: results.probe_error ? 'probe_failed' : 'no_targets_due' };
   } else {
-    try { results.alerts = await measure('alerts', () => runAlertChecks(env)); } catch (err) { results.alerts_error = String(err?.message || err); }
     try { results.status_snapshot = await measure('status_snapshot', () => writeStatusSnapshot(env)); } catch (err) { results.status_snapshot_error = String(err?.message || err); }
   }
   let runHourlyMaintenance = false;

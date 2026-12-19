@@ -80,6 +80,7 @@ done
 run_check "worker utility tests" node "$ROOT/worker/tests/utils.test.mjs"
 run_check "worker hardening tests" node "$ROOT/worker/tests/hardening.test.mjs"
 run_check "scheduled dispatch mode tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/scheduled-dispatch.test.mjs"
+run_check "scheduled alert reliability tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/audit-alerts-schedule.test.mjs"
 run_check "probe D1 write batch tests" node "$ROOT/worker/tests/probe-write-batch.test.mjs"
 run_check "probe quota idle and batch tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/quota-idle-batch.test.mjs"
 run_check "adaptive report and HTTP metrics tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/adaptive-report.test.mjs"
