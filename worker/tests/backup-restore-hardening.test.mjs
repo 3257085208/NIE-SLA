@@ -186,6 +186,10 @@ function deferred() {
   return { promise, resolve };
 }
 
+function countR2Prefix(archive, prefix) {
+  return [...archive.objects.keys()].filter(key => key.startsWith(prefix)).length;
+}
+
 function toBase64(bytes) { return Buffer.from(bytes).toString('base64'); }
 
 async function encryptBackupPayload(value, password) {
@@ -432,6 +436,60 @@ async function main() {
     // After terminal state a new restore is accepted again.
     const next = await submit(racer.env, { backup, mode: 'merge', confirm: 'RESTORE' });
     assert.equal((await driveToTerminal(racer.env, next.job_id)).status, 'succeeded');
+  }
+
+  // -------------------------------------------------------------------------
+  // BACKUP-05 (P2): replace-mode runtime R2 cleanup only knew five hard-coded
+  // prefixes. It never cleared probe-history-v1/ (written by
+  // probe-history-buffer with PROBE_HISTORY_R2_PREFIX) and ignored operator
+  // overrides for the history/agent-history/agent-state prefixes, so stale
+  // runtime history survived a replace restore.
+  // -------------------------------------------------------------------------
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env, archive } = await createEnv();
+    insertTarget(sqlite, 'old-target', 'Old Target', { type: 'tcp', no_public_ip: 1 });
+    archive.objects.set('probe-history-v1/old-target/2026-01-01.json', 'x');
+    archive.objects.set('probe-history-v1/old-target/2026-01-02.json', 'x');
+    archive.objects.set('keep/unrelated.json', '{"keep":true}');
+    const submitted = await submit(env, { backup, mode: 'replace', confirm: 'RESTORE', current_password: ADMIN_PASSWORD });
+    const job = await driveToTerminal(env, submitted.job_id);
+    assert.equal(job.status, 'succeeded');
+    assert.deepEqual(job.runtime_cleanup, { d1_cleared: true, r2_cleared: true, warnings: [] });
+    assert.equal(countR2Prefix(archive, 'probe-history-v1/'), 0, 'replace restore must clear probe-history-v1/ runtime history');
+    assert.equal(archive.objects.has('keep/unrelated.json'), true);
+  }
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env, archive } = await createEnv({
+      R2_HISTORY_PREFIX: 'custom-hist',
+      AGENT_R2_HISTORY_PREFIX: 'custom-agent-hist',
+      AGENT_R2_STATE_PREFIX: 'custom-agent-state',
+      PROBE_HISTORY_R2_PREFIX: 'custom-probe-history',
+      AGENT_METRICS_R2_PREFIX: 'custom-agent-metrics',
+    });
+    insertTarget(sqlite, 'old-target', 'Old Target', { type: 'tcp', no_public_ip: 1 });
+    for (const key of [
+      'custom-hist/2026-01-01/old-target.json',
+      'custom-agent-hist/a/2026-01-01/old-target.json',
+      'custom-agent-state/a.json',
+      'custom-probe-history/old-target/2026-01-01.json',
+      'custom-agent-metrics/a/2026-01-01.json',
+      // Defaults are not runtime prefixes when the deployment overrides them.
+      'history/default-must-stay.json',
+      'agent-metrics-v1/default-must-stay.json',
+      'keep/me.json',
+    ]) archive.objects.set(key, 'x');
+    const submitted = await submit(env, { backup, mode: 'replace', confirm: 'RESTORE', current_password: ADMIN_PASSWORD });
+    const job = await driveToTerminal(env, submitted.job_id);
+    assert.equal(job.status, 'succeeded');
+    assert.deepEqual(job.runtime_cleanup, { d1_cleared: true, r2_cleared: true, warnings: [] });
+    for (const prefix of ['custom-hist/', 'custom-agent-hist/', 'custom-agent-state/', 'custom-probe-history/', 'custom-agent-metrics/']) {
+      assert.equal(countR2Prefix(archive, prefix), 0, `replace restore must clear configured runtime prefix ${prefix}`);
+    }
+    assert.equal(archive.objects.has('history/default-must-stay.json'), true, 'non-configured default prefix must not be touched');
+    assert.equal(archive.objects.has('agent-metrics-v1/default-must-stay.json'), true, 'non-configured default metrics prefix must not be touched');
+    assert.equal(archive.objects.has('keep/me.json'), true);
   }
 
   console.log('backup restore hardening tests passed');

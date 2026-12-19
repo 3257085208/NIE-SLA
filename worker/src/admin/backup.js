@@ -1069,8 +1069,21 @@ async function runRuntimeCleanupStep(env, row, leaseToken) {
 }
 
 function runtimeR2Prefixes(env) {
-  const metricsPrefix = `${String(env.AGENT_METRICS_R2_PREFIX || 'agent-metrics-v1').replace(/^\/+|\/+$/g, '')}/`;
-  return ['history/', 'agent-history/', 'agent-state/', 'latency/v1/', metricsPrefix];
+  // Mirror the exact prefixes used by storage.js, telemetry-buffer.js,
+  // probe-history-buffer.js and the metrics readers. Replace-mode cleanup must
+  // follow operator overrides instead of deleting unrelated default prefixes.
+  const configuredPrefix = (value, fallback) => {
+    const cleaned = String(value || fallback).replace(/^\/+|\/+$/g, '');
+    return `${cleaned || fallback}/`;
+  };
+  return [...new Set([
+    configuredPrefix(env.R2_HISTORY_PREFIX, 'history'),
+    configuredPrefix(env.AGENT_R2_HISTORY_PREFIX, 'agent-history'),
+    configuredPrefix(env.AGENT_R2_STATE_PREFIX, 'agent-state'),
+    'latency/v1/',
+    configuredPrefix(env.PROBE_HISTORY_R2_PREFIX, 'probe-history-v1'),
+    configuredPrefix(env.AGENT_METRICS_R2_PREFIX, 'agent-metrics-v1'),
+  ])];
 }
 
 // ---------------------------------------------------------------------------
