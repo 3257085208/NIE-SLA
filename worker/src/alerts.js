@@ -1968,7 +1968,9 @@ function notificationContext(env, title, message, channel, alertCount) {
 
 export function renderNotificationTemplate(template, context, format = 'plain', target = 'telegram') {
   const normalizedFormat = target === 'email' ? normalizeEmailFormat(format) : normalizeTelegramFormat(format);
-  return String(template || '').replace(/\{\{(title|message|site_name|time|alert_count|channel)\}\}/g, (_, key) => {
+  // Mirror the validator and the webhook renderer: whitespace inside the
+  // braces is accepted on save ({{ title }}), so it must render too.
+  return String(template || '').replace(/\{\{\s*(title|message|site_name|time|alert_count|channel)\s*\}\}/g, (_, key) => {
     const value = String(context?.[key] ?? '');
     if (normalizedFormat === 'html') {
       const escaped = escapeMarkup(value);
