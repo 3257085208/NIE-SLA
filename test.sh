@@ -114,6 +114,7 @@ run_check "fast-status probe cadence tests" node --experimental-loader "$ROOT/wo
 run_check "probe latest_status read gating tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/probe-latest-status-read.test.mjs"
 run_check "probe run record throttling tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/probe-run-record.test.mjs"
 run_check "maintenance slot read-before-write tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/maintenance-slot.test.mjs"
+run_check "probe daily summary bucket accounting tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/probe-daily-summary.test.mjs"
 run_check "Agent R2 latest-state fallback tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/agent-state-r2-fallback.test.mjs"
 run_check "R2 state sync session tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/state-sync-session.test.mjs"
 run_check "state sync lease CAS tests" node "$ROOT/worker/tests/state-sync-lease-cas.test.mjs"

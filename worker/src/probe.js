@@ -237,11 +237,15 @@ export async function saveCheck(env, target, checkedAt, result, previous = null,
   let storedSummary = cachedDailySummaryBefore(previous, day, firstIncomingAt);
   if (!storedSummary) {
     const daySummaryKey = `${target.id}|${day}`;
-    storedSummary = missedPoints.length
-      ? await readCheckBucketDaySummary(env, target.id, day, firstIncomingAt)
-      : daySummaryCache.get(daySummaryKey) || await readCheckBucketDaySummary(env, target.id, day, firstIncomingAt);
-    if (daySummaryCache.size > 5000) daySummaryCache.clear();
-    daySummaryCache.set(daySummaryKey, storedSummary);
+    // The in-memory summary is only a valid prefix while every bucket it
+    // already counted lies strictly before the first bucket written now. A
+    // re-probe inside the same 5-minute bucket replaces that bucket's sample
+    // (fault-period probes run every 120s), so it must be re-read from the
+    // durable bucket source instead of being added a second time.
+    const cached = missedPoints.length ? null : daySummaryCache.get(daySummaryKey);
+    storedSummary = cached && Number(cached.updated_at || 0) < firstIncomingAt
+      ? cached
+      : await readCheckBucketDaySummary(env, target.id, day, firstIncomingAt);
   }
   const incomingSummary = dailySummaryFromPoints(incomingDayPoints);
   const dailySummary = {
