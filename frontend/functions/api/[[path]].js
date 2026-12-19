@@ -52,7 +52,7 @@ export async function onRequestOptions({ request }) {
   const headers = new Headers();
   const origin = request.headers.get('Origin');
   if (origin && origin === new URL(request.url).origin) headers.set('Access-Control-Allow-Origin', origin);
-  headers.set('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+  headers.set('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
   headers.set('Access-Control-Allow-Headers', 'Authorization,Content-Type,x-admin-session,x-theme-sha256');
   headers.set('Access-Control-Max-Age', '86400');
   headers.set('Vary', 'Origin');

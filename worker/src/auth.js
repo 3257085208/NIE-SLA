@@ -290,7 +290,7 @@ export function json(data, status = 200, env = null, extraHeaders = null) {
   // allowlist is configured, omit CORS headers instead.
   if (origin) {
     headers['access-control-allow-origin'] = origin;
-    headers['access-control-allow-methods'] = 'GET,POST,PATCH,DELETE,OPTIONS';
+    headers['access-control-allow-methods'] = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
     headers['access-control-allow-headers'] = 'content-type,authorization,x-admin-session,x-totp-code,x-theme-sha256,x-extension-filename,x-extension-sha256';
     headers['access-control-max-age'] = '86400';
   }
@@ -302,7 +302,7 @@ export function corsPreflight(env) {
   const origin = resolveCorsOrigin(env);
   if (origin) {
     headers['access-control-allow-origin'] = origin;
-    headers['access-control-allow-methods'] = 'GET,POST,PATCH,DELETE,OPTIONS';
+  headers['access-control-allow-methods'] = 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
     headers['access-control-allow-headers'] = 'content-type,authorization,x-admin-session,x-totp-code,x-theme-sha256,x-extension-filename,x-extension-sha256';
     headers['access-control-max-age'] = '86400';
   }
