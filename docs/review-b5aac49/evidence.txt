@@ -1,0 +1,130 @@
+r2-put: key=agent-metrics-v1/demo/public-rollups-v1/metrics/2026-01-01.json bodyBytes=417 encoding=none putSize=none readback=skipped
+r2-put: key=agent-metrics-v1/demo/public-rollups-v1/metrics/2026-01-01.json bodyBytes=682 encoding=none putSize=none readback=skipped
+serial [ '1767225600', '1767229200' ]
+r2-put: key=agent-metrics-v1/demo/public-rollups-v1/pings/2026-01-01.json bodyBytes=445 encoding=none putSize=none readback=skipped
+partial {
+  points: [ { target_id: 'ping', ts: 1767227400, latency_ms: 100, ok: 1 } ],
+  stats: [ { target_id: 'ping', total: 1, ok: 1, lost: 0, loss_rate: 0 } ],
+  raw_count: 1,
+  days: 1,
+  warnings: []
+}
+ping [ { target_id: 'ping', ts: 1767225600, latency_ms: 50, ok: 0 } ]
+temp 60
+fallback {
+  ok: true,
+  agent_id: 'demo',
+  hours: 0,
+  metric_points: 0,
+  ping_points: 0,
+  window_start_hour: 1767225600
+}
+24h midnight { uptime: 100, avgLatency: 0 }
+explicit null 30
+r2-put: key=agent-metrics-v1/demo/public-rollups-v1/pings/2026-01-01.json bodyBytes=361 encoding=none putSize=none readback=skipped
+inside bucket {
+  points: [ { target_id: 'ping', ts: 1767227400, latency_ms: 50, ok: 0 } ],
+  stats: [ { target_id: 'ping', total: 2, ok: 1, lost: 1, loss_rate: 50 } ],
+  raw_count: 2,
+  days: 1,
+  warnings: []
+}
+7d { uptime: 50, avgLatency: 0 }
+agent only { ok: true, skipped: true, reason: 'no_targets_due' } { ok: true, skipped: true, reason: 'disabled' }
+900 samples true 750 undefined undefined
+annual {
+  counted: 1,
+  monthly_total_cny: 8.33,
+  yearly_total_cny: 100,
+  expiring_30d: [],
+  unpriced_currencies: []
+}
+billing period 2026-01-01 2025-12-01
+[Object: null prototype] {
+  month: '2025-12-01',
+  active_day: '2025-12-31'
+}
+after reset [Object: null prototype] { rx_bytes: 0, last_rx_bytes: 100 }
+batch demo undefined 4
+batch demo,b 24 2
+r2-put: key=daily-summary/2026-01-11.json bodyBytes=127 encoding=none putSize=none readback=skipped
+4d archive {
+  ok: true,
+  key: 'daily-summary/2026-01-11.json',
+  summary_rows: 0,
+  incident_rows: 0
+}
+reconciled 1 open incidents against fresh successful probes
+recover delay 1200
+r2-put: key=daily-summary/2026-01-15.json bodyBytes=312 encoding=none putSize=none readback=skipped
+healthy archive {
+  ok: true,
+  key: 'daily-summary/2026-01-15.json',
+  summary_rows: 1,
+  incident_rows: 1
+}
+r2-put: key=daily-summary/2026-01-15.json bodyBytes=230 encoding=none putSize=none readback=skipped
+failed read archive {
+  ok: true,
+  key: 'daily-summary/2026-01-15.json',
+  summary_rows: 0,
+  incident_rows: 1
+}
+availability 1 1 [Object: null prototype] { seconds: 60 }
+{"diag":"drain","drained":2,"failCount":0,"agents":1}
+availability 2 0 [Object: null prototype] { seconds: 60 }
+replayed recovery [
+  [Object: null prototype] { started_at: 100, recovered_at: 200 },
+  [Object: null prototype] { started_at: 300, recovered_at: 200 }
+]
+queue write failed
+active [
+  [Object: null prototype] { rule_key: 'probe_down', status: 'active' }
+] pending null
+followup sent 0 calls 0
+UTC 15:59
+{"diag":"ph-read","target":"vps-0","points":0}
+{"diag":"ph-read","target":"vps-1","points":0}
+{"diag":"ph-read","target":"vps-2","points":0}
+{"diag":"ph-read","target":"vps-3","points":0}
+{"diag":"ph-read","target":"vps-4","points":0}
+{"diag":"ph-read","target":"vps-5","points":0}
+{"diag":"ph-read","target":"vps-6","points":0}
+{"diag":"ph-read","target":"vps-7","points":0}
+{"diag":"ph-read","target":"vps-8","points":0}
+{"diag":"ph-read","target":"vps-9","points":0}
+{"diag":"ph-read","target":"vps-10","points":0}
+{"diag":"ph-read","target":"vps-11","points":0}
+{"diag":"ph-read","target":"vps-12","points":0}
+{"diag":"ph-read","target":"vps-13","points":0}
+{"diag":"ph-read","target":"vps-14","points":0}
+{"diag":"ph-read","target":"vps-15","points":0}
+{"diag":"ph-read","target":"vps-16","points":0}
+{"diag":"ph-read","target":"vps-17","points":0}
+{"diag":"ph-read","target":"vps-18","points":0}
+{"diag":"ph-read","target":"vps-19","points":0}
+{"diag":"ph-read","target":"vps-dedupe","points":1}
+check bucket limit tests passed
+UTC 16:01
+{"diag":"ph-read","target":"vps-0","points":0}
+{"diag":"ph-read","target":"vps-1","points":0}
+{"diag":"ph-read","target":"vps-2","points":0}
+{"diag":"ph-read","target":"vps-3","points":0}
+{"diag":"ph-read","target":"vps-4","points":0}
+{"diag":"ph-read","target":"vps-5","points":0}
+{"diag":"ph-read","target":"vps-6","points":0}
+{"diag":"ph-read","target":"vps-7","points":0}
+{"diag":"ph-read","target":"vps-8","points":0}
+{"diag":"ph-read","target":"vps-9","points":0}
+{"diag":"ph-read","target":"vps-10","points":0}
+{"diag":"ph-read","target":"vps-11","points":0}
+{"diag":"ph-read","target":"vps-12","points":0}
+{"diag":"ph-read","target":"vps-13","points":0}
+{"diag":"ph-read","target":"vps-14","points":0}
+{"diag":"ph-read","target":"vps-15","points":0}
+{"diag":"ph-read","target":"vps-16","points":0}
+{"diag":"ph-read","target":"vps-17","points":0}
+{"diag":"ph-read","target":"vps-18","points":0}
+{"diag":"ph-read","target":"vps-19","points":0}
+{"diag":"ph-read","target":"vps-dedupe","points":1}
+check bucket limit tests passed
