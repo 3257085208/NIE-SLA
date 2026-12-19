@@ -658,15 +658,50 @@ fn run() -> Result<()> {
                     );
                 }
                 Err(err) => {
-                    upload_failures = upload_failures.saturating_add(1);
-                    retry_sec = next_upload_retry_sec(upload_failures);
-                    last_upload_failed = true;
-                    eprintln!(
-                        "{{\"ok\":false,\"error\":{},\"retry_sec\":{},\"upload_failures\":{}}}",
-                        json_string(&err.to_string()),
-                        retry_sec,
-                        upload_failures
-                    );
+                    if let Some(status) = terminal_upload_status(&err) {
+                        // A permanently rejected batch (invalid payload,
+                        // oversized body, ...) must not stay pinned at the
+                        // head of the queue: every later upload would resend
+                        // the same rejected prefix while newly sampled data
+                        // never gets reported. Drop exactly the in-flight
+                        // prefixes that were rejected and resume normal
+                        // cadence; retryable failures below keep the backlog.
+                        let rejected_samples = result.sample_count;
+                        let drop = rejected_samples.min(samples.len());
+                        samples.drain(0..drop);
+                        shrink_deque_capacity(&mut samples);
+                        if queue_tx
+                            .send(QueueCommand::AcknowledgeCount(rejected_samples))
+                            .is_err()
+                        {
+                            eprintln!(
+                                "{{\"ok\":false,\"queue_send_error\":\"writer thread stopped\"}}"
+                            );
+                        }
+                        drop_ping_prefix(&mut pings, result.ping_count);
+                        drop_proxy_prefix(&mut proxy_checks, result.proxy_count);
+                        upload_failures = 0;
+                        retry_sec = next_upload_retry_sec(1);
+                        last_upload_failed = false;
+                        eprintln!(
+                            "{{\"ok\":false,\"upload_rejected\":{},\"status\":{},\"dropped_samples\":{},\"dropped_pings\":{},\"dropped_proxy_checks\":{}}}",
+                            json_string(&err.to_string()),
+                            status,
+                            drop,
+                            result.ping_count,
+                            result.proxy_count
+                        );
+                    } else {
+                        upload_failures = upload_failures.saturating_add(1);
+                        retry_sec = next_upload_retry_sec(upload_failures);
+                        last_upload_failed = true;
+                        eprintln!(
+                            "{{\"ok\":false,\"error\":{},\"retry_sec\":{},\"upload_failures\":{}}}",
+                            json_string(&err.to_string()),
+                            retry_sec,
+                            upload_failures
+                        );
+                    }
                 }
             }
         }
@@ -3240,6 +3275,24 @@ fn next_upload_retry_sec(failure_count: u32) -> u64 {
         .min(UPLOAD_RETRY_MAX_SEC)
 }
 
+fn terminal_upload_status(error: &anyhow::Error) -> Option<u16> {
+    // Only statuses that say "this payload will never be accepted" are
+    // terminal. 401/403/404 are configuration problems that the next report
+    // can still deliver once fixed; 408/425/429 and 5xx are transient.
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<ureq::Error>()
+            .and_then(|inner| match inner {
+                ureq::Error::StatusCode(code)
+                    if matches!(*code, 400 | 413 | 415 | 422) =>
+                {
+                    Some(*code)
+                }
+                _ => None,
+            })
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 mod tests {
@@ -4023,6 +4076,49 @@ mod tests {
         assert_eq!(next_upload_retry_sec(4), 480);
         assert_eq!(next_upload_retry_sec(5), 900);
         assert_eq!(next_upload_retry_sec(u32::MAX), 900);
+    }
+
+    #[test]
+    fn terminal_upload_rejections_are_classified_without_dropping_retryable_errors() {
+        // 400/413/415/422 mean the Worker rejected this payload shape. Keeping
+        // such a batch at the head of the local queue pins every later report
+        // behind it forever (poison batch). Auth/configuration errors
+        // (401/403/404), throttling (408/425/429), server errors and transport
+        // failures must stay retryable so no queued samples are discarded.
+        for status in [400, 413, 415, 422] {
+            let error = http_error(
+                "POST",
+                "https://api.example.test/api/agent/metrics",
+                ureq::Error::StatusCode(status),
+            );
+            assert_eq!(
+                terminal_upload_status(&error),
+                Some(status),
+                "status {status} permanently rejects the uploaded batch"
+            );
+        }
+        for status in [401, 403, 404, 408, 425, 429, 500, 502, 503] {
+            let error = http_error(
+                "POST",
+                "https://api.example.test/api/agent/metrics",
+                ureq::Error::StatusCode(status),
+            );
+            assert_eq!(
+                terminal_upload_status(&error),
+                None,
+                "status {status} must keep the local backlog for retry"
+            );
+        }
+        let transport = http_error(
+            "POST",
+            "https://api.example.test/api/agent/metrics",
+            ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        );
+        assert_eq!(terminal_upload_status(&transport), None);
+        assert_eq!(
+            terminal_upload_status(&anyhow!("parse metrics response JSON")),
+            None
+        );
     }
 
     #[test]
