@@ -520,11 +520,13 @@ export class ProbeHistoryBuffer {
   }
 
   async archiveDayPersisted(targetId, day) {
-    const meta = await this.state.storage.get('meta');
+    const meta = targetId ? null : await this.state.storage.get('meta');
     const resolvedTargetId = sanitizeId(targetId || meta?.target_id);
     try {
       const key = probeHistoryKey(this.env, resolvedTargetId, day);
-      if (typeof this.env.ARCHIVE.head === 'function' && !(await this.env.ARCHIVE.head(key))) return false;
+      // verifyR2Json already performs the GET and validates existence plus
+      // schema/target/day/points. The extra HEAD was a second billed Class B
+      // operation that could only repeat the same missing-object answer.
       const payload = await verifyR2Json(this.env, key, (value) => value && typeof value === 'object' && !Array.isArray(value)
         && String(value.target_id || '') === resolvedTargetId && String(value.day || '') === day && Array.isArray(value.points));
       return Boolean(payload);

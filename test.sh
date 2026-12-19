@@ -138,6 +138,7 @@ run_check "probe history dead-letter maintenance tests" node "$ROOT/worker/tests
 run_check "probe history shared-hub tests" node "$ROOT/worker/tests/probe-history-hub.test.mjs"
 run_check "probe history archive CAS tests" node "$ROOT/worker/tests/probe-history-archive-cas.test.mjs"
 run_check "probe history retry idempotency tests" node "$ROOT/worker/tests/probe-history-retry-idempotent.test.mjs"
+run_check "probe history confirmation single-read tests" node "$ROOT/worker/tests/probe-history-confirm-single-read.test.mjs"
 run_check "probe bucket shard limits" node "$ROOT/worker/tests/check-buckets-limits.test.mjs"
 run_check "incident reconcile tests" node "$ROOT/worker/tests/incident-reconcile.test.mjs"
 run_check "public status stream tests" node "$ROOT/worker/tests/status-stream.test.mjs"
