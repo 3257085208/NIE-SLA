@@ -830,6 +830,7 @@ const MAX_TRAFFIC_COUNTER_BYTES = 1e15;
 // protection for late reports carrying an older cumulative counter.
 const TRAFFIC_REBOOT_UPTIME_DROP_SEC = 120;
 const TRAFFIC_BOOT_EPOCH_TOLERANCE_SEC = 300;
+const TRAFFIC_PERSIST_MAX_RETRIES = 2;
 
 function trafficTableSupportsUptime(latest) {
   if (latest && typeof latest === 'object') {
@@ -1094,7 +1095,10 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
   const flushInterval = clamp(Number(env.TRAFFIC_PERSIST_INTERVAL_SEC || 1800), 300, 3600);
   const countersContinuous = latest?.last_rx_bytes != null && latest?.last_tx_bytes != null
     && rxRaw >= Number(latest.last_rx_bytes) && txRaw >= Number(latest.last_tx_bytes);
-  if (row && row.active_day === today && countersContinuous && !boot.reboot && Number(row.updated_at || 0) > ts - flushInterval) return;
+  const retryAttempt = Number(options?._trafficRetry || 0);
+  // A contention retry already knows an earlier writer consumed the throttle
+  // window; it must persist the remaining delta instead of being skipped again.
+  if (row && row.active_day === today && countersContinuous && !boot.reboot && retryAttempt === 0 && Number(row.updated_at || 0) > ts - flushInterval) return;
 
   if (row) {
     const crossedDay = Boolean(row.active_day && row.active_day !== today);
@@ -1133,7 +1137,13 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
     const results = await env.DB.batch(statements);
     const updateResult = results[results.length - 1];
     if (Number(updateResult?.meta?.changes || 0) < 1) {
-      return;
+      // Another writer advanced the baseline or active day between our read
+      // and this compare-and-set. Re-read and apply the remaining cumulative
+      // delta instead of dropping this report's increment until the next one.
+      if (retryAttempt < TRAFFIC_PERSIST_MAX_RETRIES) {
+        return persistAgentTraffic(env, agentId, metrics, ts, { ...options, _trafficRetry: retryAttempt + 1 });
+      }
+      return { persisted: false, reason: 'contention' };
     }
   } else {
     const daily = await dailyTrafficSum(env, agentId, settings.period_start, settings.period_end);
@@ -1145,7 +1155,16 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
     const statements = [];
     if (latest?.active_day && latest.active_day !== today) {
       const finalize = finalizeTrafficDayStatement(env, agentId, latest, ts);
-      if (finalize) statements.push(finalize);
+      if (finalize) {
+        statements.push(finalize);
+        // Consume the old row's active-day slice in the same batch. Otherwise
+        // a second concurrent first report of the new period could finalize
+        // the same day_rx_bytes again (ON CONFLICT adds), double-counting the
+        // previous day in the rebuild ledger.
+        statements.push(env.DB.prepare(`UPDATE agent_traffic_monthly SET active_day = NULL, day_rx_bytes = 0, day_tx_bytes = 0
+          WHERE agent_id = ? AND month = ? AND active_day IS ? AND last_rx_bytes IS ? AND last_tx_bytes IS ?`)
+          .bind(agentId, latest.month, latest.active_day, latest.last_rx_bytes ?? null, latest.last_tx_bytes ?? null));
+      }
     }
     const updatedAt = Math.max(ts, (Number(latest?.updated_at || 0) || 0) + (latest ? 1 : 0));
     const hasUptimeColumns = await detectTrafficTableUptimeColumns(env, latest);
@@ -1170,7 +1189,14 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
     try {
       await env.DB.batch(statements);
     } catch (error) {
-      if (/unique|constraint/i.test(String(error?.message || error))) return;
+      if (/unique|constraint/i.test(String(error?.message || error))) {
+        // A concurrent first report for a new period created the row first.
+        // Retry against that row so this report's higher counter is not lost.
+        if (retryAttempt < TRAFFIC_PERSIST_MAX_RETRIES) {
+          return persistAgentTraffic(env, agentId, metrics, ts, { ...options, _trafficRetry: retryAttempt + 1 });
+        }
+        return { persisted: false, reason: 'contention' };
+      }
       throw error;
     }
   }

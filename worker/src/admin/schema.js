@@ -185,8 +185,11 @@ export async function ensureV6Schema(env) {
     // Additive nullable metadata for uptime-verified counter reboot detection.
     // Old Workers ignore these columns; old rows stay NULL and keep the legacy
     // monotonic baseline behaviour until the next report adopts boot evidence.
-    await runOptionalSchemaChange(env, `ALTER TABLE agent_traffic_monthly ADD COLUMN last_uptime_sec INTEGER`);
-    await runOptionalSchemaChange(env, `ALTER TABLE agent_traffic_monthly ADD COLUMN last_counter_at INTEGER`);
+    const trafficTable = await env.DB.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_traffic_monthly'`).first().catch(() => null);
+    if (trafficTable?.name) {
+      await runOptionalSchemaChange(env, `ALTER TABLE agent_traffic_monthly ADD COLUMN last_uptime_sec INTEGER`);
+      await runOptionalSchemaChange(env, `ALTER TABLE agent_traffic_monthly ADD COLUMN last_counter_at INTEGER`);
+    }
     await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`)
       .bind(RESTORE_JOBS_SCHEMA_MARKER, nowSec()).run();
     await markSchemaBundleReady(env);

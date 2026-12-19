@@ -599,7 +599,7 @@ async function main() {
     assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'restore_jobs'").get().count, 1, 'legacy early-return path must create restore_jobs');
     assert.equal(database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'index' AND name = 'idx_restore_jobs_status'").get().count, 1);
     assert.equal(database.prepare("SELECT value FROM app_meta WHERE key = 'schema:worker-v38-restore-jobs'").get()?.value, '1');
-    assert.match(database.prepare("SELECT value FROM app_meta WHERE key = 'schema:worker-bundle'").get()?.value || '', /^v39-/);
+    assert.match(database.prepare("SELECT value FROM app_meta WHERE key = 'schema:worker-bundle'").get()?.value || '', /^v40-/);
   }
 
   console.log('async backup restore job tests passed');
