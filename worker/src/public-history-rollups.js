@@ -82,7 +82,7 @@ export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_RO
     const bucketStart = Math.floor(ts / resolution) * resolution;
     let bucket = buckets.get(bucketStart);
     if (!bucket) {
-      bucket = { ts: bucketStart, count: 0, sums: {}, sensorSums: new Map() };
+      bucket = { ts: bucketStart, count: 0, sums: {}, counts: {}, sensorSums: new Map() };
       buckets.set(bucketStart, bucket);
     }
     bucket.count += 1;
@@ -90,6 +90,7 @@ export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_RO
       const value = finiteNumber(point?.[key]);
       if (value == null) continue;
       bucket.sums[key] = (bucket.sums[key] || 0) + value;
+      bucket.counts[key] = (bucket.counts[key] || 0) + 1;
     }
     for (const sensor of normalizeSensorList(point?.temperature_sensors)) {
       let entry = bucket.sensorSums.get(sensor.id);
@@ -110,7 +111,10 @@ export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_RO
         if (!OPTIONAL_TEMP_KEYS.has(key)) point[key] = 0;
         continue;
       }
-      point[key] = round2(bucket.sums[key] / bucket.count);
+      // Optional temperatures are only present on some samples; divide by the
+      // number of samples that actually carried the field instead of the whole
+      // bucket, otherwise missing sensor readings dilute the average to zero.
+      point[key] = round2(bucket.sums[key] / bucket.counts[key]);
     }
     const sensors = [...bucket.sensorSums.values()].map(sensor => ({
       id: sensor.id,

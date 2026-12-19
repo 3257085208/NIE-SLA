@@ -120,6 +120,7 @@ run_check "public history rollup CAS concurrency tests" node "$ROOT/worker/tests
 run_check "public history rollup hour boundary tests" node "$ROOT/worker/tests/public-history-rollups-boundary.test.mjs"
 run_check "public ping rollup target count tests" node "$ROOT/worker/tests/public-history-pings-target-count.test.mjs"
 run_check "public history rollup window bucket count tests" node "$ROOT/worker/tests/public-history-rollups-window-counts.test.mjs"
+run_check "public history metric rollup average tests" node "$ROOT/worker/tests/public-history-rollups-metric-averages.test.mjs"
 run_check "telemetry last-seen heartbeat tests" node "$ROOT/worker/tests/telemetry-last-seen.test.mjs"
 run_check "R2 S3 facade tests" node "$ROOT/worker/tests/r2s3.test.mjs"
 run_check "R2 conditional write and checksum tests" node "$ROOT/worker/tests/r2-conditional-write.test.mjs"
