@@ -1457,16 +1457,23 @@ export async function readBufferedAgentLatestState(env, agentId) {
   return body?.state && typeof body.state === 'object' && !Array.isArray(body.state) ? body.state : null;
 }
 
-export async function readFleetLatestSnapshot(env) {
-  if (!env.TELEMETRY_BUFFER) return { states: {}, lastSeen: {} };
+export async function readFleetLatestSnapshot(env, options = {}) {
+  // Default shape stays { states, lastSeen } for compatibility. Alert
+  // evaluation opts into `withStatus` so it can tell a failed/unavailable
+  // fleet read apart from a genuinely empty fleet (the D1 mirror fallback
+  // must never be mistaken for a failed-heartbeat answer).
+  const withStatus = options?.withStatus === true;
+  const empty = () => (withStatus ? { states: {}, lastSeen: {}, available: false } : { states: {}, lastSeen: {} });
+  if (!env.TELEMETRY_BUFFER) return empty();
   const stub = env.TELEMETRY_BUFFER.get(env.TELEMETRY_BUFFER.idFromName(agentMetricsStreamInstance(env)));
   const response = await stub.fetch('https://nie-sla.internal/fleet/latest', { headers: internalRequestHeaders(env) });
-  if (!response.ok) return { states: {}, lastSeen: {} };
-  const body = await response.json().catch(() => ({}));
-  return {
-    states: body?.states && typeof body.states === 'object' && !Array.isArray(body.states) ? body.states : {},
-    lastSeen: body?.last_seen && typeof body.last_seen === 'object' && !Array.isArray(body.last_seen) ? body.last_seen : {},
-  };
+  if (!response.ok) return empty();
+  const body = await response.json().catch(() => null);
+  const valid = Boolean(body && typeof body === 'object' && body.ok === true);
+  const states = valid && body.states && typeof body.states === 'object' && !Array.isArray(body.states) ? body.states : {};
+  const lastSeen = valid && body.last_seen && typeof body.last_seen === 'object' && !Array.isArray(body.last_seen) ? body.last_seen : {};
+  if (!withStatus) return { states, lastSeen };
+  return { states, lastSeen, available: valid };
 }
 
 export async function readFleetLatestAgentStates(env) {

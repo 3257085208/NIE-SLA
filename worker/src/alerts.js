@@ -221,11 +221,14 @@ async function runAlertChecksLocked(env, options, settings, channels, lease) {
     env.DB.prepare(`SELECT * FROM alert_state`).all(),
     // The heartbeat is read whenever the telemetry DO is bound: it feeds the
     // offline rule even for deployments that keep the D1 state mirror enabled.
-    env.TELEMETRY_BUFFER ? readFleetLatestSnapshot(env).catch((error) => {
+    // `withStatus` distinguishes "DO unavailable" (heartbeat unknown) from an
+    // empty fleet so a throttled D1 mirror cannot cause false offline alerts.
+    env.TELEMETRY_BUFFER ? readFleetLatestSnapshot(env, { withStatus: true }).catch((error) => {
       console.error('Alert buffered Agent metrics unavailable:', String(error?.message || error));
-      return { states: {}, lastSeen: {} };
-    }) : Promise.resolve({ states: {}, lastSeen: {} }),
+      return { states: {}, lastSeen: {}, available: false };
+    }) : Promise.resolve({ states: {}, lastSeen: {}, available: false }),
   ]);
+  const heartbeatAvailable = !env.TELEMETRY_BUFFER || bufferedSnapshot.available === true;
   const bufferedMetrics = bufferedAgentStateEnabled(env) ? bufferedSnapshot.states : {};
 
   const alertEnv = Object.create(env);
@@ -275,7 +278,7 @@ async function runAlertChecksLocked(env, options, settings, channels, lease) {
     await collectProbeDownAlert(alertEnv, targetSettings, target, latest, now, messages, maxMessages);
     if (messages.length >= maxMessages) break;
     const heartbeatAt = Number(lastSeenByAgent.get(agentId) || 0);
-    await collectOfflineAlert(alertEnv, targetSettings, target, metric, heartbeatAt, now, messages, maxMessages);
+    await collectOfflineAlert(alertEnv, targetSettings, target, metric, heartbeatAt, now, messages, maxMessages, heartbeatAvailable);
     if (messages.length >= maxMessages) break;
     await collectMetricAlerts(alertEnv, targetSettings, target, metric, now, messages, maxMessages);
     if (messages.length >= maxMessages) break;
@@ -510,7 +513,7 @@ async function collectProbeDownAlert(env, settings, target, latest, now, message
   }
 }
 
-async function collectOfflineAlert(env, settings, target, metric, heartbeatAt, now, messages, maxMessages) {
+async function collectOfflineAlert(env, settings, target, metric, heartbeatAt, now, messages, maxMessages, heartbeatAvailable = true) {
   const ruleKey = 'agent_offline';
   const thresholdSec = clamp(Number(settings.offline_minutes || 10), 1, 1440) * 60;
   // Both the D1 state mirror (written at most every 900s since v1.1.93) and the
@@ -519,9 +522,15 @@ async function collectOfflineAlert(env, settings, target, metric, heartbeatAt, n
   // online Agents look offline in the 600-1200s window. The heartbeat recorded
   // on every accepted report is the authoritative "last reported" clock; the
   // state timestamp is kept as a fallback for D1-only deployments.
-  const seenAt = Math.max(metricUpdatedAtSec(metric), Math.floor(Number(heartbeatAt) || 0));
   const label = targetLabel(target);
   const state = await getAlertState(env, target.id, ruleKey);
+  // Telemetry DO bound but the snapshot read failed: the authoritative
+  // heartbeat is unknown. The D1 mirror is throttled far beyond the offline
+  // threshold, so neither opening a new offline alert nor clearing an active
+  // one (recovery) can be concluded from it. Keep the existing state intact
+  // and re-evaluate on the next run once the snapshot is readable again.
+  if (!heartbeatAvailable) return;
+  const seenAt = Math.max(metricUpdatedAtSec(metric), Math.floor(Number(heartbeatAt) || 0));
   if (!seenAt) {
     // No metrics row and no heartbeat at all: an active offline alert for this
     // target can never observe a recovery, so clear it instead of pinning it
