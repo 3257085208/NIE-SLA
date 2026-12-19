@@ -1,4 +1,4 @@
-import { sanitizeAgentId, clamp, dayFromSec, nowSec, retentionSeconds, parseBoolean, publicCachePrivacyVersion, sanitizePublicAgentMetrics, MAX_AGENT_PAYLOAD_BYTES } from './utils.js';
+import { sanitizeAgentId, clamp, dayFromSec, nowSec, retentionSeconds, parseBoolean, publicCachePrivacyVersion, sanitizePublicAgentMetrics, MAX_AGENT_PAYLOAD_BYTES, trafficPeriodFromResetDay } from './utils.js';
 import { summarizeTraffic, summarizeTrafficWithPending, trafficSettingsFromTarget, hasTrafficBaseline } from './traffic.js';
 import { ApiError, requireAgentForId, requireAnyAgent, safeJson, json, internalScheduleSecret } from './auth.js';
 import { readR2Json, readR2JsonStrict, writeR2Json } from './storage.js';
@@ -968,7 +968,13 @@ export async function rebuildAgentTrafficPeriod(env, agentId, target = null, ts 
 }
 
 export async function persistAgentTraffic(env, agentId, metrics, ts, options = {}) {
-  const settings = options?.settings || await agentTrafficSettings(env, agentId, ts);
+  // Buffered WSS reports are drained in batches with a settings snapshot taken
+  // at drain time. Re-derive the billing period from the report's own receipt
+  // timestamp so a report received just before a period boundary is still
+  // booked into the period that was active when it arrived.
+  const settings = options?.settings
+    ? { ...options.settings, ...trafficPeriodFromResetDay(env, options.settings.reset_day, ts) }
+    : await agentTrafficSettings(env, agentId, ts);
   if (!settings.enabled) return { persisted: false, reason: 'disabled' };
   if (!env.DB || !agentId) return;
   const rxRaw = Number(metrics?.net?.rx_bytes);
