@@ -33,6 +33,7 @@ export function decodeAgentMetricsProtobuf(input) {
     agent_label: '',
     agent_version: '',
     capabilities: null,
+    agent_process: null,
     metrics: null,
   };
   let version = 0;
@@ -57,6 +58,11 @@ export function decodeAgentMetricsProtobuf(input) {
       case 6:
         body.metrics = decodeMetrics(reader.message());
         break;
+      case 7:
+        // Additive envelope field: the JSON payload carries the same value in
+        // its top-level agent_process object. Older Agents omit it.
+        body.agent_process = decodeAgentProcess(reader.message());
+        break;
       default:
         reader.skip(wire);
     }
@@ -64,6 +70,16 @@ export function decodeAgentMetricsProtobuf(input) {
   if (version !== 1) throw new Error('不支持的 Agent Protobuf 协议版本');
   if (!body.metrics || typeof body.metrics !== 'object') throw new Error('缺少 metrics 对象');
   return body;
+}
+
+function decodeAgentProcess(reader) {
+  const value = { rss_bytes: 0 };
+  while (!reader.done()) {
+    const [field, wire] = reader.key();
+    if (field === 1) value.rss_bytes = reader.varint();
+    else reader.skip(wire);
+  }
+  return value;
 }
 
 function decodeMetrics(reader) {

@@ -46,9 +46,22 @@ const frame = concat([
   stringField(4, 'v1.1.22'),
   bytesField(5, new TextEncoder().encode('{"protocol":1}')),
   messageField(6, metrics),
+  messageField(7, [varintField(1, 73400320)]),
 ]);
 
 const decoded = decodeAgentMetricsProtobuf(frame);
+// Additive envelope field 7 mirrors the JSON payload's top-level
+// agent_process.rss_bytes. Before this was encoded, protobuf WSS reports
+// silently dropped the Agent's self-reported RSS, so the metric_agent_rss
+// alert could never fire for protobuf-configured Agents.
+assert.deepEqual(decoded.agent_process, { rss_bytes: 73400320 });
+// Older Agents that do not send field 7 remain valid and normalize to null.
+const decodedWithoutProcess = decodeAgentMetricsProtobuf(concat([
+  varintField(1, 1),
+  stringField(2, 'agent-a'),
+  messageField(6, metrics),
+]));
+assert.equal(decodedWithoutProcess.agent_process, null);
 assert.equal(decoded.agent_id, 'agent-a');
 assert.equal(decoded.agent_label, 'Agent A');
 assert.equal(decoded.agent_version, 'v1.1.22');

@@ -1640,12 +1640,13 @@ fn submit(
     metrics: Metrics,
     body_buffer: Vec<u8>,
 ) -> Result<(WsSubmitResponse, Vec<u8>)> {
+    let agent_process_rss = platform::self_process_rss_bytes();
     let payload = serde_json::json!({
         "agent_id": cfg.agent_id,
         "agent_label": cfg.agent_label,
         "agent_version": format!("v{}", AGENT_VERSION),
         "capabilities": manager::reported_capabilities(cfg),
-        "agent_process": { "rss_bytes": platform::self_process_rss_bytes() },
+        "agent_process": { "rss_bytes": agent_process_rss },
         "metrics": metrics_json(&metrics),
     });
     let url = format!("{}/api/agent/metrics", cfg.api.trim_end_matches('/'));
@@ -1660,6 +1661,7 @@ fn submit(
             &format!("v{}", AGENT_VERSION),
             &payload["capabilities"],
             &metrics,
+            agent_process_rss,
         )
     });
     if let Some(uploader) = ws {

@@ -18,6 +18,7 @@ pub(crate) fn encode_payload(
     agent_version: &str,
     capabilities: &Value,
     metrics: &Metrics,
+    agent_process_rss: Option<u64>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     field_varint(&mut out, 1, PROTOCOL_VERSION);
@@ -28,6 +29,14 @@ pub(crate) fn encode_payload(
         field_bytes(&mut out, 5, &bytes);
     }
     field_message(&mut out, 6, &encode_metrics(metrics));
+    // Additive field 7: mirrors the JSON payload's top-level
+    // agent_process.rss_bytes (the metric_agent_rss alert input). Older
+    // Workers skip unknown envelope fields, so this stays backward compatible.
+    if let Some(rss_bytes) = agent_process_rss {
+        let mut process = Vec::new();
+        field_varint(&mut process, 1, rss_bytes);
+        field_message(&mut out, 7, &process);
+    }
     out
 }
 
@@ -344,6 +353,7 @@ mod tests {
             "v1.1.22",
             &serde_json::json!({"protocol": 1}),
             &metrics,
+            Some(73_400_320),
         );
         let json_payload = serde_json::json!({
             "agent_id": "agent-a",
@@ -357,5 +367,24 @@ mod tests {
         assert_eq!(payload[0], 0x08);
         assert!(payload.len() < 256);
         assert!(payload.len() < json_payload.len());
+        // Field 7 (agent_process) carries varint field 1 = rss_bytes.
+        let expected = {
+            let mut process = Vec::new();
+            field_varint(&mut process, 1, 73_400_320);
+            let mut out = Vec::new();
+            field_message(&mut out, 7, &process);
+            out
+        };
+        assert!(payload.windows(expected.len()).any(|window| window == expected.as_slice()));
+        // Agents without a readable RSS value omit the field entirely.
+        let without_rss = encode_payload(
+            "agent-a",
+            "Agent A",
+            "v1.1.22",
+            &serde_json::json!({"protocol": 1}),
+            &metrics,
+            None,
+        );
+        assert!(!without_rss.windows(expected.len()).any(|window| window == expected.as_slice()));
     }
 }
