@@ -1102,10 +1102,28 @@ async function runCleanupStep(env, row, leaseToken) {
     const name = remaining[0];
     try {
       await env.DB.prepare(`DROP TABLE IF EXISTS "${name}"`).run();
+      delete cleanup.drop_attempts[name];
+      cleanup.dropped.push(name);
     } catch (error) {
-      progress.cleanup_warnings.push(`暂存表 ${name} 清理失败：${String(error?.message || error)}`);
+      const reason = String(error?.message || error);
+      if (/no such table/i.test(reason)) {
+        delete cleanup.drop_attempts[name];
+        cleanup.dropped.push(name);
+      } else {
+        // Do not mark a table as dropped when DROP actually failed: retrying
+        // on the next advance step removes transient leaks. Give up only
+        // after the same bounded attempt count used for payload deletion.
+        const attempts = Number(cleanup.drop_attempts[name] || 0) + 1;
+        cleanup.drop_attempts[name] = attempts;
+        if (attempts >= RESTORE_CLEANUP_ATTEMPTS) {
+          cleanup.dropped.push(name);
+          const warning = `暂存表 ${name} 清理失败：${reason}`;
+          if (!progress.cleanup_warnings.includes(warning)) progress.cleanup_warnings.push(warning);
+          const exhausted = `暂存表 ${name} 多次清理失败，已停止重试。`;
+          if (!progress.cleanup_warnings.includes(exhausted)) progress.cleanup_warnings.push(exhausted);
+        }
+      }
     }
-    cleanup.dropped.push(name);
     await persistJobStep(env, jobId, leaseToken, { phase: row.phase, progress });
     return publicRestoreJob(await loadRestoreJob(env, jobId));
   }
@@ -1261,6 +1279,7 @@ function normalizeProgress(progress, plan) {
   if (!Array.isArray(out.adjustments)) out.adjustments = [];
   if (!out.cleanup) out.cleanup = {};
   if (!Array.isArray(out.cleanup.dropped)) out.cleanup.dropped = [];
+  if (!out.cleanup.drop_attempts || typeof out.cleanup.drop_attempts !== 'object' || Array.isArray(out.cleanup.drop_attempts)) out.cleanup.drop_attempts = {};
   if (!Array.isArray(out.cleanup_warnings)) out.cleanup_warnings = [];
   if (out.tables_total == null) out.tables_total = (plan.table_order || []).length;
   return out;

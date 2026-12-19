@@ -515,6 +515,50 @@ async function main() {
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM agent_contacts').get().count, 0, 'replace restore must clear agent_contacts');
   }
 
+  // -------------------------------------------------------------------------
+  // BACKUP-07 (P2): cleanup marked a shadow table as dropped even when DROP
+  // TABLE threw (non-"no such table"). The job then finalized successfully
+  // with a warning while the restore_stage_* table was leaked permanently.
+  // Transient failures must be retried; only bounded exhaustion may give up.
+  // -------------------------------------------------------------------------
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env, archive } = await createEnv();
+    insertTarget(sqlite, 'live-keep', 'Live Keep', { type: 'tcp', no_public_ip: 1 });
+    const submitted = await submit(env, { backup, mode: 'merge', confirm: 'RESTORE' });
+    const atCleanup = await driveToPhase(env, submitted.job_id, 'finalizing');
+    assert.equal(atCleanup.phase, 'finalizing');
+    assert.ok(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count > 0);
+    let injected = false;
+    const flakyEnv = {
+      ...env,
+      DB: {
+        prepare(sql) {
+          const inner = env.DB.prepare(sql);
+          return {
+            bind(...params) { inner.bind(...params); return this; },
+            async run() {
+              if (!injected && /^DROP TABLE IF EXISTS "restore_stage_/.test(sql)) {
+                injected = true;
+                throw new Error('injected transient stage drop failure');
+              }
+              return await inner.run();
+            },
+            async all() { return await inner.all(); },
+            async first() { return await inner.first(); },
+          };
+        },
+        async batch(statements) { return await env.DB.batch(statements); },
+      },
+    };
+    const finished = await driveToTerminal(flakyEnv, submitted.job_id);
+    assert.equal(injected, true);
+    assert.equal(finished.status, 'succeeded');
+    assert.deepEqual(finished.cleanup_warnings || [], [], 'a transient drop failure that later succeeds must not leak a cleanup warning');
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count, 0, 'failed DROP TABLE must be retried until the shadow table is gone');
+    assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
+  }
+
   console.log('backup restore hardening tests passed');
 }
 
