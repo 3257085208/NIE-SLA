@@ -30,6 +30,10 @@ function pathParam(v) { try { return decodeURIComponent(String(v || '')); } catc
 
 const adminSessionCache = new WeakMap();
 const latencyInFlight = new Map();
+// Restore status/cancel polling has dedicated D1 limits below (600/min and
+// 20/min). The blanket 30/min non-Agent limiter made any restore requiring
+// more than ~28 bounded steps impossible to monitor from one IP.
+const RESTORE_JOB_POLL_PATH = /^\/api\/backup\/restore\/[a-f0-9]{32}(?:\/cancel)?$/;
 async function withAdmin(request, env) {
   const cached = adminSessionCache.get(request);
   if (cached?.env === env) return cached.session;
@@ -384,7 +388,7 @@ async function dispatchStatic(env, url, request, ctx) {
   }
 
 
-  if (!isAgentApiPath(path) && path !== '/api/debug/usage-summary') {
+  if (!isAgentApiPath(path) && path !== '/api/debug/usage-summary' && !RESTORE_JOB_POLL_PATH.test(path)) {
     // Never pick the durable D1 write branch from an unvalidated request
     // header: a forged Authorization: Bearer value used to force one
     // rate_limits INSERT per anonymous request.
