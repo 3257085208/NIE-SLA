@@ -333,7 +333,7 @@ export async function processAgentMetricsPayload(env, body, ctx = null, expected
   }
 
   if (options.wss !== true) {
-    const trafficTask = persistAgentTraffic(env, agentId, metrics, ts)
+    const trafficTask = persistAgentTraffic(env, agentId, { net: metrics?.net, uptime_sec: state?.uptime_sec ?? metrics?.uptime_sec }, ts)
       .catch((err) => console.error('persistAgentTraffic failed:', String(err?.message || err)));
     // The offline alert must track real report arrivals, not the 900s-throttled
     // D1 state mirror, so the HTTP fallback records its own heartbeat.
@@ -824,6 +824,72 @@ function filterTelemetryBatch(samples, pings, proxyChecks, now) {
 }
 
 const MAX_TRAFFIC_COUNTER_BYTES = 1e15;
+// A genuine OS reboot makes both uptime and the boot epoch (report time minus
+// uptime) move in opposite directions from any same-boot delayed report. The
+// thresholds tolerate ordinary clock/network jitter without weakening replay
+// protection for late reports carrying an older cumulative counter.
+const TRAFFIC_REBOOT_UPTIME_DROP_SEC = 120;
+const TRAFFIC_BOOT_EPOCH_TOLERANCE_SEC = 300;
+
+function trafficTableSupportsUptime(latest) {
+  if (latest && typeof latest === 'object') {
+    return Object.prototype.hasOwnProperty.call(latest, 'last_uptime_sec')
+      && Object.prototype.hasOwnProperty.call(latest, 'last_counter_at');
+  }
+  return null;
+}
+
+async function detectTrafficTableUptimeColumns(env, latest) {
+  const known = trafficTableSupportsUptime(latest);
+  if (known !== null) return known;
+  try {
+    const info = await env.DB.prepare(`PRAGMA table_info(agent_traffic_monthly)`).all();
+    const columns = info?.results || [];
+    return columns.some((column) => column?.name === 'last_uptime_sec')
+      && columns.some((column) => column?.name === 'last_counter_at');
+  } catch (_) {
+    return false;
+  }
+}
+
+function classifyTrafficBoot(row, rxRaw, txRaw, uptimeRaw, ts) {
+  const uptimeValue = Number(uptimeRaw);
+  const uptimeSec = Number.isFinite(uptimeValue) && uptimeValue > 0 ? Math.floor(uptimeValue) : null;
+  const storedUptime = Number(row?.last_uptime_sec);
+  const storedCounterAt = Number(row?.last_counter_at);
+  const hasHistory = Number.isFinite(storedUptime) && storedUptime > 0
+    && Number.isFinite(storedCounterAt) && storedCounterAt > 0;
+  const rxDropped = hasTrafficBaseline(row?.last_rx_bytes) && Math.floor(rxRaw) < Math.floor(Number(row.last_rx_bytes));
+  const txDropped = hasTrafficBaseline(row?.last_tx_bytes) && Math.floor(txRaw) < Math.floor(Number(row.last_tx_bytes));
+  const rawDropped = rxDropped || txDropped;
+  if (!hasHistory) {
+    return {
+      rxDropped: false, txDropped: false, reboot: false, staleBoot: false,
+      nextUptime: uptimeSec, nextCounterAt: uptimeSec === null ? null : ts,
+    };
+  }
+  if (uptimeSec === null) {
+    // Legacy Agents without uptime evidence keep the proven monotonic-baseline
+    // replay protection and must not erase the stored boot metadata.
+    return { rxDropped, txDropped, reboot: false, staleBoot: false, nextUptime: storedUptime, nextCounterAt: storedCounterAt };
+  }
+  const storedEpoch = storedCounterAt - storedUptime;
+  const incomingEpoch = ts - uptimeSec;
+  if (incomingEpoch < storedEpoch - TRAFFIC_BOOT_EPOCH_TOLERANCE_SEC) {
+    // A delayed/retried report from a previous boot can surface after the new
+    // boot lowered the baseline; it must never be credited as new traffic.
+    return { rxDropped, txDropped, reboot: false, staleBoot: true, nextUptime: storedUptime, nextCounterAt: storedCounterAt };
+  }
+  const reboot = rawDropped
+    && uptimeSec < storedUptime - TRAFFIC_REBOOT_UPTIME_DROP_SEC
+    && incomingEpoch > storedEpoch + TRAFFIC_BOOT_EPOCH_TOLERANCE_SEC;
+  const newer = reboot || ts >= storedCounterAt;
+  return {
+    rxDropped, txDropped, reboot, staleBoot: false,
+    nextUptime: newer ? uptimeSec : storedUptime,
+    nextCounterAt: newer ? ts : storedCounterAt,
+  };
+}
 
 async function agentTrafficSettings(env, agentId, ts = nowSec()) {
   let row = null;
@@ -942,24 +1008,49 @@ export async function rebuildAgentTrafficPeriod(env, agentId, target = null, ts 
     : (Number.isFinite(currentTxRaw) ? Math.floor(currentTxRaw) : null);
   const latestUpdatedAt = Number(latest?.updated_at || 0) || 0;
   const updatedAt = Math.max(ts, latestUpdatedAt + (latest && latest.month !== settings.month ? 1 : 0));
-  await env.DB.prepare(`INSERT INTO agent_traffic_monthly
-    (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(agent_id, month) DO UPDATE SET
-      rx_bytes = excluded.rx_bytes,
-      tx_bytes = excluded.tx_bytes,
-      last_rx_bytes = excluded.last_rx_bytes,
-      last_tx_bytes = excluded.last_tx_bytes,
-      active_day = excluded.active_day,
-      day_rx_bytes = excluded.day_rx_bytes,
-      day_tx_bytes = excluded.day_tx_bytes,
-      updated_at = excluded.updated_at`)
-    .bind(
-      id, settings.month, Math.floor(daily.rx + activeRx), Math.floor(daily.tx + activeTx),
-      pendingRx > 0 ? Math.floor(currentRxRaw) : baselineRx,
-      pendingTx > 0 ? Math.floor(currentTxRaw) : baselineTx,
-      latest?.active_day || dayFromSec(ts, env), activeRx, activeTx, updatedAt,
-    ).run();
+  const carryUptime = trafficTableSupportsUptime(latest) === true;
+  const rebuiltBaselineRx = pendingRx > 0 ? Math.floor(currentRxRaw) : baselineRx;
+  const rebuiltBaselineTx = pendingTx > 0 ? Math.floor(currentTxRaw) : baselineTx;
+  if (carryUptime) {
+    await env.DB.prepare(`INSERT INTO agent_traffic_monthly
+      (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at, last_uptime_sec, last_counter_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id, month) DO UPDATE SET
+        rx_bytes = excluded.rx_bytes,
+        tx_bytes = excluded.tx_bytes,
+        last_rx_bytes = excluded.last_rx_bytes,
+        last_tx_bytes = excluded.last_tx_bytes,
+        active_day = excluded.active_day,
+        day_rx_bytes = excluded.day_rx_bytes,
+        day_tx_bytes = excluded.day_tx_bytes,
+        updated_at = excluded.updated_at,
+        last_uptime_sec = excluded.last_uptime_sec,
+        last_counter_at = excluded.last_counter_at`)
+      .bind(
+        id, settings.month, Math.floor(daily.rx + activeRx), Math.floor(daily.tx + activeTx),
+        rebuiltBaselineRx, rebuiltBaselineTx,
+        latest?.active_day || dayFromSec(ts, env), activeRx, activeTx, updatedAt,
+        latest?.last_uptime_sec ?? null, latest?.last_counter_at ?? null,
+      ).run();
+  } else {
+    await env.DB.prepare(`INSERT INTO agent_traffic_monthly
+      (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(agent_id, month) DO UPDATE SET
+        rx_bytes = excluded.rx_bytes,
+        tx_bytes = excluded.tx_bytes,
+        last_rx_bytes = excluded.last_rx_bytes,
+        last_tx_bytes = excluded.last_tx_bytes,
+        active_day = excluded.active_day,
+        day_rx_bytes = excluded.day_rx_bytes,
+        day_tx_bytes = excluded.day_tx_bytes,
+        updated_at = excluded.updated_at`)
+      .bind(
+        id, settings.month, Math.floor(daily.rx + activeRx), Math.floor(daily.tx + activeTx),
+        rebuiltBaselineRx, rebuiltBaselineTx,
+        latest?.active_day || dayFromSec(ts, env), activeRx, activeTx, updatedAt,
+      ).run();
+  }
   return summarizeTraffic({
     rx_bytes: daily.rx + activeRx,
     tx_bytes: daily.tx + activeTx,
@@ -986,37 +1077,59 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
     .bind(agentId, month).first();
   const latest = row || await env.DB.prepare(`SELECT * FROM agent_traffic_monthly WHERE agent_id = ? ORDER BY updated_at DESC, month DESC LIMIT 1`)
     .bind(agentId).first();
-  const deltaRx = rawTrafficDelta(rxRaw, latest?.last_rx_bytes);
-  const deltaTx = rawTrafficDelta(txRaw, latest?.last_tx_bytes);
+  const boot = classifyTrafficBoot(latest, rxRaw, txRaw, metrics?.uptime_sec, ts);
+  if (boot.staleBoot) return { persisted: false, reason: 'stale_boot_replay' };
+  let deltaRx = rawTrafficDelta(rxRaw, latest?.last_rx_bytes);
+  let deltaTx = rawTrafficDelta(txRaw, latest?.last_tx_bytes);
+  let nextBaselineRx = hasTrafficBaseline(latest?.last_rx_bytes) ? Math.max(Math.floor(Number(latest.last_rx_bytes)), Math.floor(rxRaw)) : Math.floor(rxRaw);
+  let nextBaselineTx = hasTrafficBaseline(latest?.last_tx_bytes) ? Math.max(Math.floor(Number(latest.last_tx_bytes)), Math.floor(txRaw)) : Math.floor(txRaw);
+  if (boot.reboot) {
+    // Counters restarted from zero with the OS. Adopt the new generation's
+    // counter as baseline instead of holding the previous boot's high-water
+    // mark; only the direction that fell below its old baseline is reset.
+    if (boot.rxDropped) { deltaRx = 0; nextBaselineRx = Math.floor(rxRaw); }
+    if (boot.txDropped) { deltaTx = 0; nextBaselineTx = Math.floor(txRaw); }
+  }
   const today = dayFromSec(ts, env);
   const flushInterval = clamp(Number(env.TRAFFIC_PERSIST_INTERVAL_SEC || 1800), 300, 3600);
   const countersContinuous = latest?.last_rx_bytes != null && latest?.last_tx_bytes != null
     && rxRaw >= Number(latest.last_rx_bytes) && txRaw >= Number(latest.last_tx_bytes);
-  if (row && row.active_day === today && countersContinuous && Number(row.updated_at || 0) > ts - flushInterval) return;
+  if (row && row.active_day === today && countersContinuous && !boot.reboot && Number(row.updated_at || 0) > ts - flushInterval) return;
 
   if (row) {
     const crossedDay = Boolean(row.active_day && row.active_day !== today);
     // A replayed/late report can carry an older, lower cumulative counter.
     // Never move the baseline backwards: otherwise the next genuine report is
-    // counted from the lowered value and its bytes are double-counted.
-    const nextBaselineRx = hasTrafficBaseline(row.last_rx_bytes) ? Math.max(Math.floor(Number(row.last_rx_bytes)), Math.floor(rxRaw)) : Math.floor(rxRaw);
-    const nextBaselineTx = hasTrafficBaseline(row.last_tx_bytes) ? Math.max(Math.floor(Number(row.last_tx_bytes)), Math.floor(txRaw)) : Math.floor(txRaw);
+    // counted from the lowered value and its bytes are double-counted. Only
+    // the uptime-verified reboot path above may lower it.
     const statements = [];
     if (crossedDay) {
       const finalize = finalizeTrafficDayStatement(env, agentId, row, ts);
       if (finalize) statements.push(finalize);
     }
-    statements.push(env.DB.prepare(`UPDATE agent_traffic_monthly SET
-      rx_bytes = rx_bytes + ?, tx_bytes = tx_bytes + ?, last_rx_bytes = ?, last_tx_bytes = ?,
-      active_day = ?, day_rx_bytes = ?, day_tx_bytes = ?, updated_at = ?
-      WHERE agent_id = ? AND month = ? AND active_day IS ? AND last_rx_bytes IS ? AND last_tx_bytes IS ?`)
-      .bind(
-        deltaRx, deltaTx, nextBaselineRx, nextBaselineTx, today,
-        crossedDay || !row.active_day ? deltaRx : Math.max(0, Number(row.day_rx_bytes || 0) || 0) + deltaRx,
-        crossedDay || !row.active_day ? deltaTx : Math.max(0, Number(row.day_tx_bytes || 0) || 0) + deltaTx,
-        ts, agentId, month,
-        row.active_day ?? null, row.last_rx_bytes ?? null, row.last_tx_bytes ?? null,
-      ));
+    const dayRx = crossedDay || !row.active_day ? deltaRx : Math.max(0, Number(row.day_rx_bytes || 0) || 0) + deltaRx;
+    const dayTx = crossedDay || !row.active_day ? deltaTx : Math.max(0, Number(row.day_tx_bytes || 0) || 0) + deltaTx;
+    if (trafficTableSupportsUptime(row)) {
+      statements.push(env.DB.prepare(`UPDATE agent_traffic_monthly SET
+        rx_bytes = rx_bytes + ?, tx_bytes = tx_bytes + ?, last_rx_bytes = ?, last_tx_bytes = ?,
+        active_day = ?, day_rx_bytes = ?, day_tx_bytes = ?, updated_at = ?, last_uptime_sec = ?, last_counter_at = ?
+        WHERE agent_id = ? AND month = ? AND active_day IS ? AND last_rx_bytes IS ? AND last_tx_bytes IS ?`)
+        .bind(
+          deltaRx, deltaTx, nextBaselineRx, nextBaselineTx, today, dayRx, dayTx, ts,
+          boot.nextUptime, boot.nextCounterAt, agentId, month,
+          row.active_day ?? null, row.last_rx_bytes ?? null, row.last_tx_bytes ?? null,
+        ));
+    } else {
+      statements.push(env.DB.prepare(`UPDATE agent_traffic_monthly SET
+        rx_bytes = rx_bytes + ?, tx_bytes = tx_bytes + ?, last_rx_bytes = ?, last_tx_bytes = ?,
+        active_day = ?, day_rx_bytes = ?, day_tx_bytes = ?, updated_at = ?
+        WHERE agent_id = ? AND month = ? AND active_day IS ? AND last_rx_bytes IS ? AND last_tx_bytes IS ?`)
+        .bind(
+          deltaRx, deltaTx, nextBaselineRx, nextBaselineTx, today, dayRx, dayTx, ts,
+          agentId, month,
+          row.active_day ?? null, row.last_rx_bytes ?? null, row.last_tx_bytes ?? null,
+        ));
+    }
     const results = await env.DB.batch(statements);
     const updateResult = results[results.length - 1];
     if (Number(updateResult?.meta?.changes || 0) < 1) {
@@ -1035,15 +1148,25 @@ export async function persistAgentTraffic(env, agentId, metrics, ts, options = {
       if (finalize) statements.push(finalize);
     }
     const updatedAt = Math.max(ts, (Number(latest?.updated_at || 0) || 0) + (latest ? 1 : 0));
-    const nextBaselineRx = hasTrafficBaseline(latest?.last_rx_bytes) ? Math.max(Math.floor(Number(latest.last_rx_bytes)), Math.floor(rxRaw)) : Math.floor(rxRaw);
-    const nextBaselineTx = hasTrafficBaseline(latest?.last_tx_bytes) ? Math.max(Math.floor(Number(latest.last_tx_bytes)), Math.floor(txRaw)) : Math.floor(txRaw);
-    statements.push(env.DB.prepare(`INSERT INTO agent_traffic_monthly
-      (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(
-        agentId, month, Math.floor(daily.rx + carriedRx + deltaRx), Math.floor(daily.tx + carriedTx + deltaTx),
-        nextBaselineRx, nextBaselineTx, today, activeRx, activeTx, updatedAt,
-      ));
+    const hasUptimeColumns = await detectTrafficTableUptimeColumns(env, latest);
+    if (hasUptimeColumns) {
+      statements.push(env.DB.prepare(`INSERT INTO agent_traffic_monthly
+        (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at, last_uptime_sec, last_counter_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(
+          agentId, month, Math.floor(daily.rx + carriedRx + deltaRx), Math.floor(daily.tx + carriedTx + deltaTx),
+          nextBaselineRx, nextBaselineTx, today, activeRx, activeTx, updatedAt,
+          boot.nextUptime, boot.nextCounterAt,
+        ));
+    } else {
+      statements.push(env.DB.prepare(`INSERT INTO agent_traffic_monthly
+        (agent_id, month, rx_bytes, tx_bytes, last_rx_bytes, last_tx_bytes, active_day, day_rx_bytes, day_tx_bytes, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(
+          agentId, month, Math.floor(daily.rx + carriedRx + deltaRx), Math.floor(daily.tx + carriedTx + deltaTx),
+          nextBaselineRx, nextBaselineTx, today, activeRx, activeTx, updatedAt,
+        ));
+    }
     try {
       await env.DB.batch(statements);
     } catch (error) {

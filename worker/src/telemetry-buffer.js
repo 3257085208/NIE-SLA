@@ -509,6 +509,7 @@ export class TelemetryBuffer {
         pings: result?.mapped_pings || [],
         proxy_checks: result?.mapped_proxy_checks || [],
         net: result?.net || null,
+        uptime_sec: result?.latest_state?.uptime_sec ?? payload?.metrics?.uptime_sec ?? null,
       };
       const control = await this.readControlSnapshot(agentId);
       const scopedControl = control
@@ -780,7 +781,7 @@ export class TelemetryBuffer {
         for (const item of group) {
           if (item.net && !drainState(item).trafficPersisted) {
             try {
-              const outcome = await persistAgentTraffic(this.env, agentId, { net: item.net }, item.ts, trafficSettings ? { settings: trafficSettings } : {});
+              const outcome = await persistAgentTraffic(this.env, agentId, { net: item.net, uptime_sec: item.uptime_sec ?? item.state?.uptime_sec }, item.ts, trafficSettings ? { settings: trafficSettings } : {});
               drainState(item).trafficPersisted = true;
               // Traffic is disabled for this target: there is no non-idempotent
               // D1 effect to checkpoint, so avoid rewriting the whole report just

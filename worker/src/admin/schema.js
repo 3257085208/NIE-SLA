@@ -22,7 +22,7 @@ const RESTORE_JOBS_SCHEMA_MARKER = 'schema:worker-v38-restore-jobs';
 // Cold isolates verify one row instead of re-reading all individual markers.
 // Bump this value whenever a new migration/marker is added below.
 const SCHEMA_BUNDLE_MARKER = 'schema:worker-bundle';
-const SCHEMA_BUNDLE_VERSION = 'v39-20261217-restore-jobs';
+const SCHEMA_BUNDLE_VERSION = 'v40-20261220-traffic-reboot';
 
 function createRestoreJobsTableSql(ifNotExists = false) {
   return `CREATE TABLE ${ifNotExists ? 'IF NOT EXISTS ' : ''}restore_jobs (
@@ -182,6 +182,11 @@ export async function ensureV6Schema(env) {
     // would ever receive the table; keep it idempotent and marked.
     await runOptionalSchemaChange(env, createRestoreJobsTableSql(true));
     await runOptionalSchemaChange(env, `CREATE INDEX IF NOT EXISTS idx_restore_jobs_status ON restore_jobs(status, updated_at)`);
+    // Additive nullable metadata for uptime-verified counter reboot detection.
+    // Old Workers ignore these columns; old rows stay NULL and keep the legacy
+    // monotonic baseline behaviour until the next report adopts boot evidence.
+    await runOptionalSchemaChange(env, `ALTER TABLE agent_traffic_monthly ADD COLUMN last_uptime_sec INTEGER`);
+    await runOptionalSchemaChange(env, `ALTER TABLE agent_traffic_monthly ADD COLUMN last_counter_at INTEGER`);
     await env.DB.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES (?, '1', ?) ON CONFLICT(key) DO UPDATE SET value='1', updated_at=excluded.updated_at`)
       .bind(RESTORE_JOBS_SCHEMA_MARKER, nowSec()).run();
     await markSchemaBundleReady(env);
@@ -339,12 +344,16 @@ export async function ensureV6Schema(env) {
     day_rx_bytes INTEGER NOT NULL DEFAULT 0,
     day_tx_bytes INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
+    last_uptime_sec INTEGER,
+    last_counter_at INTEGER,
     PRIMARY KEY (agent_id, month)
   )`).run();
   for (const stmt of [
     'ALTER TABLE agent_traffic_monthly ADD COLUMN active_day TEXT',
     'ALTER TABLE agent_traffic_monthly ADD COLUMN day_rx_bytes INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE agent_traffic_monthly ADD COLUMN day_tx_bytes INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE agent_traffic_monthly ADD COLUMN last_uptime_sec INTEGER',
+    'ALTER TABLE agent_traffic_monthly ADD COLUMN last_counter_at INTEGER',
   ]) {
     await runOptionalSchemaChange(env, stmt);
   }
