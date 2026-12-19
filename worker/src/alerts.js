@@ -1598,7 +1598,13 @@ async function drainPendingDeliveries(env, settings, channels, queue, backoff, n
       pendingOps?.push({ type: 'remove', key: pendingDeliveryKey(entry), created_at: entry.created_at });
       continue;
     }
-    if (Number(entry.next_at || 0) > now) {
+    // A channel-level backoff is authoritative for every queued payload of
+    // that channel. Without this check a failed entry updated the backoff but
+    // the next due entry in the same loop was still sent immediately, turning
+    // one cron run into up to PENDING_DELIVERIES_MAX requests against a down
+    // channel (and a crash between the two meta writes bypassed the window).
+    const channelNextAt = Number(backoff[entry.channel]?.next_at || 0);
+    if (Number(entry.next_at || 0) > now || channelNextAt > now) {
       kept.push(entry);
       continue;
     }
@@ -1636,7 +1642,11 @@ async function drainPendingDeliveries(env, settings, channels, queue, backoff, n
       pendingOps?.push({ type: 'remove', key: pendingDeliveryKey(entry), created_at: entry.created_at });
       continue;
     }
-    const updated = { ...entry, attempts, next_at: now + channelRetryDelaySec(attempts), last_error: sanitizeAlertError(result.error) };
+    // Schedule from the recorded channel failure count, not from the entry's
+    // own retry count: the first retry failure is already the channel's 2nd
+    // consecutive failure and must wait 600s, not 300s.
+    const recordedNextAt = Number(backoff[entry.channel]?.next_at || 0) || now + channelRetryDelaySec(attempts);
+    const updated = { ...entry, attempts, next_at: recordedNextAt, last_error: sanitizeAlertError(result.error) };
     kept.push(updated);
     pendingOps?.push({ type: 'update', key: pendingDeliveryKey(entry), created_at: entry.created_at, entry: { ...updated } });
   }

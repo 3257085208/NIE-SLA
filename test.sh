@@ -146,6 +146,7 @@ run_check "alert channel tests" node "$ROOT/worker/tests/alerts-channels.test.mj
 run_check "deployment hardening diagnostics tests" node "$ROOT/worker/tests/deployment-warnings.test.mjs"
 run_check "alert delivery backoff tests" node "$ROOT/worker/tests/alerts-delivery-backoff.test.mjs"
 run_check "alert offline heartbeat tests" node "$ROOT/worker/tests/alerts-offline-heartbeat.test.mjs"
+run_check "alert retry backoff scheduling tests" node "$ROOT/worker/tests/audit-alerts-backoff.test.mjs"
 run_check "admin reset tool" node --check "$ROOT/worker/scripts/reset-admin.mjs"
 run_check "asset preparation provenance contract" node "$ROOT/worker/tests/prepare-assets-contract.test.mjs"
 run_check "external Latency agent tests" node "$ROOT/worker/tests/latency-agents.test.mjs"
