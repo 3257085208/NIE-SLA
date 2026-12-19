@@ -29,10 +29,26 @@ assert.equal(summary.expiring_30d[0].monthly_cny, 10);
 // divisor (about 0.14), as convertPriceToCny() already assumes. A USD 12/month
 // plan is therefore CNY 60/month at USD=0.2, not CNY 2.4.
 const apiRate = financeSummary([
-  { id: "usd-api", name: "USD API rate", price: 12, billing_cycle: "monthly", currency: "USD" },
+  { id: 'usd-api', name: 'USD API rate', price: 12, billing_cycle: 'monthly', currency: 'USD' },
 ], { CNY: 1, USD: 0.2 }, now);
 assert.equal(apiRate.monthly_total_cny, 60);
 assert.equal(apiRate.yearly_total_cny, 720);
+
+// CNY 100 paid quarterly is CNY 33.333.../month. Rounding each subscription
+// to 33.33 before addition loses three cents across three subscriptions, and
+// multiplying the rounded monthly display back by 12 loses forty cents a year.
+const splitQuarterly = financeSummary([
+  { id: 'q1', name: 'Q1', price: 100, billing_cycle: 'quarterly', currency: 'CNY' },
+  { id: 'q2', name: 'Q2', price: 100, billing_cycle: 'quarterly', currency: 'CNY' },
+  { id: 'q3', name: 'Q3', price: 100, billing_cycle: 'quarterly', currency: 'CNY' },
+], {}, now);
+assert.equal(splitQuarterly.monthly_total_cny, 100);
+assert.equal(splitQuarterly.yearly_total_cny, 1200);
+const oneQuarterly = financeSummary([
+  { id: 'q', name: 'Q', price: 100, billing_cycle: 'quarterly', currency: 'CNY' },
+], {}, now);
+assert.equal(oneQuarterly.monthly_total_cny, 33.33);
+assert.equal(oneQuarterly.yearly_total_cny, 400, 'annual cost must annualize the unrounded amount');
 
 const yearly = financeSummary([
   { id: 'yearly-plan', name: 'Yearly UI plan', price: 240, billing_cycle: 'yearly', currency: 'CNY', expires_at: now + 8 * 86400 },

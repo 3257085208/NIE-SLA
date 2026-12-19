@@ -12,33 +12,76 @@ export function monthlyCost(price, cycle) {
   return Math.round((Number(price) / months) * 100) / 100;
 }
 
+// Keep the subscription arithmetic in exact decimal fractions. Rounding the
+// monthly cost of every subscription before adding them (or multiplying the
+// rounded monthly total by 12) drifts by cents per subscription and year.
+function decimalFraction(value) {
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(String(value).trim());
+  if (!match) return null;
+  const fractionDigits = match[3]?.length || 0;
+  const exponent = Number(match[4] || 0) - fractionDigits;
+  let numerator = BigInt(`${match[2]}${match[3] || ''}`);
+  if (match[1] === '-') numerator = -numerator;
+  return exponent >= 0
+    ? { n: numerator * (10n ** BigInt(exponent)), d: 1n }
+    : { n: numerator, d: 10n ** BigInt(-exponent) };
+}
+
+function gcd(left, right) {
+  let a = left < 0n ? -left : left;
+  let b = right < 0n ? -right : right;
+  while (b !== 0n) [a, b] = [b, a % b];
+  return a || 1n;
+}
+
+function addFractions(left, right) {
+  const n = left.n * right.d + right.n * left.d;
+  const d = left.d * right.d;
+  const divisor = gcd(n, d);
+  return { n: n / divisor, d: d / divisor };
+}
+
+function roundToCents(value, multiplier = 1n) {
+  const scaled = value.n * multiplier * 100n;
+  const whole = scaled / value.d;
+  const remainder = scaled % value.d;
+  const cents = remainder * 2n >= value.d ? whole + 1n : whole;
+  return Number(cents) / 100;
+}
+
 export function financeSummary(rows, rates = {}, now = nowSec()) {
-  let totalMonthlyCny = 0;
+  let totalMonthlyCny = { n: 0n, d: 1n };
   let counted = 0;
   const expiring30 = [];
   for (const row of rows) {
     const price = Number(row.price);
     const cycle = row.billing_cycle;
-    const monthlySource = monthlyCost(price, cycle);
-    if (!Number.isFinite(price) || price <= 0 || monthlySource == null) continue;
+    const months = cycleMonths(cycle);
+    if (!Number.isFinite(price) || price <= 0 || !months) continue;
     const currency = String(row.currency || 'CNY').toUpperCase();
     const rate = currency === 'CNY' ? 1 : Number(rates[currency]);
     if (!Number.isFinite(rate) || rate <= 0) continue;
+    const pricePart = decimalFraction(price);
+    const ratePart = decimalFraction(rate);
+    if (!pricePart || !ratePart || pricePart.n <= 0n || ratePart.n <= 0n) continue;
     // getExchangeRates() returns the CNY-based table from /v4/latest/CNY:
     // `rate` is foreign-currency units per CNY, so convert by dividing, as
-    // convertPriceToCny() does for the per-target price display.
-    const monthlyCny = monthlySource / rate;
-    totalMonthlyCny += monthlyCny;
+    // convertPriceToCny() does for the per-target price display. The monthly
+    // amount is price / months / rate.
+    const raw = { n: pricePart.n * ratePart.d, d: pricePart.d * BigInt(months) * ratePart.n };
+    const divisor = gcd(raw.n, raw.d);
+    const monthlyCny = { n: raw.n / divisor, d: raw.d / divisor };
+    totalMonthlyCny = addFractions(totalMonthlyCny, monthlyCny);
     counted += 1;
     const expiresAt = Number(row.expires_at || 0);
     if (expiresAt > now && expiresAt < now + 30 * 86400) {
-      expiring30.push({ id: row.id, name: row.name, expires_at: expiresAt, price, cycle, monthly_cny: monthlyCny });
+      expiring30.push({ id: row.id, name: row.name, expires_at: expiresAt, price, cycle, monthly_cny: roundToCents(monthlyCny) });
     }
   }
   return {
     counted,
-    monthly_total_cny: Math.round(totalMonthlyCny * 100) / 100,
-    yearly_total_cny: Math.round(totalMonthlyCny * 12 * 100) / 100,
+    monthly_total_cny: roundToCents(totalMonthlyCny),
+    yearly_total_cny: roundToCents(totalMonthlyCny, 12n),
     expiring_30d: expiring30.sort((a, b) => a.expires_at - b.expires_at),
   };
 }
