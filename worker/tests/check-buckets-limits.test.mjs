@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { getCheckBucketSummaries, writeProbeBucketsToD1 } from '../src/admin/check-buckets.js';
+import { dayFromSec, dayStartSec, nowSec } from '../src/utils.js';
 
-const day = new Date().toISOString().slice(0, 10);
+// check_buckets.day / check_bucket_days.day / summaryRowsFromChecks all key
+// days by the configured local timezone (dayFromSec), never by the UTC date.
+// Pin the timezone explicitly and derive the day through the same helper so
+// this test does not flip to yesterday during 00:00-08:00 at UTC+8.
+const TIMEZONE_OFFSET_MINUTES = '480';
+const day = dayFromSec(nowSec(), { TIMEZONE_OFFSET_MINUTES });
 
 // The shared ProbeHistory hub must be read in bounded shards, not with one
 // Promise.all per enabled target.
@@ -36,6 +42,7 @@ const day = new Date().toISOString().slice(0, 10);
       },
     },
     CHECK_BUCKET_SUMMARY_CONCURRENCY: '3',
+    TIMEZONE_OFFSET_MINUTES,
   };
   const targetIds = Array.from({ length: 20 }, (_, index) => `vps-${index}`);
   const rows = await getCheckBucketSummaries(env, day, { targetIds });
@@ -70,7 +77,9 @@ const day = new Date().toISOString().slice(0, 10);
 // A probe bucket present in both a durable D1 fallback and the ProbeHistory
 // hub (e.g. ambiguous append followed by retry) must be counted once.
 {
-  const bucketAt = Math.floor(Date.now() / 1000);
+  // Midday inside the configured local day keeps the D1 row, the buffered
+  // point and the requested summary day on one unambiguous calendar day.
+  const bucketAt = dayStartSec(day, { TIMEZONE_OFFSET_MINUTES }) + 12 * 3600;
   const targetId = 'vps-dedupe';
   const queries = [];
   const env = {
@@ -107,6 +116,7 @@ const day = new Date().toISOString().slice(0, 10);
     },
     PROBE_HISTORY_BUFFER: 'true',
     PROBE_LATEST_STATUS_TO_D1: 'true',
+    TIMEZONE_OFFSET_MINUTES,
   };
   const rows = await getCheckBucketSummaries(env, day, { targetIds: [targetId] });
   assert.deepEqual(rows, [{ target_id: targetId, day, total: 1, ok_count: 1, sum_latency_ms: 20 }], 'the same bucket must not be double-counted when D1 and ProbeHistory both contain it');
