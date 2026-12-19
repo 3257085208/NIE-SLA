@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { cycleMonths, monthlyCost, financeSummary } from '../src/admin/finance.js';
+import { getFinanceSummary } from '../src/admin/finance-summary.js';
 
 assert.equal(cycleMonths('monthly'), 1);
 assert.equal(cycleMonths('ANNUALLY'), 12);
@@ -68,5 +69,55 @@ assert.equal(yearly.counted, 1, 'a yearly target created through the admin UI mu
 assert.equal(yearly.monthly_total_cny, 20);
 assert.equal(yearly.yearly_total_cny, 240);
 assert.deepEqual(yearly.expiring_30d.map(item => item.id), ['yearly-plan']);
+
+function financeEnv(rows, metaValues = {}) {
+  const meta = new Map(Object.entries(metaValues));
+  return {
+    DB: {
+      prepare(sql) {
+        return {
+          values: [],
+          bind(...values) { this.values = values; return this; },
+          async all() { return { results: rows }; },
+          async first() {
+            if (!sql.includes('FROM app_meta')) return null;
+            const value = meta.get(String(this.values[0]));
+            return value === undefined ? null : { value };
+          },
+        };
+      },
+    },
+  };
+}
+
+const freshAttempt = String(Math.floor(Date.now() / 1000));
+const dateNow = now;
+const usdOnly = [{ id: 'usd', name: 'USD VPS', price: 12, billing_cycle: 'monthly', currency: 'USD', expires_at: dateNow + 5 * 86400, enabled: 1 }];
+
+// No rate table is available (first fetch failed recently). Returning ok:true
+// with zero cost would present an incomplete foreign-currency summary as fact.
+const noRates = await getFinanceSummary(financeEnv(usdOnly, { exchange_rates_attempted: freshAttempt }));
+assert.equal(noRates.ok, false, 'unavailable FX must not be reported as a successful zero-cost summary');
+assert.match(noRates.error, /汇率/);
+assert.equal('monthly_total_cny' in noRates, false);
+
+// A cached table that lacks the target currency must surface the incomplete
+// conversion instead of silently dropping that subscription.
+const partialRates = await getFinanceSummary(financeEnv(usdOnly, {
+  exchange_rates: JSON.stringify({ CNY: 1, EUR: 0.12 }),
+  exchange_rates_updated: freshAttempt,
+  exchange_rates_attempted: freshAttempt,
+}));
+assert.equal(partialRates.ok, false);
+assert.match(partialRates.error, /USD/);
+assert.equal('monthly_total_cny' in partialRates, false);
+
+// Pure CNY summaries do not need any FX row and must keep working offline.
+const cnyOnly = await getFinanceSummary(financeEnv([
+  { id: 'cny', name: 'CNY VPS', price: 120, billing_cycle: 'yearly', currency: 'CNY', expires_at: dateNow + 40 * 86400, enabled: 1 },
+], { exchange_rates_attempted: freshAttempt }));
+assert.equal(cnyOnly.ok, true);
+assert.equal(cnyOnly.monthly_total_cny, 10);
+assert.equal(cnyOnly.counted, 1);
 
 console.log('finance summary tests passed');

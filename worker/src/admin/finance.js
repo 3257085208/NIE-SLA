@@ -53,6 +53,7 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
   let totalMonthlyCny = { n: 0n, d: 1n };
   let counted = 0;
   const expiring30 = [];
+  const unpricedCurrencies = new Set();
   for (const row of rows) {
     const price = Number(row.price);
     const cycle = row.billing_cycle;
@@ -60,7 +61,10 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     if (!Number.isFinite(price) || price <= 0 || !months) continue;
     const currency = String(row.currency || 'USD').trim().toUpperCase();
     const rate = currency === 'CNY' ? 1 : Number(rates[currency]);
-    if (!Number.isFinite(rate) || rate <= 0) continue;
+    if (!Number.isFinite(rate) || rate <= 0) {
+      unpricedCurrencies.add(currency);
+      continue;
+    }
     const pricePart = decimalFraction(price);
     const ratePart = decimalFraction(rate);
     if (!pricePart || !ratePart || pricePart.n <= 0n || ratePart.n <= 0n) continue;
@@ -83,5 +87,6 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     monthly_total_cny: roundToCents(totalMonthlyCny),
     yearly_total_cny: roundToCents(totalMonthlyCny, 12n),
     expiring_30d: expiring30.sort((a, b) => a.expires_at - b.expires_at),
+    unpriced_currencies: [...unpricedCurrencies].sort(),
   };
 }
