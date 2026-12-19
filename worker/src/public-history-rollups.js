@@ -230,10 +230,16 @@ export async function storePublicMetricRollupHour(env, agentIdValue, hourStart, 
   if (!agentId || !env?.ARCHIVE) return { ok: true, skipped: true };
   if (!Array.isArray(rawPoints) || rawPoints.length === 0) return { ok: true, skipped: true, reason: 'empty_metrics' };
   const hour = Math.floor(Number(hourStart) / HOUR_SEC) * HOUR_SEC;
-  const rollup = buildMetricPublicRollup(rawPoints);
-  // Only persist points that belong to the requested hour; raw callers already
-  // split by hour, but this keeps the write boundary strict.
-  rollup.points = rollup.points.filter(point => point.ts >= hour && point.ts < hour + HOUR_SEC);
+  if (!Number.isFinite(hour) || hour < 0) throw new Error('public rollup hour is invalid');
+  // Filter before aggregation so raw_count and bucket averages only describe
+  // the target hour. Points outside the hour used to inflate raw_count (and
+  // ping stats) even though their buckets were dropped afterwards.
+  const hourPoints = rawPoints.filter(point => {
+    const ts = Number(point?.ts || 0);
+    return Number.isFinite(ts) && ts >= hour && ts < hour + HOUR_SEC;
+  });
+  if (!hourPoints.length) return { ok: true, skipped: true, reason: 'empty_metrics' };
+  const rollup = buildMetricPublicRollup(hourPoints);
   await mergeRollupHour(env, 'metrics', PUBLIC_METRIC_ROLLUP_SCHEMA, agentId, hour, {
     raw_count: rollup.raw_count,
     resolution_sec: rollup.resolution_sec,
@@ -247,8 +253,14 @@ export async function storePublicPingRollupHour(env, agentIdValue, hourStart, ra
   if (!agentId || !env?.ARCHIVE) return { ok: true, skipped: true };
   if (!Array.isArray(rawPings) || rawPings.length === 0) return { ok: true, skipped: true, reason: 'empty_pings' };
   const hour = Math.floor(Number(hourStart) / HOUR_SEC) * HOUR_SEC;
-  const rollup = buildPingPublicRollup(rawPings);
-  rollup.points = rollup.points.filter(point => point.ts >= hour && point.ts < hour + HOUR_SEC);
+  if (!Number.isFinite(hour) || hour < 0) throw new Error('public rollup hour is invalid');
+  const hourPings = rawPings.filter(ping => {
+    const targetId = String(ping?.target_id || '').trim().slice(0, 128);
+    const ts = Number(ping?.ts || 0);
+    return Boolean(targetId) && Number.isFinite(ts) && ts >= hour && ts < hour + HOUR_SEC;
+  });
+  if (!hourPings.length) return { ok: true, skipped: true, reason: 'empty_pings' };
+  const rollup = buildPingPublicRollup(hourPings);
   await mergeRollupHour(env, 'pings', PUBLIC_PING_ROLLUP_SCHEMA, agentId, hour, {
     raw_count: rollup.raw_count,
     resolution_sec: rollup.resolution_sec,
