@@ -1,7 +1,6 @@
 import { clamp, dayFromSec, dayStartSec, isMissedMonitorPoint, nowSec, parseBoolean, sanitizeId } from './utils.js';
 import { internalRequestAuthorized, internalRequestHeaders } from './auth.js';
-import { readR2JsonResult, verifyR2Json } from './storage.js';
-import { encodeJsonBody, httpMetadataFor } from './r2-body.js';
+import { readR2JsonResult, verifyR2Json, updateR2JsonWithCas } from './storage.js';
 import { withS3Archive } from './r2s3.js';
 
 const DAY_PREFIX = 'day:';
@@ -699,36 +698,48 @@ export class ProbeHistoryBuffer {
 
   async mergeArchiveDay(targetId, day, points) {
     if (!this.env.ARCHIVE) throw new Error('缺少 R2 的 ARCHIVE 绑定');
-    const meta = await this.state.storage.get('meta');
+    const meta = targetId ? null : await this.state.storage.get('meta');
     const resolvedTargetId = sanitizeId(targetId || meta?.target_id);
     const key = probeHistoryKey(this.env, resolvedTargetId, day);
-    const existing = await this.readArchiveDay(day, resolvedTargetId);
-    const merged = mergeDay(existing, resolvedTargetId, day, points, this.env);
-    const { body, bytes, encoding } = await encodeJsonBody({
-      schema: SCHEMA,
-      target_id: merged.target_id,
-      day,
-      updated_at: new Date().toISOString(),
-      points: merged.points,
-    });
-    await this.env.ARCHIVE.put(key, body, {
-      httpMetadata: httpMetadataFor(encoding),
-      customMetadata: { schema: SCHEMA, target_id: merged.target_id, day, encoding: encoding || 'none' },
-    });
-    if (typeof this.env.ARCHIVE.head === 'function') {
-      const verify = await this.env.ARCHIVE.head(key);
-      if (!verify) throw new Error(`R2 probe history write did not persist (${resolvedTargetId} ${day})`);
-      if (Number.isFinite(Number(verify.size)) && Number(verify.size) !== bytes) throw new Error(`R2 probe history size mismatch (${resolvedTargetId} ${day} expected ${bytes}, got ${verify.size})`);
+    // A legacy per-target instance can still be finishing an alarm flush while
+    // the shared hub writes the very same target/day object during migration.
+    // Merge inside an ETag-checked RMW: the losing writer retries against the
+    // fresh object instead of replacing the other writer's probe points.
+    const outcome = await updateR2JsonWithCas(this.env, key, (current) => {
+      if (current != null && (typeof current !== 'object' || Array.isArray(current))) {
+        throw new Error(`R2 probe history object is invalid (${day})`);
+      }
+      const merged = mergeDay(current, resolvedTargetId, day, points, this.env);
+      return {
+        value: {
+          schema: SCHEMA,
+          target_id: merged.target_id,
+          day,
+          updated_at: new Date().toISOString(),
+          points: merged.points,
+        },
+      };
+    }, { metadata: { schema: SCHEMA, target_id: resolvedTargetId, day } });
+    // Native R2 (SHA-256 verified PUT result) and the S3 facade (signed
+    // Content-MD5 + persisted response) confirm the write inline. Only
+    // bindings/test doubles that return no PUT result pay the HEAD+GET
+    // readback verification.
+    if (outcome.changed && !outcome.write?.serverConfirmed) {
+      if (typeof this.env.ARCHIVE.head === 'function') {
+        const verify = await this.env.ARCHIVE.head(key);
+        if (!verify) throw new Error(`R2 probe history write did not persist (${resolvedTargetId} ${day})`);
+        if (Number.isFinite(Number(verify.size)) && Number(verify.size) !== outcome.write?.bytes) throw new Error(`R2 probe history size mismatch (${resolvedTargetId} ${day} expected ${outcome.write?.bytes}, got ${verify.size})`);
+      }
+      await verifyR2Json(this.env, key, (value) => value?.schema === SCHEMA
+        && String(value.target_id || '') === resolvedTargetId
+        && String(value.day || '') === day
+        && Array.isArray(value.points));
     }
-    await verifyR2Json(this.env, key, (value) => value?.schema === SCHEMA
-      && String(value.target_id || '') === resolvedTargetId
-      && String(value.day || '') === day
-      && Array.isArray(value.points));
   }
 
   async readArchiveDay(day, targetId = null) {
     if (!this.env.ARCHIVE) return null;
-    const meta = await this.state.storage.get('meta');
+    const meta = targetId ? null : await this.state.storage.get('meta');
     const resolvedTargetId = sanitizeId(targetId || meta?.target_id);
     const result = await readR2JsonResult({ ARCHIVE: this.env.ARCHIVE }, probeHistoryKey(this.env, resolvedTargetId, day));
     if (!result.ok) throw new Error(`R2 probe history read failed (${day}): ${result.error}`);

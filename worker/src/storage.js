@@ -139,7 +139,7 @@ export async function updateR2JsonWithCas(env, key, reduce, { metadata = {}, max
       if (attempt + 1 < maxAttempts) await new Promise(resolve => setTimeout(resolve, 5 + attempt * 10));
       continue;
     }
-    return { ok: true, changed: true, value: decision.value, etag: written?.etag || null };
+    return { ok: true, changed: true, value: decision.value, etag: written?.etag || null, write: written || null };
   }
   throw new Error(`R2 conditional update conflict (${key})`);
 }
