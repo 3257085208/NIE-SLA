@@ -240,8 +240,9 @@ export class ProbeHistoryBuffer {
       const changed = merged.points.some(point => beforeByTs.get(point.checked_at) !== JSON.stringify(point));
       if (!changed && existing) {
         // A retry of an already durable append is accepted idempotently. It
-        // must not clear an archive confirmation marker and force a rewrite.
-        this.rememberMemDay(targetId, day, points);
+        // must not clear an archive confirmation marker or enqueue a synthetic
+        // memory flush: the row already lives in durable DO storage, so a
+        // retry must not trigger another R2 archive rewrite.
         continue;
       }
       const next = { ...(existing || {}), ...merged };
