@@ -151,7 +151,11 @@ function r2StateKey(env) { return String(env.R2_STATE_KEY || 'state/status.json'
 export async function readR2State(env) {
   const result = await readR2JsonResult(env, r2StateKey(env));
   if (!result.ok) throw new Error(`R2 state read failed (${result.key}): ${result.error}`);
-  const state = result.found ? result.value : { schema: R2_STATE_SCHEMA, updated_at: null, targets: {} };
+  return normalizeR2State(result.found ? result.value : null);
+}
+
+function normalizeR2State(value) {
+  const state = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
   return { schema: state.schema || R2_STATE_SCHEMA, updated_at: state.updated_at || null, targets: state.targets && typeof state.targets === 'object' ? state.targets : {} };
 }
 
@@ -164,11 +168,19 @@ export async function removeTargetFromR2State(env, targetId) {
   const lock = await acquireR2Lock(env, r2LockTtlSec(env));
   if (env.DB && !lock) throw new Error('R2 状态正在写入，请重试删除操作');
   try {
-    const state = await readR2State(env);
-    if (!state.targets?.[targetId]) return;
-    delete state.targets[targetId];
-    state.updated_at = new Date().toISOString();
-    await writeR2State(env, state);
+    await updateR2JsonWithCas(env, r2StateKey(env), (current) => {
+      const state = normalizeR2State(current);
+      if (!state.targets?.[targetId]) return { skip: true };
+      const targets = { ...state.targets };
+      delete targets[targetId];
+      return {
+        value: {
+          schema: R2_STATE_SCHEMA,
+          updated_at: new Date().toISOString(),
+          targets,
+        },
+      };
+    }, { metadata: { schema: R2_STATE_SCHEMA } });
   } finally {
     await releaseR2Lock(env, lock);
   }
@@ -255,15 +267,22 @@ export async function mergeR2StateUpdates(env, updates) {
   }
 
   try {
-    const state = await readR2State(env);
-    state.schema = R2_STATE_SCHEMA;
-    state.updated_at = new Date().toISOString();
-    state.targets ||= {};
-    for (const update of updates) {
-      if (!update?.target_id) continue;
-      applyR2StateUpdate(state.targets, update);
-    }
-    await writeR2State(env, state);
+    // The D1 lock is a best-effort lease: an invocation that stalls past its
+    // TTL (cold start, R2 latency, retry) can still be writing when another
+    // round legitimately acquires the expired lock. The conditional R2 PUT
+    // turns that stale write into a conflict/retry instead of overwriting the
+    // newer round's target updates with our old snapshot.
+    await updateR2JsonWithCas(env, r2StateKey(env), (current) => {
+      const state = normalizeR2State(current);
+      state.schema = R2_STATE_SCHEMA;
+      state.updated_at = new Date().toISOString();
+      state.targets ||= {};
+      for (const update of updates) {
+        if (!update?.target_id) continue;
+        applyR2StateUpdate(state.targets, update);
+      }
+      return { value: state };
+    }, { metadata: { schema: R2_STATE_SCHEMA } });
     return { ok: true, count: updates.length };
   } finally {
     await releaseR2Lock(env, lock);
