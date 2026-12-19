@@ -492,6 +492,29 @@ async function main() {
     assert.equal(archive.objects.has('keep/me.json'), true);
   }
 
+  // -------------------------------------------------------------------------
+  // BACKUP-06 (P2): replace-mode runtime D1 cleanup omitted three runtime-only
+  // tables that are not part of the portable backup: check_bucket_days (daily
+  // uptime aggregates), latency_results (latency history) and agent_contacts
+  // (manager heartbeat metadata). Old-deployment history therefore survived a
+  // replace restore and mixed with the restored instance.
+  // -------------------------------------------------------------------------
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env } = await createEnv();
+    insertTarget(sqlite, 'old-target', 'Old Target', { type: 'tcp', no_public_ip: 1 });
+    sqlite.prepare('INSERT INTO check_bucket_days (day, target_id, total, ok_count, sum_latency_ms, updated_at) VALUES (?, ?, 1, 1, 10, 1)').run('2026-01-01', 'old-target');
+    sqlite.prepare('INSERT INTO latency_results (node_id, target_id, checked_at, latency_ms, ok, error) VALUES (?, ?, ?, ?, 1, NULL)').run('old-latency', 'old-target', 1700000000, 12);
+    sqlite.prepare('INSERT INTO agent_contacts (agent_id, manager_seen_at, manager_version, updated_at) VALUES (?, 1, ?, 1)').run('old-target', 'v1');
+    const submitted = await submit(env, { backup, mode: 'replace', confirm: 'RESTORE', current_password: ADMIN_PASSWORD });
+    const job = await driveToTerminal(env, submitted.job_id);
+    assert.equal(job.status, 'succeeded');
+    assert.deepEqual(job.runtime_cleanup, { d1_cleared: true, r2_cleared: true, warnings: [] });
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM check_bucket_days').get().count, 0, 'replace restore must clear check_bucket_days');
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM latency_results').get().count, 0, 'replace restore must clear latency_results');
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM agent_contacts').get().count, 0, 'replace restore must clear agent_contacts');
+  }
+
   console.log('backup restore hardening tests passed');
 }
 

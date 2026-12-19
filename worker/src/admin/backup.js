@@ -15,10 +15,10 @@ const NQ_IMAGE_TOKEN_CONTEXT = new TextEncoder().encode('NIE-SLA:nq-image-host-t
 const PORTABLE_TABLES = ['targets', 'ping_targets', 'latency_agents', 'proxy_targets'];
 const SENSITIVE_TABLES = ['agent_credentials', 'proxy_target_secrets'];
 const RUNTIME_TABLES = [
-  'latest_status', 'check_buckets', 'incident_events', 'alert_state',
+  'latest_status', 'check_buckets', 'check_bucket_days', 'incident_events', 'alert_state',
   'agent_metrics_state', 'agent_metrics_history', 'agent_daily_availability',
   'agent_traffic_monthly', 'agent_traffic_daily', 'ping_history', 'agent_tasks',
-  'agent_install_tickets',
+  'agent_install_tickets', 'agent_contacts', 'latency_results',
 ];
 // Session keys owned by totp.js; duplicated here so revocation commits in the
 // same atomic D1 batch as the terminal restore-job transition.
