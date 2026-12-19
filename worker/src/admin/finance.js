@@ -24,7 +24,10 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     const currency = String(row.currency || 'CNY').toUpperCase();
     const rate = currency === 'CNY' ? 1 : Number(rates[currency]);
     if (!Number.isFinite(rate) || rate <= 0) continue;
-    const monthlyCny = monthlySource * rate;
+    // getExchangeRates() returns the CNY-based table from /v4/latest/CNY:
+    // `rate` is foreign-currency units per CNY, so convert by dividing, as
+    // convertPriceToCny() does for the per-target price display.
+    const monthlyCny = monthlySource / rate;
     totalMonthlyCny += monthlyCny;
     counted += 1;
     const expiresAt = Number(row.expires_at || 0);

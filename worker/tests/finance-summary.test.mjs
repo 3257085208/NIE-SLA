@@ -17,13 +17,22 @@ const summary = financeSummary([
   { id: 'usd', name: 'USD VPS', price: 12, billing_cycle: 'monthly', currency: 'USD', expires_at: now + 40 * 86400 },
   { id: 'invalid-cycle', name: 'Invalid', price: 99, billing_cycle: 'weekly', currency: 'CNY', expires_at: now + 5 * 86400 },
   { id: 'unknown-currency', name: 'Unknown currency', price: 99, billing_cycle: 'monthly', currency: 'ABC', expires_at: now + 5 * 86400 },
-], { USD: 7.2 }, now);
+], { USD: 0.1 }, now);
 
 assert.equal(summary.counted, 2);
-assert.equal(summary.monthly_total_cny, 96.4);
-assert.equal(summary.yearly_total_cny, 1156.8);
+assert.equal(summary.monthly_total_cny, 130);
+assert.equal(summary.yearly_total_cny, 1560);
 assert.deepEqual(summary.expiring_30d.map(item => item.id), ['cny']);
 assert.equal(summary.expiring_30d[0].monthly_cny, 10);
+
+// fetchExchangeRates() reads /v4/latest/CNY: USD is the number of CNY per USD
+// divisor (about 0.14), as convertPriceToCny() already assumes. A USD 12/month
+// plan is therefore CNY 60/month at USD=0.2, not CNY 2.4.
+const apiRate = financeSummary([
+  { id: "usd-api", name: "USD API rate", price: 12, billing_cycle: "monthly", currency: "USD" },
+], { CNY: 1, USD: 0.2 }, now);
+assert.equal(apiRate.monthly_total_cny, 60);
+assert.equal(apiRate.yearly_total_cny, 720);
 
 const yearly = financeSummary([
   { id: 'yearly-plan', name: 'Yearly UI plan', price: 240, billing_cycle: 'yearly', currency: 'CNY', expires_at: now + 8 * 86400 },
