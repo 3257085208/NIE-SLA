@@ -33,6 +33,7 @@ const unlockSource = await readFile(path.join(root, 'js', 'shared', 'unlock.js')
 const nodeQualitySource = await readFile(path.join(root, 'js', 'shared', 'nodequality.js'), 'utf8');
 const installCommandSource = await readFile(path.join(root, 'js', 'install-command.js'), 'utf8');
 const adminApiSource = await readFile(path.join(root, 'js', 'admin', 'api.js'), 'utf8');
+assert.doesNotMatch(adminSource, /¥\$\{item\.monthly_cny\}\/月/, 'expiry entries without a convertible price must not render ¥undefined');
 const nqOptionsSource = await readFile(path.join(root, 'js', 'admin', 'nq-options.js'), 'utf8');
 assert.match(notFoundHtml, /<title>页面不存在 - NIE-SLA<\/title>/, '404 responses must retain the branded page title');
 assert.match(notFoundHtml, /class="not-found-code">404<\/div>/, '404 responses must visibly identify the status code');

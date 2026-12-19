@@ -3860,7 +3860,8 @@ async function loadTraffic() {
     const f = finance || {};
     const expiring = (f.expiring_30d || []).map((item) => {
       const days = Math.ceil((item.expires_at - nowSec()) / 86400);
-      return `<li>${escapeHtml(item.name || item.id)} · ${days} 天 · ¥${item.monthly_cny}/月</li>`;
+      const monthly = item.monthly_cny == null ? "" : ` · ¥${escapeHtml(String(item.monthly_cny))}/月`;
+      return `<li>${escapeHtml(item.name || item.id)} · ${days} 天${monthly}</li>`;
     }).join("");
     byId("sTraffic").innerHTML =
       `<div class="traffic-settings finance-summary-card">

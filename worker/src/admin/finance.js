@@ -54,15 +54,33 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
   let counted = 0;
   const expiring30 = [];
   const unpricedCurrencies = new Set();
+  const expiryCutoff = now + 30 * 86400;
   for (const row of rows) {
     const price = Number(row.price);
     const cycle = row.billing_cycle;
     const months = cycleMonths(cycle);
-    if (!Number.isFinite(price) || price <= 0 || !months) continue;
+    const expiresAt = Number(row.expires_at || 0);
+    const recordExpiry = (monthlyCny) => {
+      if (expiresAt > now && expiresAt < expiryCutoff) {
+        expiring30.push({
+          id: row.id,
+          name: row.name,
+          expires_at: expiresAt,
+          price: Number.isFinite(price) ? price : null,
+          cycle: cycle || null,
+          monthly_cny: monthlyCny,
+        });
+      }
+    };
+    if (!Number.isFinite(price) || price <= 0 || !months) {
+      recordExpiry(null);
+      continue;
+    }
     const currency = String(row.currency || 'USD').trim().toUpperCase();
     const rate = currency === 'CNY' ? 1 : Number(rates[currency]);
     if (!Number.isFinite(rate) || rate <= 0) {
       unpricedCurrencies.add(currency);
+      recordExpiry(null);
       continue;
     }
     const pricePart = decimalFraction(price);
@@ -77,10 +95,7 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     const monthlyCny = { n: raw.n / divisor, d: raw.d / divisor };
     totalMonthlyCny = addFractions(totalMonthlyCny, monthlyCny);
     counted += 1;
-    const expiresAt = Number(row.expires_at || 0);
-    if (expiresAt > now && expiresAt < now + 30 * 86400) {
-      expiring30.push({ id: row.id, name: row.name, expires_at: expiresAt, price, cycle, monthly_cny: roundToCents(monthlyCny) });
-    }
+    recordExpiry(roundToCents(monthlyCny));
   }
   return {
     counted,

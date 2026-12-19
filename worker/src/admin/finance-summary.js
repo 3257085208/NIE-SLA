@@ -6,7 +6,7 @@ export async function getFinanceSummary(env) {
   const rates = await getExchangeRates(env).catch(() => null);
   const rows = await env.DB.prepare(
     `SELECT id, name, price, billing_cycle, currency, expires_at FROM targets
-     WHERE enabled = 1 AND price IS NOT NULL AND billing_cycle IS NOT NULL`
+     WHERE enabled = 1`
   ).all();
   const summary = financeSummary(rows.results || [], rates || {}, nowSec());
   if (summary.unpriced_currencies.length) {

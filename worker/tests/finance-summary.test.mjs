@@ -23,8 +23,10 @@ const summary = financeSummary([
 assert.equal(summary.counted, 2);
 assert.equal(summary.monthly_total_cny, 130);
 assert.equal(summary.yearly_total_cny, 1560);
-assert.deepEqual(summary.expiring_30d.map(item => item.id), ['cny']);
-assert.equal(summary.expiring_30d[0].monthly_cny, 10);
+assert.deepEqual(summary.expiring_30d.map(item => item.id), ['invalid-cycle', 'unknown-currency', 'cny'],
+  'expiry warnings include targets whose price or currency cannot be converted');
+assert.equal(summary.expiring_30d.find(item => item.id === 'cny').monthly_cny, 10);
+assert.equal(summary.expiring_30d.find(item => item.id === 'invalid-cycle').monthly_cny, null);
 
 // fetchExchangeRates() reads /v4/latest/CNY: USD is the number of CNY per USD
 // divisor (about 0.14), as convertPriceToCny() already assumes. A USD 12/month
@@ -72,9 +74,12 @@ assert.deepEqual(yearly.expiring_30d.map(item => item.id), ['yearly-plan']);
 
 function financeEnv(rows, metaValues = {}) {
   const meta = new Map(Object.entries(metaValues));
+  const queries = [];
   return {
+    queries,
     DB: {
       prepare(sql) {
+        queries.push(sql);
         return {
           values: [],
           bind(...values) { this.values = values; return this; },
@@ -119,5 +124,36 @@ const cnyOnly = await getFinanceSummary(financeEnv([
 assert.equal(cnyOnly.ok, true);
 assert.equal(cnyOnly.monthly_total_cny, 10);
 assert.equal(cnyOnly.counted, 1);
+
+// "Expiring within 30 days" is an operational warning, not a pricing report.
+// Free, unpriced and currently unconvertible targets still expire, and must
+// stay visible even though they cannot contribute to the monthly total.
+const expiry = financeSummary([
+  { id: 'valid', name: 'Paid CNY', price: 12, billing_cycle: 'monthly', currency: 'CNY', expires_at: now + 4 * 86400 },
+  { id: 'free', name: 'Free', price: 0, billing_cycle: 'monthly', currency: 'CNY', expires_at: now + 86400 },
+  { id: 'unpriced', name: 'Unpriced', price: null, billing_cycle: null, currency: 'USD', expires_at: now + 2 * 86400 },
+  { id: 'missing-rate', name: 'Missing rate', price: 10, billing_cycle: 'monthly', currency: 'GBP', expires_at: now + 3 * 86400 },
+  { id: 'expired', name: 'Expired', price: 10, billing_cycle: 'monthly', currency: 'CNY', expires_at: now - 1 },
+  { id: 'far', name: 'Far', price: 10, billing_cycle: 'monthly', currency: 'CNY', expires_at: now + 31 * 86400 },
+], { CNY: 1, USD: 0.1 }, now);
+assert.equal(expiry.counted, 3, 'free, unpriced and unconvertible targets do not contribute to monthly cost');
+assert.equal(expiry.monthly_total_cny, 32);
+assert.deepEqual(expiry.expiring_30d.map(item => item.id), ['free', 'unpriced', 'missing-rate', 'valid']);
+assert.equal(expiry.expiring_30d.find(item => item.id === 'valid').monthly_cny, 12);
+for (const id of ['free', 'unpriced', 'missing-rate']) {
+  assert.equal(expiry.expiring_30d.find(item => item.id === id).monthly_cny, null, `${id} has no convertible monthly cost`);
+}
+
+const apiExpiryEnv = financeEnv([
+  { id: 'free-api', name: 'Free API', price: 0, billing_cycle: 'monthly', currency: 'CNY', expires_at: dateNow + 86400, enabled: 1 },
+  { id: 'unpriced-api', name: 'Unpriced API', price: null, billing_cycle: null, currency: 'USD', expires_at: dateNow + 2 * 86400, enabled: 1 },
+], { exchange_rates_attempted: freshAttempt });
+const apiExpiry = await getFinanceSummary(apiExpiryEnv);
+assert.equal(apiExpiry.ok, true);
+assert.deepEqual(apiExpiry.expiring_30d.map(item => item.id), ['free-api', 'unpriced-api']);
+const targetQuery = apiExpiryEnv.queries.find(sql => sql.includes('FROM targets'));
+assert.ok(targetQuery, 'finance summary must query targets');
+assert.doesNotMatch(targetQuery, /price\s+IS\s+NOT\s+NULL|billing_cycle\s+IS\s+NOT\s+NULL/i,
+  'the query must not discard unpriced targets before collecting their expiry dates');
 
 console.log('finance summary tests passed');
