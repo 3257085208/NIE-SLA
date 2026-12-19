@@ -49,17 +49,53 @@ export async function upsertLatestStatus(env, s) {
 
 
 
-function incidentEventStatement(env, targetId, action, startedAt, recoveredAt, colo, error) {
+function incidentEventStatement(env, targetId, action, startedAt, recoveredAt, colo, error, checkedAt = null) {
   const now = nowSec();
-  if (action === 'started') {
+  if (action === 'started' || action === 'still_down') {
+    // `started` and the idempotent ensure emitted with `still_down` share the
+    // same outage identity (target + outage start). INSERT OR IGNORE keeps a
+    // fast-status transition, a retried history probe and a replayed batch
+    // from creating duplicate rows for one outage.
     return env.DB.prepare(`INSERT OR IGNORE INTO incident_events (id, target_id, started_at, last_checked_at, start_colo, last_error, created_at, updated_at, sort_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(`${targetId}-${startedAt}`, targetId, startedAt, startedAt, colo || null, error ? String(error).slice(0, 500) : null, now, now, startedAt);
+      .bind(`${targetId}-${startedAt}`, targetId, startedAt, action === 'still_down' ? (checkedAt ?? startedAt) : startedAt, colo || null, error ? String(error).slice(0, 500) : null, now, now, startedAt);
   }
   if (action === 'recovered') {
     return env.DB.prepare(`UPDATE incident_events SET recovered_at = ?, sort_at = ?, last_checked_at = ?, recover_colo = ?, last_error = NULL, updated_at = ? WHERE target_id = ? AND recovered_at IS NULL`)
       .bind(recoveredAt, recoveredAt || startedAt || null, recoveredAt || startedAt || null, colo || null, now, targetId);
   }
   return null;
+}
+
+// Close the incident even when its opening row never landed (for example the
+// outage started in the fast-status path before any history probe persisted
+// it). Runs after the UPDATE in the same batch: if an open row was closed its
+// recovered_at is already `recoveredAt`, so the NOT EXISTS guard skips this.
+function incidentRecoveredFallbackStatement(env, targetId, startedAt, recoveredAt, colo) {
+  const now = nowSec();
+  return env.DB.prepare(`INSERT OR IGNORE INTO incident_events (id, target_id, started_at, last_checked_at, start_colo, last_error, created_at, updated_at, sort_at, recovered_at, recover_colo)
+    SELECT ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?
+    WHERE NOT EXISTS (SELECT 1 FROM incident_events WHERE target_id = ? AND recovered_at = ?)`)
+    .bind(`${targetId}-${startedAt}`, targetId, startedAt, recoveredAt, now, now, recoveredAt, recoveredAt, colo || null, targetId, recoveredAt);
+}
+
+// Statements for one incident transition. `started`/`still_down` are
+// idempotent ensures keyed by the outage start; `recovered` closes the open
+// row and falls back to a closed row when the outage was never persisted.
+export function incidentWriteStatements(env, targetId, incidentWrite, checkedAt = null) {
+  if (!env?.DB || !incidentWrite) return [];
+  const { action, started_at: startedAt, recovered_at: recoveredAt, colo, error } = incidentWrite;
+  const statements = [];
+  if (action === 'recovered') {
+    const update = incidentEventStatement(env, targetId, action, startedAt, recoveredAt, colo, error, checkedAt);
+    if (update) statements.push(update);
+    const start = startedAt || recoveredAt;
+    if (start && recoveredAt) statements.push(incidentRecoveredFallbackStatement(env, targetId, start, recoveredAt, colo));
+    return statements;
+  }
+  const stmt = incidentEventStatement(env, targetId, action, startedAt, recoveredAt, colo, error, checkedAt);
+  if (stmt) statements.push(stmt);
+  if (action === 'still_down') statements.push(touchActiveIncidentStatement(env, targetId, checkedAt, colo, error));
+  return statements;
 }
 
 export function incidentHeartbeatSec(env = {}) {
@@ -573,11 +609,7 @@ export async function applyProbeWriteBatch(env, targetId, checkedAt, bucketWrite
     }
   }
   if (latestStatus && latestStatusToD1Enabled(env)) stmts.push(latestStatusStatement(env, latestStatus));
-  if (incidentWrite) {
-    const incidentStmt = incidentEventStatement(env, targetId, incidentWrite.action, incidentWrite.started_at, incidentWrite.recovered_at, incidentWrite.colo, incidentWrite.error);
-    if (incidentStmt) stmts.push(incidentStmt);
-  }
-  if (incidentWrite?.action === 'still_down') stmts.push(touchActiveIncidentStatement(env, targetId, checkedAt, incidentWrite.colo, incidentWrite.error));
+  if (incidentWrite) stmts.push(...incidentWriteStatements(env, targetId, incidentWrite, checkedAt));
   const scheduleStmt = scheduleFlush === false ? null : targetProbeScheduleStatement(env, targetId, checkedAt, nextProbeAt);
   if (scheduleStmt) stmts.push(scheduleStmt);
   if (!stmts.length) return { ok: true, writes: 0, bucket_storage: bucketStorage };

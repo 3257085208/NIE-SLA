@@ -2,7 +2,7 @@ import { connect } from 'cloudflare:sockets';
 import { clamp, nowSec, parseBoolean, sanitizeId, dayFromSec, parseExpectedStatus, withTimeout, ALLOWED_REGIONS, DEFAULT_TIMEOUT_MS, DEFAULT_INTERVAL_SEC, MIN_INTERVAL_SEC, BUCKET_SEC, isPrivateHost, buildMissedPoints, lastPersistedCheckAt, assertPublicHttpUrl, fetchPublicHttpWithValidatedRedirects, TARGET_RUNTIME_COLUMNS } from './utils.js';
 import { internalRequestHeaders } from './auth.js';
 import { readR2State, mergeR2StateUpdates, setDailySummary, cachedDailySummaryBefore, dailySummaryFromPoints, statsFromDailySummaries } from './storage.js';
-import { applyProbeWriteBatch, readCheckBucketDaySummary, latestStatusToD1Enabled, upsertLatestStatus } from './admin.js';
+import { applyProbeWriteBatch, readCheckBucketDaySummary, latestStatusToD1Enabled, upsertLatestStatus, incidentWriteStatements } from './admin.js';
 import { compactStatusEvents } from './status-stream.js';
 
 const daySummaryCache = new Map();
@@ -278,7 +278,13 @@ function buildIncidentUpdate(target, checkedAt, okInt, error, cfColo, previous) 
   if (isDown && !wasDown) {
     return { action: 'started', currentOutageStartedAt: checkedAt, lastRecoverAt: previous?.last_recover_at || null, write: { action: 'started', started_at: checkedAt, recovered_at: null, colo: cfColo, error } };
   }
-  if (isDown && wasDown) return { action: 'still_down', currentOutageStartedAt: previous?.current_outage_started_at || checkedAt, lastRecoverAt: previous?.last_recover_at || null, write: { action: 'still_down', started_at: previous?.current_outage_started_at || checkedAt, recovered_at: null, colo: cfColo, error } };
+  if (isDown && wasDown) {
+    // The outage may have been opened by the fast-status path, which does not
+    // run saveCheck. Keep one stable outage identity from the state and let
+    // the D1 side ensure the opening row exists (INSERT OR IGNORE).
+    const outageStartedAt = Number(previous?.current_outage_started_at || 0) || checkedAt;
+    return { action: 'still_down', currentOutageStartedAt: outageStartedAt, lastRecoverAt: previous?.last_recover_at || null, write: { action: 'still_down', started_at: outageStartedAt, recovered_at: null, colo: cfColo, error } };
+  }
   if (!isDown && wasDown) {
     return { action: 'recovered', currentOutageStartedAt: null, lastRecoverAt: checkedAt, write: { action: 'recovered', started_at: previous?.current_outage_started_at || checkedAt, recovered_at: checkedAt, colo: cfColo, error: null } };
   }
@@ -438,11 +444,26 @@ export async function runFastStatusTargets(env, options = {}) {
       }
     }
     const stateUpdates = results.map((item) => item.state_update).filter(Boolean);
+    if (env.DB) {
+      // Persist ok->down / down->ok transitions observed by fast status. The
+      // next history probe (up to 300s later) may already see the new `ok`
+      // value and therefore never emit the incident transition itself.
+      const incidentStatements = results.flatMap((item) => incidentWriteStatements(env, item.target_id, item.incident_write, item.state_update?.checked_at));
+      if (incidentStatements.length) {
+        try {
+          for (let offset = 0; offset < incidentStatements.length; offset += 50) {
+            await env.DB.batch(incidentStatements.slice(offset, offset + 50));
+          }
+        } catch (error) {
+          console.error('fast status incident D1 write failed:', String(error?.message || error));
+        }
+      }
+    }
     const response = {
       ok: true,
       count: targets.length,
       interval_sec: intervalSec,
-      results: results.map(({ state_update, ...result }) => result),
+      results: results.map(({ state_update, incident_write, ...result }) => result),
       events: compactStatusEvents(results),
     };
     if (stateSync) stateSync.add(stateUpdates);
@@ -462,7 +483,7 @@ async function runFastStatusTarget(env, target, previous) {
   return buildFastStatusResult(target, previous, result, checkedAt);
 }
 
-function buildFastStatusResult(target, previous, result, checkedAt) {
+export function buildFastStatusResult(target, previous, result, checkedAt) {
   const ok = result.ok ? 1 : 0;
   const wasDown = previous && Number(previous.ok) === 0;
   const isDown = ok === 0;
@@ -481,7 +502,13 @@ function buildFastStatusResult(target, previous, result, checkedAt) {
     last_recover_at: !isDown && wasDown ? checkedAt : previous?.last_recover_at || null,
     status_changed_at: previous && Number(previous.ok) === ok ? previous.status_changed_at || checkedAt : checkedAt,
   };
-  return { target_id: target.id, name: target.name, ...result, state_update: stateUpdate, storage: 'r2-current-status' };
+  let incidentWrite = null;
+  if (isDown && !wasDown) {
+    incidentWrite = { action: 'started', started_at: checkedAt, recovered_at: null, colo: result.cf_colo || null, error: stateUpdate.error };
+  } else if (!isDown && wasDown) {
+    incidentWrite = { action: 'recovered', started_at: Number(previous?.current_outage_started_at || 0) || checkedAt, recovered_at: checkedAt, colo: result.cf_colo || null, error: null };
+  }
+  return { target_id: target.id, name: target.name, ...result, state_update: stateUpdate, incident_write: incidentWrite, storage: 'r2-current-status' };
 }
 
 async function probeTargetForCurrentStatus(env, target) {
