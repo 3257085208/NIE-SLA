@@ -987,7 +987,20 @@ export class TelemetryBuffer {
     const result = await this.appendLocal(body);
     if (result?.skipped) return result;
     await this.scheduleFlush();
-    await this.flushCompletedHours(nowSec());
+    const now = nowSec();
+    // HTTP-fallback reports arrive here directly. Listing every live chunk on
+    // each report made ingestion cost O(agents * chunks) DO reads even though
+    // completed hours only become eligible at the archive boundary. Share the
+    // same in-memory gate as alarm(): scan once to discover the boundary, then
+    // only rescan once that boundary is due (or pending exports need retrying).
+    if (this.exportsPending || !this.nextBufferFlushAtSec || now >= this.nextBufferFlushAtSec) {
+      try {
+        await this.flushCompletedHours(now);
+      } catch (error) {
+        this.nextBufferFlushAtSec = 0;
+        throw error;
+      }
+    }
     return result;
   }
 

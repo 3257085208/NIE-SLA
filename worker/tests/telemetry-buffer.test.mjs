@@ -718,6 +718,46 @@ assert.equal(legacyReadRequests.length, 1, 'migration runs once per Agent');
   assert.equal(await storage.get('pending:report-idem:expired-b'), undefined, 'markers are cleaned once the interval elapses');
 }
 
+// HTTP-fallback ingestion (/append) must honor the same archive-boundary gate
+// as alarm(). Previously every HTTP report ran flushCompletedHours(), which
+// lists and deserializes every live chunk of every Agent in the shared stream
+// DO even when no hour can be completed yet - O(agents * chunks) DO reads per
+// report. The first append may scan once to discover the next boundary; the
+// following appends before that boundary must not scan again, while a due
+// append still archives completed hours.
+{
+  const gateStorage = memoryStorage();
+  const gateCounts = { lists: 0 };
+  const originalList = gateStorage.list.bind(gateStorage);
+  gateStorage.list = async (options = {}) => {
+    gateCounts.lists += 1;
+    return originalList(options);
+  };
+  const gateArchive = memoryR2();
+  const gateBuffer = new TelemetryBuffer({ storage: gateStorage }, testEnv({
+    ARCHIVE: gateArchive,
+    TELEMETRY_FLUSH_INTERVAL_SEC: '3600',
+  }));
+  const gateNow = nowSec();
+  for (let index = 0; index < 5; index += 1) {
+    await append(gateBuffer, {
+      agent_id: `vps-http-gate-${index}`,
+      points: [{ ts: gateNow, cpu: index }],
+      pings: [],
+    });
+  }
+  assert.equal(gateCounts.lists, 2, 'appends before the archive boundary must not rescan live chunks per report');
+  gateBuffer.nextBufferFlushAtSec = gateNow - 1;
+  await append(gateBuffer, {
+    agent_id: 'vps-http-gate-due',
+    points: [{ ts: completedHour + 30, cpu: 7 }],
+    pings: [],
+  });
+  assert.equal(gateCounts.lists, 4, 'a due append performs exactly one more chunk scan');
+  assert.equal((await gateStorage.list({ prefix: 'chunk:vps-http-gate-due:' })).size, 0, 'due completed-hour data is archived by the append path');
+  assert.equal(gateArchive.rawPuts, 1, 'due completed-hour data reaches R2 from the HTTP append path');
+}
+
 console.log('durable telemetry buffer tests passed');
 
 function testEnv(extra = {}) {
