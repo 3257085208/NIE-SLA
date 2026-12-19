@@ -386,6 +386,54 @@ async function main() {
     assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0, 'drain must delete the encrypted payload at terminal state');
   }
 
+  // -------------------------------------------------------------------------
+  // BACKUP-04 (P1): there was no exclusion between restore jobs. Sequential
+  // or simultaneous submissions were both queued, staged and applied against
+  // the same live tables; both could report succeeded while the final state was
+  // a last-writer-wins mix of different backups. Only one active job may exist.
+  // -------------------------------------------------------------------------
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env, archive } = await createEnv();
+    insertTarget(sqlite, 'live-keep', 'Live Keep', { type: 'tcp', no_public_ip: 1 });
+    const first = await submit(env, { backup, mode: 'merge', confirm: 'RESTORE' });
+    await assert.rejects(
+      () => restoreBackup(jsonRequest({ backup, mode: 'replace', confirm: 'RESTORE', current_password: ADMIN_PASSWORD }), env),
+      error => error?.status === 409 && /恢复任务/.test(error.message),
+      'a second restore submission while one is active must be rejected',
+    );
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM restore_jobs').get().count, 1);
+    assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 1, 'rejected submission must delete its own encrypted payload');
+    const firstDone = await driveToTerminal(env, first.job_id);
+    assert.equal(firstDone.status, 'succeeded');
+    assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
+
+    // Simultaneous submissions race on the same atomic guard; exactly one wins.
+    const racer = await createEnv();
+    insertTarget(racer.sqlite, 'racer-live', 'Racer Live', { type: 'tcp', no_public_ip: 1 });
+    const results = await Promise.allSettled([
+      restoreBackup(jsonRequest({ backup, mode: 'merge', confirm: 'RESTORE' }), racer.env),
+      restoreBackup(jsonRequest({ backup, mode: 'merge', confirm: 'RESTORE' }), racer.env),
+    ]);
+    const fulfilled = results.filter(result => result.status === 'fulfilled');
+    const rejected = results.filter(result => result.status === 'rejected');
+    assert.equal(fulfilled.length, 1, 'exactly one concurrent submission may be accepted');
+    assert.equal(rejected.length, 1);
+    assert.equal(rejected[0].reason?.status, 409);
+    assert.equal(racer.sqlite.prepare('SELECT COUNT(*) AS count FROM restore_jobs').get().count, 1);
+    assert.equal([...racer.archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 1, 'losing concurrent submission must clean up its R2 payload');
+    const active = racer.sqlite.prepare('SELECT id FROM restore_jobs').get().id;
+    assert.equal(active, fulfilled[0].value.job_id);
+    const done = await driveToTerminal(racer.env, active);
+    assert.equal(done.status, 'succeeded');
+    assert.equal(racer.sqlite.prepare("SELECT name FROM targets WHERE id = 'origin-tcp'").get()?.name, 'Origin TCP');
+    assert.equal(racer.sqlite.prepare("SELECT name FROM targets WHERE id = 'racer-live'").get()?.name, 'Racer Live');
+    assert.equal([...racer.archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
+    // After terminal state a new restore is accepted again.
+    const next = await submit(racer.env, { backup, mode: 'merge', confirm: 'RESTORE' });
+    assert.equal((await driveToTerminal(racer.env, next.job_id)).status, 'succeeded');
+  }
+
   console.log('backup restore hardening tests passed');
 }
 

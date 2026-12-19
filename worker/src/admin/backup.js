@@ -151,15 +151,25 @@ export async function restoreBackup(request, env) {
   await writeR2Json(env, payloadKey, envelope, { schema: RESTORE_JOB_ENVELOPE_SCHEMA });
   const now = nowSec();
   const progress = initialRestoreProgress(submission.plan, submission.payload);
+  let inserted;
   try {
-    await env.DB.prepare(`INSERT INTO restore_jobs
+    // Single-active-job admission control. The NOT EXISTS predicate and the
+    // insert are one SQLite statement, so simultaneous submissions serialize
+    // on D1 and at most one row is created. This prevents two restore jobs
+    // from staging, applying and cleaning up against the same live tables.
+    inserted = await env.DB.prepare(`INSERT INTO restore_jobs
       (id, status, phase, mode, payload_key, plan, progress, summary, created_at, updated_at)
-      VALUES (?, 'queued', 'queued', ?, ?, ?, ?, '{}', ?, ?)`)
+      SELECT ?, 'queued', 'queued', ?, ?, ?, ?, '{}', ?, ?
+      WHERE NOT EXISTS (SELECT 1 FROM restore_jobs WHERE status IN ('queued', 'running'))`)
       .bind(jobId, submission.plan.mode, payloadKey, JSON.stringify(submission.plan), JSON.stringify(progress), now, now)
       .run();
   } catch (error) {
     try { await env.ARCHIVE.delete(payloadKey); } catch (_) {}
     throw error;
+  }
+  if (Number(inserted?.meta?.changes || 0) !== 1) {
+    try { await env.ARCHIVE.delete(payloadKey); } catch (_) {}
+    throw new ApiError(409, '已有恢复任务正在进行，请等待完成或取消后再提交新的恢复任务');
   }
   const row = await loadRestoreJob(env, jobId);
   return { ok: true, job_id: jobId, status: 'queued', job: publicRestoreJob(row) };
