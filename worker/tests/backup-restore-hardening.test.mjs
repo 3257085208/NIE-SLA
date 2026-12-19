@@ -185,6 +185,24 @@ function deferred() {
   return { promise, resolve };
 }
 
+function toBase64(bytes) { return Buffer.from(bytes).toString('base64'); }
+
+async function encryptBackupPayload(value, password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 100_000 }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify(value)));
+  return { algorithm: 'PBKDF2-SHA256+A256GCM', iterations: 100_000, salt: toBase64(salt), iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) };
+}
+
+async function sensitiveArchive(portableBackup, sensitive, password) {
+  const archive = structuredClone(portableBackup);
+  archive.sensitive = await encryptBackupPayload(sensitive, password);
+  archive.sensitive.compatibility = 'legacy-format';
+  return archive;
+}
+
 async function main() {
   // -------------------------------------------------------------------------
   // BACKUP-01 (P0): a worker whose apply lease expired and was reclaimed must
@@ -254,6 +272,72 @@ async function main() {
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM app_meta WHERE key = 'totp_sessions'").get().count, 0, 'replace restore must revoke sessions on success');
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count, 0);
     assert.equal([...env.ARCHIVE.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // BACKUP-02 (P1): agent_credentials has a secondary UNIQUE(token_hash).
+  // Merge apply used INSERT OR REPLACE, which silently DELETEs the conflicting
+  // live credential (or the earlier restored row) when a backup token belongs
+  // to another subject, while the job reports success and counts both rows.
+  // Duplicate tokens inside one archive must also be rejected up front.
+  // -------------------------------------------------------------------------
+  {
+    const { backup } = await seedPortableBackup();
+    const duplicateToken = 'nst_' + '1'.repeat(64);
+    const duplicateArchive = await sensitiveArchive(backup, {
+      agent_tokens: [
+        { subject_type: 'agent', subject_id: 'agent-a', token: duplicateToken },
+        { subject_type: 'agent', subject_id: 'agent-b', token: duplicateToken },
+      ],
+    }, BACKUP_PASSWORD);
+    const duplicateTarget = await createEnv();
+    await assert.rejects(
+      () => restoreBackup(jsonRequest({
+        backup: duplicateArchive,
+        password: BACKUP_PASSWORD,
+        mode: 'merge',
+        confirm: 'RESTORE',
+        allow_sensitive_restore: true,
+        current_password: ADMIN_PASSWORD,
+      }), duplicateTarget.env),
+      error => error?.status === 400 && /重复|Token/.test(error.message),
+      'one token assigned to two subjects must be rejected before queueing',
+    );
+    assert.equal(duplicateTarget.sqlite.prepare('SELECT COUNT(*) AS count FROM restore_jobs').get().count, 0);
+    assert.equal(duplicateTarget.archive.objects.size, 0);
+  }
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env, archive } = await createEnv();
+    insertTarget(sqlite, 'victim', 'Victim Agent', { type: 'tcp', no_public_ip: 1 });
+    const victimToken = await getOrCreateAgentToken(env, 'agent', 'victim');
+    assert.equal(await verifyAgentCredential(env, 'agent', 'victim', victimToken), true);
+    const collidingArchive = await sensitiveArchive(backup, {
+      agent_tokens: [
+        { subject_type: 'agent', subject_id: 'new-agent', token: victimToken },
+      ],
+    }, BACKUP_PASSWORD);
+    const submitted = await submit(env, {
+      backup: collidingArchive,
+      password: BACKUP_PASSWORD,
+      mode: 'merge',
+      confirm: 'RESTORE',
+      allow_sensitive_restore: true,
+      current_password: ADMIN_PASSWORD,
+    });
+    const job = await driveToTerminal(env, submitted.job_id);
+    assert.equal(job.status, 'failed', `token_hash collision must fail the atomic merge, got ${job.status}`);
+    assert.equal(job.applied, false);
+    assert.match(String(job.error || ''), /应用恢复数据失败/);
+    // The live victim credential must never be deleted or reassigned.
+    assert.equal(await verifyAgentCredential(env, 'agent', 'victim', victimToken), true, 'existing victim credential must survive the failed merge');
+    const credentialRows = sqlite.prepare('SELECT subject_type, subject_id, token_hash FROM agent_credentials ORDER BY subject_id').all();
+    assert.deepEqual(credentialRows.map(row => row.subject_id), ['victim']);
+    // Portable writes in the same batch rolled back too.
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM targets WHERE id LIKE 'origin-%'").get().count, 0);
+    assert.equal(sqlite.prepare("SELECT name FROM targets WHERE id = 'victim'").get()?.name, 'Victim Agent');
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count, 0);
+    assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
   }
 
   console.log('backup restore hardening tests passed');

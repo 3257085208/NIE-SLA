@@ -826,6 +826,21 @@ async function runApplyStep(env, row, leaseToken) {
   } else {
     for (const table of plan.table_order) {
       const columns = quotedCols(table);
+      if (table === 'agent_credentials') {
+        // REPLACE resolves *any* uniqueness conflict by deleting the other
+        // row. agent_credentials.token_hash is a secondary UNIQUE column, so
+        // a backup token colliding with a different live subject must abort
+        // the atomic batch instead of silently deleting that credential.
+        statements.push(env.DB.prepare(`INSERT INTO "agent_credentials" (${columns})
+          SELECT ${columns} FROM "${plan.stage_tables[table]}" WHERE 1 = 1
+          ON CONFLICT(subject_type, subject_id) DO UPDATE SET
+            token_hash = excluded.token_hash,
+            token_ciphertext = excluded.token_ciphertext,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at,
+            last_used_at = excluded.last_used_at`));
+        continue;
+      }
       statements.push(env.DB.prepare(`INSERT OR REPLACE INTO "${table}" (${columns}) SELECT ${columns} FROM "${plan.stage_tables[table]}"`));
     }
     statements.push(env.DB.prepare('DELETE FROM nodes'));
@@ -1323,6 +1338,7 @@ function normalizeAgentTokens(rows) {
   if (rows.length > MAX_RESTORE_ROWS_PER_TABLE) throw new ApiError(413, `节点凭据行数超过上限 ${MAX_RESTORE_ROWS_PER_TABLE}`);
   const out = [];
   const seen = new Set();
+  const seenTokens = new Set();
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index];
     if (!isPlainObject(row)) throw new ApiError(400, '节点凭据备份包含无效行');
@@ -1334,6 +1350,11 @@ function normalizeAgentTokens(rows) {
     const key = `${type}:${id}`;
     if (seen.has(key)) throw new ApiError(400, `节点 ${id} 的备份凭据重复`);
     seen.add(key);
+    // agent_credentials.token_hash is UNIQUE across subjects. Two subjects
+    // cannot share one token, so reject such an archive up front instead of
+    // letting the unique index turn the apply into a destructive REPLACE.
+    if (seenTokens.has(token)) throw new ApiError(400, '节点凭据备份包含重复 Token');
+    seenTokens.add(token);
     out.push({ subject_type: type, subject_id: id, token });
   }
   return out;
