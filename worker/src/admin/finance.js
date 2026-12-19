@@ -1,6 +1,6 @@
 import { nowSec } from '../utils.js';
 
-const CYCLE_MONTHS = { monthly: 1, quarterly: 3, semiannually: 6, annually: 12, biennially: 24, triennially: 36, '5year': 60 };
+const CYCLE_MONTHS = { monthly: 1, quarterly: 3, semiannually: 6, annually: 12, yearly: 12, biennially: 24, triennially: 36, '5year': 60 };
 
 export function cycleMonths(cycle) {
   return CYCLE_MONTHS[String(cycle || '').toLowerCase()] || null;
