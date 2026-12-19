@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { ensureV6Schema } from '../src/admin/schema.js';
+import { exportBackup, restoreBackup, advanceRestoreJob } from '../src/admin/backup.js';
+import { getOrCreateAgentToken, verifyAgentCredential } from '../src/agent-credentials.js';
+
+globalThis.crypto ||= webcrypto;
+
+const ADMIN_PASSWORD = 'Current-admin-password-for-hardening-tests-123!';
+const BACKUP_PASSWORD = 'Backup-password-for-hardening-tests-123!';
+const TOTP_KEY = 'totp-key-for-hardening-tests-1234567890abcdef';
+const SNAPSHOT_KEY = 'snapshot-key-for-hardening-tests-1234567890ab';
+const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
+
+let schemaStatements = null;
+
+async function createEnv(extra = {}) {
+  const sqlite = new DatabaseSync(':memory:');
+  const archive = mockArchive();
+  const stats = { batchSizes: [] };
+  const env = {
+    DB: d1(sqlite, stats),
+    ARCHIVE: archive,
+    TIMEZONE_OFFSET_MINUTES: '480',
+    ADMIN_PASSWORD,
+    TOTP_ENCRYPTION_KEY: TOTP_KEY,
+    BACKUP_SNAPSHOT_KEY: SNAPSHOT_KEY,
+    ...extra,
+  };
+  if (!schemaStatements) {
+    await ensureV6Schema(env);
+    schemaStatements = sqlite.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'").all().map(row => row.sql);
+  } else {
+    for (const sql of schemaStatements) sqlite.exec(sql);
+  }
+  return { sqlite, env, archive, stats };
+}
+
+function nowSec() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function jsonRequest(value) {
+  return new Request('https://example.test/api/backup/restore', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(value),
+  });
+}
+
+function insertTarget(sqlite, id, name, extra = {}) {
+  const now = extra.now ?? nowSec();
+  sqlite.prepare(`INSERT INTO targets (id, name, group_name, type, enabled, no_public_ip, target_host, target_port, url, created_at, updated_at, traffic_reset_day, location)
+    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 1, ?)`)
+    .run(
+      id,
+      name,
+      extra.group_name || 'Default',
+      extra.type || 'tcp',
+      extra.no_public_ip ?? 1,
+      extra.target_host ?? null,
+      extra.target_port ?? null,
+      extra.url ?? null,
+      now,
+      now,
+      extra.location || '',
+    );
+}
+
+async function seedPortableBackup() {
+  const source = await createEnv({ TOTP_ENCRYPTION_KEY: 'old-' + TOTP_KEY });
+  const now = nowSec();
+  insertTarget(source.sqlite, 'origin-tcp', 'Origin TCP', { type: 'tcp', no_public_ip: 1, location: 'US', now });
+  insertTarget(source.sqlite, 'origin-http', 'Origin HTTP', { type: 'http', no_public_ip: 0, target_host: 'origin.example.test', target_port: 443, url: 'https://origin.example.test', group_name: 'Web', now });
+  source.sqlite.prepare(`INSERT INTO app_meta (key, value, updated_at) VALUES
+    ('agent_ping_interval_sec', '15', ?),
+    ('agent_auto_update', 'true', ?)`).run(now, now);
+  const exported = await exportBackup(jsonRequest({}), source.env);
+  return { source, backup: exported.backup, now };
+}
+
+async function submit(env, body) {
+  const submitted = await restoreBackup(jsonRequest(body), env);
+  assert.equal(submitted.ok, true);
+  assert.equal(submitted.status, 'queued');
+  assert.match(submitted.job_id, /^[a-f0-9]{32}$/);
+  return submitted;
+}
+
+async function driveToTerminal(env, jobId, limit = 5000) {
+  let job = null;
+  for (let step = 0; step < limit; step += 1) {
+    job = await advanceRestoreJob(env, jobId);
+    if (TERMINAL.has(job.status)) return job;
+  }
+  throw new Error('restore job did not reach terminal state');
+}
+
+async function driveToPhase(env, jobId, phase, limit = 5000) {
+  let job = null;
+  for (let step = 0; step < limit; step += 1) {
+    job = await advanceRestoreJob(env, jobId);
+    if (job.phase === phase || TERMINAL.has(job.status)) return job;
+  }
+  throw new Error(`restore job did not reach phase ${phase}`);
+}
+
+function d1(database, stats = null) {
+  return {
+    prepare(sql) {
+      let values = [];
+      return {
+        bind(...params) { values = params; return this; },
+        async run() {
+          const result = database.prepare(sql).run(...values);
+          return { meta: { changes: Number(result.changes || 0) } };
+        },
+        async all() { return { results: database.prepare(sql).all(...values) }; },
+        async first() { return database.prepare(sql).get(...values) || null; },
+      };
+    },
+    async batch(statements) {
+      if (stats) stats.batchSizes.push(statements.length);
+      database.exec('BEGIN');
+      try {
+        const results = [];
+        for (const statement of statements) results.push(await statement.run());
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        try { database.exec('ROLLBACK'); } catch (_) {}
+        throw error;
+      }
+    },
+  };
+}
+
+function gatedBatchDb(baseDb, onBatch) {
+  return {
+    prepare(sql) { return baseDb.prepare(sql); },
+    async batch(statements) { return await onBatch(statements, () => baseDb.batch(statements)); },
+  };
+}
+
+function mockArchive() {
+  return {
+    objects: new Map(),
+    async put(key, value) {
+      this.objects.set(key, value);
+      const size = typeof value === 'string' ? new TextEncoder().encode(value).byteLength : value.byteLength;
+      return { size };
+    },
+    async get(key) {
+      const value = this.objects.get(key);
+      if (value == null) return null;
+      const bytes = typeof value === 'string' ? new TextEncoder().encode(value) : new Uint8Array(value);
+      return { arrayBuffer: async () => bytes, size: bytes.byteLength };
+    },
+    async head(key) {
+      const value = this.objects.get(key);
+      if (value == null) return null;
+      const size = typeof value === 'string' ? new TextEncoder().encode(value).byteLength : value.byteLength;
+      return { size };
+    },
+    async list({ prefix = '', cursor, limit = 1000 } = {}) {
+      const keys = [...this.objects.keys()].filter(key => key.startsWith(prefix));
+      const offset = cursor ? Number(cursor) || 0 : 0;
+      const pageKeys = keys.slice(offset, offset + limit);
+      return {
+        objects: pageKeys.map(key => ({ key })),
+        truncated: offset + pageKeys.length < keys.length,
+        cursor: offset + pageKeys.length < keys.length ? String(offset + pageKeys.length) : undefined,
+      };
+    },
+    async delete(keys) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) this.objects.delete(key);
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+async function main() {
+  // -------------------------------------------------------------------------
+  // BACKUP-01 (P0): a worker whose apply lease expired and was reclaimed must
+  // not be able to commit live-table mutations without the job transition.
+  // The atomic apply batch has to be fenced by the current lease owner so a
+  // stale worker rolls back instead of replacing live tables while the new
+  // lease owner then fails and reports "online data unchanged".
+  // -------------------------------------------------------------------------
+  {
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env } = await createEnv();
+    insertTarget(sqlite, 'old-target', 'Old Target', { type: 'tcp', no_public_ip: 1 });
+    sqlite.prepare('INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)').run('totp_sessions', 'old-session', nowSec());
+    const submitted = await submit(env, { backup, mode: 'replace', confirm: 'RESTORE', current_password: ADMIN_PASSWORD });
+    const ready = await driveToPhase(env, submitted.job_id, 'ready_to_apply');
+    assert.equal(ready.phase, 'ready_to_apply');
+
+    const bReachedApply = deferred();
+    const releaseBApply = deferred();
+    let staleLeaseSeenByB = false;
+    const envA = {
+      ...env,
+      DB: gatedBatchDb(env.DB, async (statements, run) => {
+        // Worker A stalls long enough for its 30s lease to expire. Worker B
+        // claims the same applying phase, then pauses before executing its own
+        // apply batch so the stale worker A resumes first.
+        sqlite.prepare('UPDATE restore_jobs SET lease_expires_at = 1 WHERE id = ?').run(submitted.job_id);
+        const promiseB = advanceRestoreJob(envB, submitted.job_id);
+        await bReachedApply.promise;
+        let staleResult;
+        try { staleResult = await run(); } catch (error) { staleResult = { error }; }
+        // The stale batch must be rolled back as a whole: the job is still
+        // owned by worker B and no live table may have been swapped yet.
+        assert.ok(staleResult.error, 'stale lease apply batch must be aborted by the fence');
+        assert.match(String(staleResult.error?.message || ''), /CHECK constraint failed/i);
+        assert.equal(sqlite.prepare("SELECT name FROM targets WHERE id = 'old-target'").get()?.name, 'Old Target', 'stale apply batch must roll back live-table swaps');
+        assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM targets WHERE id = 'origin-tcp'").get().count, 0, 'stale apply batch must not insert backup rows');
+        assert.equal(sqlite.prepare('SELECT lease_owner FROM restore_jobs WHERE id = ?').get(submitted.job_id).lease_owner?.length, 32, 'new lease owner must remain in control');
+        releaseBApply.resolve();
+        await promiseB;
+        return staleResult;
+      }),
+    };
+    const envB = {
+      ...env,
+      DB: gatedBatchDb(env.DB, async (statements, run) => {
+        staleLeaseSeenByB = true;
+        bReachedApply.resolve();
+        await releaseBApply.promise;
+        return await run();
+      }),
+    };
+
+    // Worker A claimed applying with token A, then stalls inside its batch.
+    // Worker A may either return a fresh job row or surface an error object;
+    // what matters is that its stale batch must not mutate live data.
+    await advanceRestoreJob(envA, submitted.job_id).catch(() => null);
+    assert.equal(staleLeaseSeenByB, true);
+    const finished = await driveToTerminal(envB, submitted.job_id);
+    assert.equal(finished.status, 'succeeded', `job must finish successfully after lease takeover, got ${finished.status}: ${finished.error || ''}`);
+    assert.equal(finished.phase, 'done');
+    assert.equal(finished.applied, true);
+    assert.equal(finished.error, undefined);
+    // The backup was applied exactly once and the job state matches live data.
+    assert.equal(sqlite.prepare("SELECT name FROM targets WHERE id = 'origin-tcp'").get()?.name, 'Origin TCP');
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM targets WHERE id = 'old-target'").get().count, 0);
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM app_meta WHERE key = 'totp_sessions'").get().count, 0, 'replace restore must revoke sessions on success');
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count, 0);
+    assert.equal([...env.ARCHIVE.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
+  }
+
+  console.log('backup restore hardening tests passed');
+}
+
+await main();

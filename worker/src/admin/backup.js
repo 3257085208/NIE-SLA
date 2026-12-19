@@ -860,16 +860,39 @@ async function runApplyStep(env, row, leaseToken) {
   }
   const nextPhase = plan.runtime_cleanup ? 'runtime_cleanup' : 'finalizing';
   const appliedProgress = { ...progress, applied: true, current_table: null, phase_detail: nextPhase };
+  // Lease fence: the job transition is part of the same D1 batch as the live
+  // mutations, so it must fail the whole transaction when this worker no
+  // longer owns the applying phase. A plain "WHERE lease_owner = ?" UPDATE
+  // would simply match zero rows while the other statements in the batch
+  // still committed, letting a stale worker replace live tables without
+  // advancing the job. Setting status to a value rejected by the CHECK
+  // constraint aborts and rolls back the entire batch instead.
   statements.push(env.DB.prepare(`UPDATE restore_jobs
-    SET phase = ?, progress = ?, updated_at = ?, lease_owner = NULL, lease_expires_at = NULL
-    WHERE id = ? AND phase = 'applying' AND lease_owner = ?`)
-    .bind(nextPhase, JSON.stringify(appliedProgress), now, jobId, leaseToken));
+    SET status = CASE WHEN lease_owner = ? AND phase = 'applying' AND status = 'running' THEN status ELSE 'lease_lost' END,
+        phase = CASE WHEN lease_owner = ? AND phase = 'applying' AND status = 'running' THEN ? ELSE phase END,
+        progress = CASE WHEN lease_owner = ? AND phase = 'applying' AND status = 'running' THEN ? ELSE progress END,
+        updated_at = CASE WHEN lease_owner = ? AND phase = 'applying' AND status = 'running' THEN ? ELSE updated_at END,
+        lease_owner = NULL, lease_expires_at = NULL
+    WHERE id = ?`)
+    .bind(
+      leaseToken,
+      leaseToken, nextPhase,
+      leaseToken, JSON.stringify(appliedProgress),
+      leaseToken, now,
+      jobId,
+    ));
   try {
     await env.DB.batch(statements);
   } catch (error) {
     const fresh = await loadRestoreJob(env, jobId);
     if (fresh && fresh.phase !== 'applying' && parseJsonObject(fresh.progress).applied) {
       // The transaction committed even though the client saw an error.
+      return publicRestoreJob(fresh);
+    }
+    if (fresh && (fresh.phase !== 'applying' || fresh.lease_owner !== leaseToken)) {
+      // The lease fence rolled our stale batch back (or another worker has
+      // already moved the job on). Never mark a job failed based on a lease
+      // we no longer own; the current owner continues from durable state.
       return publicRestoreJob(fresh);
     }
     const message = `应用恢复数据失败，线上数据未改变：${String(error?.message || error)}`;
