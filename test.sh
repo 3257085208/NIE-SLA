@@ -113,6 +113,7 @@ run_check "maintenance slot read-before-write tests" node --experimental-loader 
 run_check "Agent R2 latest-state fallback tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/agent-state-r2-fallback.test.mjs"
 run_check "R2 state sync session tests" node --experimental-loader "$ROOT/worker/tests/cloudflare-sockets-loader.mjs" "$ROOT/worker/tests/state-sync-session.test.mjs"
 run_check "state sync lease CAS tests" node "$ROOT/worker/tests/state-sync-lease-cas.test.mjs"
+run_check "storage history append CAS tests" node "$ROOT/worker/tests/storage-history-append-cas.test.mjs"
 run_check "durable telemetry buffer tests" node "$ROOT/worker/tests/telemetry-buffer.test.mjs"
 run_check "public metrics reader tests" node "$ROOT/worker/tests/public-metrics-reader.test.mjs"
 run_check "public history rollup architecture tests" node "$ROOT/worker/tests/public-history-rollups.test.mjs"

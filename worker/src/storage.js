@@ -339,14 +339,16 @@ export async function writeR2History(env, target, day, points) {
 }
 
 export async function appendR2HistoryPoints(env, target, day, newPoints) {
-  const payload = await readR2JsonStrict(env, r2HistoryKey(target.id, day, env));
-  const points = payload ? (Array.isArray(payload.points) ? payload.points : Array.isArray(payload.records) ? payload.records : []).map(normalizeHistoryPoint).filter(p => Number(p.checked_at) > 0) : [];
-  const byBucket = new Map(points.map(p => [Number(p.checked_at), p]));
-  for (const point of newPoints || []) { if (point) byBucket.set(Number(point.checked_at), normalizeHistoryPoint(point)); }
-  const retentionPoints = clamp(Number(env.R2_HISTORY_POINTS_PER_DAY || 288), 24, 2000);
-  const merged = [...byBucket.values()].sort((a, b) => Number(a.checked_at) - Number(b.checked_at)).slice(-retentionPoints);
-  await writeR2History(env, target, day, merged);
-  return merged;
+  const key = r2HistoryKey(target.id, day, env);
+  const outcome = await updateR2JsonWithCas(env, key, (payload) => {
+    const points = payload ? (Array.isArray(payload.points) ? payload.points : Array.isArray(payload.records) ? payload.records : []).map(normalizeHistoryPoint).filter(p => Number(p.checked_at) > 0) : [];
+    const byBucket = new Map(points.map(p => [Number(p.checked_at), p]));
+    for (const point of newPoints || []) { if (point) byBucket.set(Number(point.checked_at), normalizeHistoryPoint(point)); }
+    const retentionPoints = clamp(Number(env.R2_HISTORY_POINTS_PER_DAY || 288), 24, 2000);
+    const merged = [...byBucket.values()].sort((a, b) => Number(a.checked_at) - Number(b.checked_at)).slice(-retentionPoints);
+    return { value: { schema: R2_HISTORY_SCHEMA, target_id: target.id, day, updated_at: new Date().toISOString(), points: merged } };
+  }, { metadata: { schema: R2_HISTORY_SCHEMA, target_id: String(target.id), day } });
+  return outcome.value?.points || [];
 }
 
 export async function getR2HistoryRange(env, targetId, days) {
@@ -377,14 +379,17 @@ export async function writeAgentR2History(env, agentId, target, day, points) {
 }
 
 export async function appendAgentR2HistoryPoints(env, agentId, target, day, newPoints) {
-  const payload = await readR2JsonStrict(env, agentR2HistoryKey(agentId, target.id, day, env));
-  const points = payload ? (Array.isArray(payload.points) ? payload.points : Array.isArray(payload.records) ? payload.records : []).map(normalizeHistoryPoint).filter(p => Number(p.checked_at) > 0) : [];
-  const byBucket = new Map(points.map(p => [Number(p.checked_at), p]));
-  for (const point of newPoints || []) { if (point) byBucket.set(Number(point.checked_at), normalizeHistoryPoint(point)); }
-  const retentionPoints = clamp(Number(env.R2_HISTORY_POINTS_PER_DAY || 288), 24, 2000);
-  const merged = [...byBucket.values()].sort((a, b) => Number(a.checked_at) - Number(b.checked_at)).slice(-retentionPoints);
-  await writeAgentR2History(env, agentId, target, day, merged);
-  return merged;
+  const key = agentR2HistoryKey(agentId, target.id, day, env);
+  const id = sanitizeAgentId(agentId);
+  const outcome = await updateR2JsonWithCas(env, key, (payload) => {
+    const points = payload ? (Array.isArray(payload.points) ? payload.points : Array.isArray(payload.records) ? payload.records : []).map(normalizeHistoryPoint).filter(p => Number(p.checked_at) > 0) : [];
+    const byBucket = new Map(points.map(p => [Number(p.checked_at), p]));
+    for (const point of newPoints || []) { if (point) byBucket.set(Number(point.checked_at), normalizeHistoryPoint(point)); }
+    const retentionPoints = clamp(Number(env.R2_HISTORY_POINTS_PER_DAY || 288), 24, 2000);
+    const merged = [...byBucket.values()].sort((a, b) => Number(a.checked_at) - Number(b.checked_at)).slice(-retentionPoints);
+    return { value: { schema: R2_HISTORY_SCHEMA, source: 'external-agent', agent_id: id, target_id: target.id, day, updated_at: new Date().toISOString(), points: merged } };
+  }, { metadata: { schema: R2_HISTORY_SCHEMA, source: 'external-agent', agent_id: id, target_id: String(target.id), day } });
+  return outcome.value?.points || [];
 }
 
 export async function getAgentR2HistoryRange(env, agentId, targetId, days) {
