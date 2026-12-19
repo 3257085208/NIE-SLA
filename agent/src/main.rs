@@ -2750,7 +2750,11 @@ fn auth_header(token: &str) -> String {
 }
 
 fn http_error(method: &str, url: &str, err: ureq::Error) -> anyhow::Error {
-    anyhow!("HTTP {} failed for {}: {}", method, url, err)
+    // Keep the typed ureq::Error in the anyhow chain. Callers such as the
+    // pending task result flush need to distinguish terminal HTTP statuses
+    // from transient transport/5xx failures; formatting the error into a
+    // plain string dropped that type and made every 4xx look retryable.
+    anyhow::Error::new(err).context(format!("HTTP {} failed for {}", method, url))
 }
 
 // API responses are normally small JSON documents. Bound the read so a

@@ -252,7 +252,11 @@ fn terminal_task_status(error: &anyhow::Error) -> Option<u16> {
         cause
             .downcast_ref::<ureq::Error>()
             .and_then(|inner| match inner {
-                ureq::Error::StatusCode(code) => Some(*code),
+                ureq::Error::StatusCode(code)
+                    if (400..500).contains(code) && *code != 408 && *code != 429 =>
+                {
+                    Some(*code)
+                }
                 _ => None,
             })
     })
@@ -2164,6 +2168,7 @@ fn is_report_ad_banner(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_error;
 
     #[test]
     fn idle_task_polling_uses_the_cost_aware_interval() {
@@ -2897,6 +2902,42 @@ mod tests {
             .hops
             .iter()
             .any(|hop| hop.contains("219.158.1.1")));
+    }
+
+    #[test]
+    fn pending_task_result_http_errors_keep_typed_status_for_retry_policy() {
+        // http_error wraps ureq errors for every Agent API call. If the typed
+        // ureq::Error is flattened into text, terminal_task_status() cannot see
+        // 4xx answers: a result the Worker permanently rejects is then retried
+        // forever and flush_pending_task_result() returns Ok(true), so the
+        // Agent never claims another task. The same chain must still expose
+        // transient statuses so 408/429/5xx keep the result on disk.
+        for status in [400, 401, 404, 409, 410, 422] {
+            let error = http_error(
+                "POST",
+                "https://api.example.test/api/agent/tasks/t1",
+                ureq::Error::StatusCode(status),
+            );
+            assert!(
+                error.to_string().contains("HTTP POST failed for https://api.example.test/api/agent/tasks/t1"),
+                "human-readable context must be preserved"
+            );
+            assert_eq!(terminal_task_status(&error), Some(status), "status {status} must be classified as terminal");
+        }
+        for status in [408, 429, 500, 502, 503] {
+            let error = http_error(
+                "POST",
+                "https://api.example.test/api/agent/tasks/t1",
+                ureq::Error::StatusCode(status),
+            );
+            assert_eq!(terminal_task_status(&error), None, "status {status} must remain retryable");
+        }
+        let transport = http_error(
+            "POST",
+            "https://api.example.test/api/agent/tasks/t1",
+            ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        );
+        assert_eq!(terminal_task_status(&transport), None, "transport failures must remain retryable");
     }
 
     #[test]
