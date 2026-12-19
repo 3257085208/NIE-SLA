@@ -37,7 +37,7 @@ test('zero-fleet and tiny windows do not explode', () => {
   assert.ok(r.window_hours > 0);
 });
 
-function storageEnv() {
+function storageEnv(r2 = null) {
   const counts = { targets: 12, latest_status: 12, alert_state: 3 };
   return {
     DB: {
@@ -60,7 +60,7 @@ function storageEnv() {
         };
       },
     },
-    ARCHIVE: {
+    ARCHIVE: r2 || {
       async list({ cursor } = {}) {
         if (cursor) return { objects: [], truncated: false, cursor: null };
         return { objects: [{ key: 'k1', size: 10 }, { key: 'k2', size: 20 }], truncated: false, cursor: null };
@@ -95,4 +95,40 @@ test('storage usage degrades safely without D1 or R2 bindings', async () => {
   assert.equal(result.r2.available, false);
   assert.match(result.r2.error, /ARCHIVE/);
   assert.equal(result.capacity.quotas.workers_calls.limit, 100_000);
+});
+
+test('R2 usage reports exactly ten thousand objects as complete rather than truncated', async () => {
+  let calls = 0;
+  const archive = {
+    async list({ cursor } = {}) {
+      calls += 1;
+      const page = Number(cursor || 0);
+      return {
+        objects: Array.from({ length: 1000 }, (_, index) => ({ key: `k-${page}-${index}`, size: 2 })),
+        truncated: page < 9,
+        cursor: page < 9 ? String(page + 1) : null,
+      };
+    },
+  };
+  const result = await getStorageUsage(storageEnv(archive));
+  assert.equal(calls, 10);
+  assert.equal(result.r2.objects, 10_000);
+  assert.equal(result.r2.bytes, 20_000);
+  assert.equal(result.r2.truncated, false, 'the terminal R2 page completes enumeration even at the configured cap');
+  assert.equal(result.r2.error, undefined);
+});
+
+test('R2 usage marks a mid-enumeration failure as incomplete and keeps its error', async () => {
+  const archive = {
+    async list({ cursor } = {}) {
+      if (cursor) throw new Error('listing interrupted');
+      return { objects: [{ key: 'a', size: 7 }, { key: 'b', size: 8 }], truncated: true, cursor: 'next' };
+    },
+  };
+  const result = await getStorageUsage(storageEnv(archive));
+  assert.equal(result.r2.available, true);
+  assert.equal(result.r2.objects, 2);
+  assert.equal(result.r2.bytes, 15);
+  assert.match(result.r2.error, /listing interrupted/);
+  assert.equal(result.r2.truncated, true, 'partial totals after a listing error must not be presented as complete');
 });

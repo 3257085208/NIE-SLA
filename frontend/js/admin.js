@@ -177,8 +177,11 @@ async function loadUsageStorage() {
       return `<div class="usage-row"><span class="usage-label"><code>${escapeHtml(item.table)}</code></span><span class="usage-value">${value}</span></div>`;
     }).join("");
     const d1Errors = (d1.errors || []).map((note) => `<small class="muted">${escapeHtml(note)}</small>`).join("<br>");
+    const r2Issue = r2.error
+      ? `（统计不完整：${escapeHtml(r2.error)}）`
+      : (r2.truncated ? `（达到 ${Number(r2.list_limit || 10000).toLocaleString()} 个统计上限，未完整列举）` : "");
     const r2Text = r2.available
-      ? `${Number(r2.objects || 0).toLocaleString()} 个对象 · ${escapeHtml(fmtBytes(Number(r2.bytes || 0)))}${r2.truncated ? `（达到 ${Number(r2.list_limit || 10000).toLocaleString()} 个统计上限，未完整列举）` : ""}`
+      ? `${Number(r2.objects || 0).toLocaleString()} 个对象 · ${escapeHtml(fmtBytes(Number(r2.bytes || 0)))}${r2Issue}`
       : `不可用：${escapeHtml(r2.error || "未绑定 ARCHIVE")}`;
     const quotas = data.capacity?.quotas || {};
     const capacityEntries = Object.entries(quotas);

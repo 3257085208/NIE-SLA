@@ -133,7 +133,10 @@ async function readR2Storage(env) {
     available: true,
     objects,
     bytes,
-    truncated: truncated || objects >= R2_LIST_LIMIT,
+    // Reaching the cap on a terminal page is a complete count. Only a server
+    // page that says more objects follow, or an interrupted enumeration,
+    // makes the totals partial.
+    truncated: truncated || Boolean(error),
     list_limit: R2_LIST_LIMIT,
     ...(error ? { error } : {}),
   };
