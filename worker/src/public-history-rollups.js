@@ -73,6 +73,7 @@ function normalizeSensorList(value) {
 export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_ROLLUP_SEC) {
   const resolution = Math.max(1, Math.floor(Number(resolutionSec) || PUBLIC_METRIC_ROLLUP_SEC));
   const buckets = new Map();
+  const bucketCounts = {};
   let rawCount = 0;
   for (const point of Array.isArray(points) ? points : []) {
     const ts = Number(point?.ts || 0);
@@ -103,6 +104,7 @@ export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_RO
   const out = [];
   for (const bucket of [...buckets.values()].sort((a, b) => a.ts - b.ts)) {
     const point = { ts: bucket.ts };
+    bucketCounts[String(bucket.ts)] = bucket.count;
     for (const key of METRIC_NUMERIC_KEYS) {
       if (bucket.sums[key] === undefined) {
         if (!OPTIONAL_TEMP_KEYS.has(key)) point[key] = 0;
@@ -119,7 +121,7 @@ export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_RO
     if (sensors.length) point.temperature_sensors = sensors;
     out.push(point);
   }
-  return { points: out, raw_count: rawCount, resolution_sec: resolution };
+  return { points: out, raw_count: rawCount, bucket_counts: bucketCounts, resolution_sec: resolution };
 }
 
 // Aggregate ping samples for one raw hour. Every target keeps exact raw
@@ -127,6 +129,7 @@ export function buildMetricPublicRollup(points, resolutionSec = PUBLIC_METRIC_RO
 export function buildPingPublicRollup(pings, resolutionSec = PUBLIC_PING_ROLLUP_SEC) {
   const resolution = Math.max(1, Math.floor(Number(resolutionSec) || PUBLIC_PING_ROLLUP_SEC));
   const buckets = new Map();
+  const bucketStats = {};
   const stats = new Map();
   let rawCount = 0;
   for (const ping of Array.isArray(pings) ? pings : []) {
@@ -158,15 +161,19 @@ export function buildPingPublicRollup(pings, resolutionSec = PUBLIC_PING_ROLLUP_
   }
   const points = [...buckets.values()]
     .sort((a, b) => a.ts - b.ts || a.target_id.localeCompare(b.target_id))
-    .map(bucket => ({
-      target_id: bucket.target_id,
-      ts: bucket.ts,
-      latency_ms: bucket.latency_count ? Math.round(bucket.latency_sum / bucket.latency_count) : null,
-      ok: bucket.ok_count === bucket.count ? 1 : 0,
-    }));
+    .map(bucket => {
+      bucketStats[`${bucket.target_id}|${bucket.ts}`] = [bucket.count, bucket.ok_count];
+      return {
+        target_id: bucket.target_id,
+        ts: bucket.ts,
+        latency_ms: bucket.latency_count ? Math.round(bucket.latency_sum / bucket.latency_count) : null,
+        ok: bucket.ok_count === bucket.count ? 1 : 0,
+      };
+    });
   return {
     points,
     raw_count: rawCount,
+    bucket_stats: bucketStats,
     stats: [...stats.entries()].map(([target_id, stat]) => ({ target_id, ...stat }))
       .sort((a, b) => a.target_id.localeCompare(b.target_id)),
     resolution_sec: resolution,
@@ -242,6 +249,7 @@ export async function storePublicMetricRollupHour(env, agentIdValue, hourStart, 
   const rollup = buildMetricPublicRollup(hourPoints);
   await mergeRollupHour(env, 'metrics', PUBLIC_METRIC_ROLLUP_SCHEMA, agentId, hour, {
     raw_count: rollup.raw_count,
+    bucket_counts: rollup.bucket_counts,
     resolution_sec: rollup.resolution_sec,
     points: rollup.points,
   });
@@ -263,6 +271,7 @@ export async function storePublicPingRollupHour(env, agentIdValue, hourStart, ra
   const rollup = buildPingPublicRollup(hourPings);
   await mergeRollupHour(env, 'pings', PUBLIC_PING_ROLLUP_SCHEMA, agentId, hour, {
     raw_count: rollup.raw_count,
+    bucket_stats: rollup.bucket_stats,
     resolution_sec: rollup.resolution_sec,
     points: rollup.points,
     stats: rollup.stats,
@@ -305,10 +314,26 @@ export async function readPublicMetricRollups(env, agentIdValue, since, until) {
     for (const [hourKey, entry] of Object.entries(object.hours)) {
       if (!hourOverlapsWindow(hourKey, since, until)) continue;
       if (!entry || !Array.isArray(entry.points)) continue;
-      result.raw_count += Math.max(0, Number(entry.raw_count || 0));
+      const included = [];
       for (const point of entry.points) {
         const ts = Number(point?.ts || 0);
-        if (ts >= since - PUBLIC_METRIC_ROLLUP_SEC && ts <= until) result.points.push(point);
+        if (ts >= since - PUBLIC_METRIC_ROLLUP_SEC && ts <= until) {
+          result.points.push(point);
+          included.push(point);
+        }
+      }
+      const bucketCounts = entry.bucket_counts && typeof entry.bucket_counts === 'object' && !Array.isArray(entry.bucket_counts)
+        ? entry.bucket_counts : null;
+      const bucketTotal = bucketCounts
+        ? included.reduce((sum, point) => sum + Math.max(0, Number(bucketCounts[String(Number(point?.ts || 0))] ?? NaN)), 0)
+        : NaN;
+      if (bucketCounts && included.every(point => Number.isFinite(Number(bucketCounts[String(Number(point?.ts || 0))]))) && Number.isFinite(bucketTotal)) {
+        // New rollups store per-bucket sample counts so the boundary buckets
+        // of a sliding window are not charged the whole first/last hour.
+        result.raw_count += bucketTotal;
+      } else {
+        // Legacy v1 entries only carry an hour-wide raw_count.
+        result.raw_count += Math.max(0, Number(entry.raw_count || 0));
       }
     }
   }
@@ -334,18 +359,46 @@ export async function readPublicPingRollups(env, agentIdValue, since, until) {
     for (const [hourKey, entry] of Object.entries(object.hours)) {
       if (!hourOverlapsWindow(hourKey, since, until)) continue;
       if (!entry || !Array.isArray(entry.points) || !Array.isArray(entry.stats)) continue;
-      result.raw_count += Math.max(0, Number(entry.raw_count || 0));
+      const included = [];
       for (const point of entry.points) {
         const ts = Number(point?.ts || 0);
-        if (ts >= since - PUBLIC_PING_ROLLUP_SEC && ts <= until) result.points.push(point);
+        if (ts >= since - PUBLIC_PING_ROLLUP_SEC && ts <= until) {
+          result.points.push(point);
+          included.push(point);
+        }
       }
-      for (const stat of entry.stats) {
-        const targetId = String(stat?.target_id || '').trim();
-        if (!targetId) continue;
-        const current = result.stats.get(targetId) || { target_id: targetId, total: 0, ok: 0 };
-        current.total += Math.max(0, Number(stat.total || 0));
-        current.ok += clamp(Number(stat.ok || 0), 0, current.total);
-        result.stats.set(targetId, current);
+      const bucketStats = entry.bucket_stats && typeof entry.bucket_stats === 'object' && !Array.isArray(entry.bucket_stats)
+        ? entry.bucket_stats : null;
+      const resolvedBuckets = bucketStats ? included.map((point) => {
+        const targetId = String(point?.target_id || '').trim();
+        const raw = targetId ? bucketStats[`${targetId}|${Number(point?.ts || 0)}`] : null;
+        if (!targetId || !Array.isArray(raw) || raw.length < 2) return null;
+        const count = Number(raw[0]);
+        const ok = Number(raw[1]);
+        if (!Number.isFinite(count) || count < 0 || !Number.isFinite(ok)) return null;
+        return { targetId, count, ok: clamp(ok, 0, count) };
+      }) : null;
+      if (resolvedBuckets && resolvedBuckets.every(Boolean)) {
+        // New rollups store per-bucket counts/ok counts so sliding-window
+        // loss stats only cover the buckets that overlap the window.
+        for (const bucket of resolvedBuckets) {
+          const current = result.stats.get(bucket.targetId) || { target_id: bucket.targetId, total: 0, ok: 0 };
+          current.total += bucket.count;
+          current.ok += bucket.ok;
+          result.stats.set(bucket.targetId, current);
+          result.raw_count += bucket.count;
+        }
+      } else {
+        // Legacy v1 entries only carry hour-wide stats/raw_count.
+        result.raw_count += Math.max(0, Number(entry.raw_count || 0));
+        for (const stat of entry.stats) {
+          const targetId = String(stat?.target_id || '').trim();
+          if (!targetId) continue;
+          const current = result.stats.get(targetId) || { target_id: targetId, total: 0, ok: 0 };
+          current.total += Math.max(0, Number(stat.total || 0));
+          current.ok += clamp(Number(stat.ok || 0), 0, current.total);
+          result.stats.set(targetId, current);
+        }
       }
     }
   }
