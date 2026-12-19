@@ -191,14 +191,28 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
   const d1 = ownD1Ids.length ? d1Own : d1Total;
   const durable = sumOf(account.durableObjects);
   const durableDuration = sumOf(account.durableObjectsDuration);
-  const r2ClassA = new Set(['PutObject', 'CopyObject', 'ListObjects', 'ListObjectsV2', 'ListBuckets', 'HeadBucket', 'DeleteObject', 'DeleteObjects', 'CreateMultipartUpload', 'CompleteMultipartUpload', 'UploadPart', 'UploadPartCopy']);
+  // Cloudflare R2 pricing operation classes (developers.cloudflare.com/r2/pricing).
+  // DeleteObject(s)/DeleteBucket/AbortMultipartUpload are free; HeadBucket is
+  // Class B. Keep unrecognized operation names out of both billable classes.
+  const r2ClassA = new Set([
+    'ListBuckets', 'PutBucket', 'ListObjects', 'ListObjectsV2', 'PutObject', 'CopyObject',
+    'CompleteMultipartUpload', 'CreateMultipartUpload', 'LifecycleStorageTierTransition',
+    'ListMultipartUploads', 'UploadPart', 'UploadPartCopy', 'ListParts',
+    'PutBucketEncryption', 'PutBucketCors', 'PutBucketLifecycleConfiguration',
+  ]);
+  const r2ClassB = new Set([
+    'HeadBucket', 'HeadObject', 'GetObject', 'UsageSummary',
+    'GetBucketEncryption', 'GetBucketLocation', 'GetBucketCors', 'GetBucketLifecycleConfiguration',
+  ]);
   let r2A = 0;
   let r2B = 0;
+  let r2Requests = 0;
   for (const group of Array.isArray(account.r2) ? account.r2 : [account.r2]) {
     const type = String(group?.dimensions?.actionType || '');
     const count = Number(group?.sum?.requests || 0);
+    r2Requests += count;
     if (r2ClassA.has(type)) r2A += count;
-    else r2B += count;
+    else if (r2ClassB.has(type)) r2B += count;
   }
   const actual = {
     workers_calls: sumAll(account.workers, 'requests'),
@@ -210,7 +224,7 @@ export async function fetchActualUsage(env, hours = 24, options = {}) {
     do_duration_gbs: Number(durableDuration.duration || 0),
     r2_class_a: r2A,
     r2_class_b: r2B,
-    r2_requests: r2A + r2B,
+    r2_requests: r2Requests,
   };
   const projection = {};
   for (const [key, value] of Object.entries(actual)) {

@@ -47,7 +47,10 @@ function mockEnv(extra = {}) {
 
 let fetchCalls = [];
 
-function installFetch(d1Groups) {
+function installFetch(d1Groups, r2Groups = [
+  { dimensions: { actionType: 'PutObject' }, sum: { requests: 9 } },
+  { dimensions: { actionType: 'GetObject' }, sum: { requests: 90 } },
+]) {
   fetchCalls = [];
   globalThis.fetch = async (url, init = {}) => {
     fetchCalls.push({ url: String(url), authorization: init.headers?.authorization || '', body: String(init.body || '') });
@@ -61,10 +64,7 @@ function installFetch(d1Groups) {
             d1: d1Groups,
             durableObjects: [{ sum: { requests: 123, wallTime: 456_000_000 } }],
             durableObjectsDuration: [{ sum: { duration: 12_345 } }],
-            r2: [
-              { dimensions: { actionType: 'PutObject' }, sum: { requests: 9 } },
-              { dimensions: { actionType: 'GetObject' }, sum: { requests: 90 } },
-            ],
+            r2: r2Groups,
           }],
         },
       },
@@ -126,6 +126,31 @@ test('configured USAGE_D1_DATABASE_IDS filters the own-database total', async ()
   assert.equal(result.actual_account.d1_rows_written, 49);
   assert.equal(result.d1_scope, 'configured');
   assert.deepEqual(result.d1_database_ids, [OWN_DB_ID]);
+});
+
+test('R2 actual usage separates Class A, Class B, free and unclassified operations', async () => {
+  // https://developers.cloudflare.com/r2/pricing/ : HeadBucket/UsageSummary
+  // are Class B, PutBucket/ListParts are Class A, and deletes plus
+  // AbortMultipartUpload are free. Unknown future action names must not be
+  // guessed into a billable class.
+  installFetch(SINGLE_GROUP, [
+    { dimensions: { actionType: 'HeadBucket' }, sum: { requests: 5 } },
+    { dimensions: { actionType: 'UsageSummary' }, sum: { requests: 4 } },
+    { dimensions: { actionType: 'PutBucket' }, sum: { requests: 2 } },
+    { dimensions: { actionType: 'ListParts' }, sum: { requests: 11 } },
+    { dimensions: { actionType: 'DeleteObject' }, sum: { requests: 7 } },
+    { dimensions: { actionType: 'DeleteObjects' }, sum: { requests: 2 } },
+    { dimensions: { actionType: 'DeleteBucket' }, sum: { requests: 1 } },
+    { dimensions: { actionType: 'AbortMultipartUpload' }, sum: { requests: 3 } },
+    { dimensions: { actionType: 'FutureUnclassifiedOperation' }, sum: { requests: 6 } },
+  ]);
+  const env = mockEnv();
+  await saveUsageActualConfig(env, { apiToken: TOKEN, accountTag: ACCOUNT_TAG });
+  const result = await fetchActualUsage(env, 24);
+  assert.equal(result.ok, true);
+  assert.equal(result.actual.r2_class_a, 13, 'only stocked/bucket-mutating Class A operations are billed as A');
+  assert.equal(result.actual.r2_class_b, 9, 'HeadBucket and UsageSummary are Class B, not Class A');
+  assert.equal(result.actual.r2_requests, 41, 'total requests still include free and unclassified operations');
 });
 
 test('single-database accounts fall back to that database', async () => {
