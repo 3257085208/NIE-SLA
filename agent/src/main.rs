@@ -3284,9 +3284,7 @@ fn terminal_upload_status(error: &anyhow::Error) -> Option<u16> {
         cause
             .downcast_ref::<ureq::Error>()
             .and_then(|inner| match inner {
-                ureq::Error::StatusCode(code)
-                    if matches!(*code, 400 | 413 | 415 | 422) =>
-                {
+                ureq::Error::StatusCode(code) if matches!(*code, 400 | 413 | 415 | 422) => {
                     Some(*code)
                 }
                 _ => None,

@@ -375,7 +375,9 @@ mod tests {
             field_message(&mut out, 7, &process);
             out
         };
-        assert!(payload.windows(expected.len()).any(|window| window == expected.as_slice()));
+        assert!(payload
+            .windows(expected.len())
+            .any(|window| window == expected.as_slice()));
         // Agents without a readable RSS value omit the field entirely.
         let without_rss = encode_payload(
             "agent-a",
@@ -385,6 +387,8 @@ mod tests {
             &metrics,
             None,
         );
-        assert!(!without_rss.windows(expected.len()).any(|window| window == expected.as_slice()));
+        assert!(!without_rss
+            .windows(expected.len())
+            .any(|window| window == expected.as_slice()));
     }
 }

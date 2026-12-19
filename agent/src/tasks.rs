@@ -2919,14 +2919,20 @@ mod tests {
                 ureq::Error::StatusCode(status),
             );
             assert!(
-                error.to_string().contains("HTTP POST failed for https://api.example.test/api/agent/tasks/t1"),
+                error
+                    .to_string()
+                    .contains("HTTP POST failed for https://api.example.test/api/agent/tasks/t1"),
                 "human-readable context must be preserved"
             );
             assert!(
                 error.to_string().contains(&status.to_string()),
                 "the status detail must stay visible in logs"
             );
-            assert_eq!(terminal_task_status(&error), Some(status), "status {status} must be classified as terminal");
+            assert_eq!(
+                terminal_task_status(&error),
+                Some(status),
+                "status {status} must be classified as terminal"
+            );
         }
         for status in [408, 429, 500, 502, 503] {
             let error = http_error(
@@ -2934,14 +2940,22 @@ mod tests {
                 "https://api.example.test/api/agent/tasks/t1",
                 ureq::Error::StatusCode(status),
             );
-            assert_eq!(terminal_task_status(&error), None, "status {status} must remain retryable");
+            assert_eq!(
+                terminal_task_status(&error),
+                None,
+                "status {status} must remain retryable"
+            );
         }
         let transport = http_error(
             "POST",
             "https://api.example.test/api/agent/tasks/t1",
             ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::TimedOut)),
         );
-        assert_eq!(terminal_task_status(&transport), None, "transport failures must remain retryable");
+        assert_eq!(
+            terminal_task_status(&transport),
+            None,
+            "transport failures must remain retryable"
+        );
     }
 
     #[test]
