@@ -4,7 +4,9 @@ packages:
 overrides:
   undici: ">=7.29.0"
 
-allowBuilds:
-  esbuild: true
-  sharp: true
-  workerd: true
+# pnpm 10.13 (pinned in both workflows) predates allowBuilds (10.26). This
+# allowlist is honored by the CI version for the required native build steps.
+onlyBuiltDependencies:
+  - esbuild
+  - sharp
+  - workerd
