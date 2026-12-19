@@ -144,6 +144,13 @@ for (const id of ['free', 'unpriced', 'missing-rate']) {
   assert.equal(expiry.expiring_30d.find(item => item.id === id).monthly_cny, null, `${id} has no convertible monthly cost`);
 }
 
+const exactlyThirtyDays = financeSummary([
+  { id: 'day-30', name: 'Exactly 30 days', price: 10, billing_cycle: 'monthly', currency: 'CNY', expires_at: now + 30 * 86400 },
+  { id: 'day-30-plus-one', name: 'Just outside', price: 10, billing_cycle: 'monthly', currency: 'CNY', expires_at: now + 30 * 86400 + 1 },
+], {}, now);
+assert.deepEqual(exactlyThirtyDays.expiring_30d.map(item => item.id), ['day-30'],
+  'the 30-day warning window includes its boundary and excludes the next second');
+
 const apiExpiryEnv = financeEnv([
   { id: 'free-api', name: 'Free API', price: 0, billing_cycle: 'monthly', currency: 'CNY', expires_at: dateNow + 86400, enabled: 1 },
   { id: 'unpriced-api', name: 'Unpriced API', price: null, billing_cycle: null, currency: 'USD', expires_at: dateNow + 2 * 86400, enabled: 1 },

@@ -61,7 +61,7 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     const months = cycleMonths(cycle);
     const expiresAt = Number(row.expires_at || 0);
     const recordExpiry = (monthlyCny) => {
-      if (expiresAt > now && expiresAt < expiryCutoff) {
+      if (expiresAt > now && expiresAt <= expiryCutoff) {
         expiring30.push({
           id: row.id,
           name: row.name,
