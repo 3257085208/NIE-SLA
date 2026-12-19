@@ -515,6 +515,47 @@ export async function advanceRestoreJob(env, jobId) {
   return publicRestoreJob(row);
 }
 
+// Background liveness for durable restore jobs. Normal progress is driven by
+// admin status polling, but a closed tab, lost response or crashed client must
+// not leave an encrypted payload and shadow tables dormant forever. Scheduled
+// maintenance calls this with a small step/time budget; lease/CAS still
+// guarantees a live poller and the drain never execute the same step twice.
+export async function drainRestoreJobs(env, options = {}) {
+  if (!env?.DB) return { ok: true, skipped: true, skipped_reason: 'missing_db', advanced: 0 };
+  await ensureV6Schema(env);
+  const maxSteps = Math.min(10_000, Math.max(1, Number(options.maxSteps) || 12));
+  const maxMs = Math.min(300_000, Math.max(100, Number(options.maxMs) || 5000));
+  const startedAt = Date.now();
+  let advanced = 0;
+  let lastJob = null;
+  let lastError = null;
+  let skippedReason = null;
+  for (let step = 0; step < maxSteps; step += 1) {
+    if (Date.now() - startedAt >= maxMs) { skippedReason = 'time_budget'; break; }
+    const now = nowSec();
+    const next = await env.DB.prepare(`SELECT id FROM restore_jobs
+      WHERE status IN ('queued', 'running')
+        AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at < ?)
+      ORDER BY updated_at ASC LIMIT 1`).bind(now).first();
+    if (!next?.id) { skippedReason = 'no_runnable_job'; break; }
+    try {
+      lastJob = await advanceRestoreJob(env, String(next.id));
+      advanced += 1;
+      if (RESTORE_TERMINAL_STATUSES.has(lastJob?.status)) break;
+    } catch (error) {
+      lastError = String(error?.message || error);
+      break;
+    }
+  }
+  return {
+    ok: true,
+    advanced,
+    ...(lastJob ? { job: { id: lastJob.id, status: lastJob.status, phase: lastJob.phase } } : {}),
+    ...(skippedReason ? { skipped_reason: skippedReason } : {}),
+    ...(lastError ? { error: lastError } : {}),
+  };
+}
+
 async function releaseJobLease(env, jobId, leaseToken) {
   try {
     await env.DB.prepare(`UPDATE restore_jobs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = ?

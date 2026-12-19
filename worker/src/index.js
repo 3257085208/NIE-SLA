@@ -1,7 +1,7 @@
 import { enrichCfContext, probeTarget, saveCheck, runDueTargets, runFastStatusTargets, loadProbeTargetRows, commitR2StateSync } from './probe.js';
 import { createR2StateSyncSession, readR2State } from './storage.js';
 import { writeStatusSnapshot } from './status.js';
-import { archiveYesterdayOncePerLocalDay, cleanupDebugLogs, cleanupFinishedAgentTasks, cleanupOldCheckBuckets, cleanupVolatileHistory, ensureV6Schema, getExchangeRates, refreshCheckBucketDays, reconcileOpenIncidents, writeProbeBucketsToD1 } from './admin.js';
+import { archiveYesterdayOncePerLocalDay, cleanupDebugLogs, cleanupFinishedAgentTasks, cleanupOldCheckBuckets, cleanupVolatileHistory, drainRestoreJobs, ensureV6Schema, getExchangeRates, refreshCheckBucketDays, reconcileOpenIncidents, writeProbeBucketsToD1 } from './admin.js';
 import { appendBufferedProbeHistoryBatch } from './probe-history-buffer.js';
 import { cleanupRateLimitsD1 } from './ratelimit.js';
 import { cleanupAgentMetricsR2 } from './metrics.js';
@@ -268,6 +268,9 @@ export async function runScheduledTasks(env, cron, options = {}) {
   if (parseBoolean(env.ENABLE_DAILY_ARCHIVE ?? false, false)) {
     try { results.archive = await archiveYesterdayOncePerLocalDay(env); } catch (err) { results.archive_error = String(err?.message || err); }
   } else { results.archive = { ok: true, skipped: true, reason: 'disabled' }; }
+  // Advance at most a bounded number of steps for orphaned restore jobs so a
+  // closed admin tab cannot strand an encrypted payload and shadow tables.
+  try { results.restore_jobs = await measure('restore_jobs', () => drainRestoreJobs(env, { maxSteps: 12, maxMs: 5000 })); } catch (err) { results.restore_jobs_error = String(err?.message || err); }
   results.timings_ms = timings;
   try { await recordScheduledResult(env, cron, results); } catch (_) {}
   return results;

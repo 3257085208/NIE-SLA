@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { ensureV6Schema } from '../src/admin/schema.js';
 import { exportBackup, restoreBackup, advanceRestoreJob } from '../src/admin/backup.js';
@@ -338,6 +339,51 @@ async function main() {
     assert.equal(sqlite.prepare("SELECT name FROM targets WHERE id = 'victim'").get()?.name, 'Victim Agent');
     assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count, 0);
     assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0);
+  }
+
+  // -------------------------------------------------------------------------
+  // BACKUP-03 (P1): durable restore jobs only advanced when an admin client
+  // polled the status endpoint or cancelled. Closing the tab / losing the
+  // response left the job, its encrypted R2 payload and shadow tables dormant
+  // forever. The scheduled maintenance runner must drain orphaned jobs using
+  // the same lease/CAS loop with a bounded number of steps per run.
+  // -------------------------------------------------------------------------
+  {
+    const backupModule = await import('../src/admin/backup.js');
+    assert.equal(typeof backupModule.drainRestoreJobs, 'function', 'backup module must expose a background drain for orphaned restore jobs');
+    const indexSource = await readFile(new URL('../src/index.js', import.meta.url), 'utf8');
+    assert.match(indexSource, /results\.restore_jobs = await measure\('restore_jobs', \(\) => drainRestoreJobs\(env, \{ maxSteps: \d+, maxMs: \d+ \}\)\)/, 'scheduled maintenance must invoke the bounded restore-job drain');
+    const { backup } = await seedPortableBackup();
+    const { sqlite, env, archive } = await createEnv();
+    insertTarget(sqlite, 'live-keep', 'Live Keep', { type: 'tcp', no_public_ip: 1 });
+    const submitted = await submit(env, { backup, mode: 'merge', confirm: 'RESTORE' });
+    const first = await advanceRestoreJob(env, submitted.job_id);
+    assert.equal(first.status, 'running');
+    assert.equal(first.phase, 'staging');
+    assert.ok(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count > 0);
+    assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 1);
+
+    // A live owner's unexpired lease must never be stolen by the background drain.
+    sqlite.prepare('UPDATE restore_jobs SET lease_owner = ?, lease_expires_at = ? WHERE id = ?')
+      .run('a'.repeat(32), nowSec() + 30, submitted.job_id);
+    const skipped = await backupModule.drainRestoreJobs(env, { maxSteps: 5000, maxMs: 120000 });
+    assert.equal(skipped.advanced, 0, 'background drain must respect an unexpired lease');
+    assert.equal(skipped.skipped_reason, 'no_runnable_job');
+
+    // Simulate a crashed/lost polling client: the lease eventually expires and
+    // nobody is calling the status endpoint. Scheduled maintenance alone must
+    // carry the job to a terminal state and clean up its artifacts.
+    sqlite.prepare('UPDATE restore_jobs SET lease_owner = NULL, lease_expires_at = 1 WHERE id = ?').run(submitted.job_id);
+    const drained = await backupModule.drainRestoreJobs(env, { maxSteps: 5000, maxMs: 120000 });
+    assert.ok(drained.advanced > 0, 'background drain must advance an orphaned restore job');
+    const finalRow = sqlite.prepare('SELECT * FROM restore_jobs WHERE id = ?').get(submitted.job_id);
+    assert.equal(finalRow.status, 'succeeded');
+    assert.equal(finalRow.phase, 'done');
+    assert.equal(finalRow.payload_key, null);
+    assert.equal(sqlite.prepare("SELECT name FROM targets WHERE id = 'origin-tcp'").get()?.name, 'Origin TCP');
+    assert.equal(sqlite.prepare("SELECT name FROM targets WHERE id = 'live-keep'").get()?.name, 'Live Keep');
+    assert.equal(sqlite.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name LIKE 'restore_stage_%'").get().count, 0);
+    assert.equal([...archive.objects.keys()].filter(key => key.startsWith('restore-jobs/')).length, 0, 'drain must delete the encrypted payload at terminal state');
   }
 
   console.log('backup restore hardening tests passed');
