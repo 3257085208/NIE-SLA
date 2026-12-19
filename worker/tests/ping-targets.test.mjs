@@ -15,6 +15,11 @@ const env = {
 await ensureV6Schema(env);
 
 const now = Math.floor(Date.now() / 1000);
+// Pin the Worker clock to the same instant as the fixtures: otherwise a
+// second boundary crossed between constructing `now - 7 days` / `now + 300`
+// and evaluating the request makes the inclusive edge assertions flaky.
+const realDateNow = Date.now;
+Date.now = () => now * 1000;
 sqlite.prepare(`INSERT INTO targets (id, name, type, enabled, created_at, updated_at) VALUES ('ping-vps', 'Ping VPS', 'tcp', 1, ?, ?)`).run(now, now);
 
 function pingRequest(pings, agentId = 'ping-vps') {
@@ -167,6 +172,7 @@ function historyCount() {
   assert.equal(normalizePingExpectedStatus([200, 404]), '200,404');
 }
 
+Date.now = realDateNow;
 console.log('ping target window tests passed');
 
 function d1(database) {
