@@ -13,7 +13,10 @@ function d1(db) {
       let values = [];
       return {
         bind(...params) { values = params; return this; },
-        async run() { return db.prepare(sql).run(...values); },
+        async run() {
+          const result = db.prepare(sql).run(...values);
+          return { success: true, meta: { changes: Number(result.changes || 0) } };
+        },
         async all() { return { results: db.prepare(sql).all(...values) }; },
         async first() { return db.prepare(sql).get(...values) || null; },
       };
