@@ -318,7 +318,11 @@ async function runAlertChecksLocked(env, options, settings, channels, lease) {
   // Claim alert-state transitions atomically before sending. Even if this
   // run's lease expired mid-flight and a second run started, only the run
   // whose conditional claim changes the row may emit the notification.
-  if (!lease.lost && !(await touchAlertRunLease(env, lease))) lease.lost = true;
+  // Renewing the lease only fences the claim loop. An idle run has nothing to
+  // claim or send, so skipping the renewal avoids one unconditional app_meta
+  // row write per cron minute on quiet deployments while a run with work
+  // still proves ownership before touching alert_state.
+  if (!lease.lost && messages.length > 0 && !(await touchAlertRunLease(env, lease))) lease.lost = true;
   const claimedMessages = [];
   if (!lease.lost) {
     for (const item of messages) {

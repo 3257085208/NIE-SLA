@@ -149,6 +149,7 @@ run_check "alert offline heartbeat tests" node "$ROOT/worker/tests/alerts-offlin
 run_check "alert retry backoff scheduling tests" node "$ROOT/worker/tests/audit-alerts-backoff.test.mjs"
 run_check "alert template placeholder tests" node "$ROOT/worker/tests/audit-alerts-template.test.mjs"
 run_check "alert heartbeat availability tests" node "$ROOT/worker/tests/audit-alerts-heartbeat.test.mjs"
+run_check "alert idle lease write-cost tests" node "$ROOT/worker/tests/audit-alerts-write-cost.test.mjs"
 run_check "admin reset tool" node --check "$ROOT/worker/scripts/reset-admin.mjs"
 run_check "asset preparation provenance contract" node "$ROOT/worker/tests/prepare-assets-contract.test.mjs"
 run_check "external Latency agent tests" node "$ROOT/worker/tests/latency-agents.test.mjs"
