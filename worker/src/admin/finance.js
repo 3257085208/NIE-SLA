@@ -58,7 +58,7 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     const cycle = row.billing_cycle;
     const months = cycleMonths(cycle);
     if (!Number.isFinite(price) || price <= 0 || !months) continue;
-    const currency = String(row.currency || 'CNY').toUpperCase();
+    const currency = String(row.currency || 'USD').trim().toUpperCase();
     const rate = currency === 'CNY' ? 1 : Number(rates[currency]);
     if (!Number.isFinite(rate) || rate <= 0) continue;
     const pricePart = decimalFraction(price);

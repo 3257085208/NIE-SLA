@@ -34,6 +34,17 @@ const apiRate = financeSummary([
 assert.equal(apiRate.monthly_total_cny, 60);
 assert.equal(apiRate.yearly_total_cny, 720);
 
+// The targets schema, target editor and normalizeCurrency all default a
+// missing currency to USD. Legacy rows with NULL/empty currency must not be
+// silently reinterpreted as CNY.
+for (const legacyCurrency of [null, '']) {
+  const legacy = financeSummary([
+    { id: 'legacy-currency', name: 'Legacy', price: 12, billing_cycle: 'monthly', currency: legacyCurrency },
+  ], { CNY: 1, USD: 0.1 }, now);
+  assert.equal(legacy.counted, 1);
+  assert.equal(legacy.monthly_total_cny, 120);
+}
+
 // CNY 100 paid quarterly is CNY 33.333.../month. Rounding each subscription
 // to 33.33 before addition loses three cents across three subscriptions, and
 // multiplying the rounded monthly display back by 12 loses forty cents a year.
