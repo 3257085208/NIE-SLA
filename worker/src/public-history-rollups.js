@@ -1,5 +1,5 @@
 import { sanitizeAgentId, clamp } from './utils.js';
-import { readR2JsonStrict, writeR2Json } from './storage.js';
+import { readR2JsonStrict, updateR2JsonWithCas } from './storage.js';
 
 // Public history is served from bounded, pre-aggregated day objects. Raw hourly
 // objects remain an internal/administrative source and are only consulted for
@@ -180,6 +180,10 @@ async function readRollupHourObject(env, key, schema, agentId) {
   } catch (error) {
     throw new Error(`public rollup read failed (${key}): ${String(error?.message || error)}`);
   }
+  return validateRollupHourObject(value, key, schema, agentId);
+}
+
+function validateRollupHourObject(value, key, schema, agentId) {
   if (value == null) return null;
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || value.schema !== schema || String(value.agent_id || '') !== agentId
@@ -195,21 +199,29 @@ async function mergeRollupHour(env, kind, schema, agentId, hourStart, entry) {
   if (!Number.isFinite(hour) || hour < 0) throw new Error('public rollup hour is invalid');
   const day = dayString(hour);
   const key = rollupKey(env, kind, agentId, day);
-  const existing = await readRollupHourObject(env, key, schema, agentId);
-  const hours = { ...(existing?.hours || {}), [String(hour)]: entry };
-  // Drop impossible far-future hours from corrupted input and keep each day
-  // bounded to its 24 canonical slots.
-  for (const slot of Object.keys(hours)) {
-    if (!/^\d{10}$/.test(slot) || dayString(Number(slot)) !== day) delete hours[slot];
-  }
-  await writeR2Json(env, key, {
-    schema,
-    agent_id: agentId,
-    day,
-    resolution_sec: entry.resolution_sec,
-    updated_at: new Date().toISOString(),
-    hours,
-  }, { schema, agent_id: agentId, day });
+  // Different hours of one agent/day share this object, and hourly rollups are
+  // written by the telemetry DO, the direct R2 fallback and admin backfill
+  // concurrently. Re-read and retry on an ETag conflict so a stale snapshot
+  // can never erase an hour that another writer committed after our read.
+  await updateR2JsonWithCas(env, key, (current) => {
+    const existing = validateRollupHourObject(current, key, schema, agentId);
+    const hours = { ...(existing?.hours || {}), [String(hour)]: entry };
+    // Drop impossible far-future hours from corrupted input and keep each day
+    // bounded to its 24 canonical slots.
+    for (const slot of Object.keys(hours)) {
+      if (!/^\d{10}$/.test(slot) || dayString(Number(slot)) !== day) delete hours[slot];
+    }
+    return {
+      value: {
+        schema,
+        agent_id: agentId,
+        day,
+        resolution_sec: entry.resolution_sec,
+        updated_at: new Date().toISOString(),
+        hours,
+      },
+    };
+  }, { metadata: { schema, agent_id: agentId, day } });
   return { ok: true, key, day };
 }
 

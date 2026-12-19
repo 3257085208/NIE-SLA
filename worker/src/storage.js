@@ -26,7 +26,8 @@ export async function readR2JsonResult(env, key) {
   }
   try {
     const value = await decodeJsonBody(object);
-    return { ok: true, found: true, value: value || null, key };
+    const etag = object.etag == null ? (object.httpEtag == null ? null : String(object.httpEtag)) : String(object.etag);
+    return { ok: true, found: true, value: value || null, key, etag: etag || null };
   } catch (error) {
     return { ok: false, error: String(error?.message || error), key };
   }
@@ -60,16 +61,39 @@ function r2WriteReadbackEvery(env) {
   return Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
 }
 
-export async function writeR2Json(env, key, value, metadata = {}) {
+function r2BodyBytes(body) {
+  if (typeof body === 'string') return new TextEncoder().encode(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+  return new Uint8Array(0);
+}
+
+async function sha256HexBytes(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+// Conditional R2 writes are the only way a Worker can safely read-modify-write
+// a shared JSON object: two isolated invocations can both read the same object
+// and only one conditional PUT may win. Native R2 returns null when the
+// condition fails; the S3 facade mirrors that by returning null on 412.
+export async function writeR2Json(env, key, value, metadata = {}, options = {}) {
   if (!env.ARCHIVE) throw new Error('缺少 R2 的 ARCHIVE 绑定');
   const { body, bytes, encoding } = await encodeJsonBody(value);
+  const sha256 = await sha256HexBytes(r2BodyBytes(body));
+  const onlyIf = options && options.onlyIf ? options.onlyIf : null;
+  const putOptions = { httpMetadata: httpMetadataFor(encoding), customMetadata: metadata, sha256 };
+  if (onlyIf) putOptions.onlyIf = onlyIf;
   try {
-    const result = await env.ARCHIVE.put(key, body, { httpMetadata: httpMetadataFor(encoding), customMetadata: metadata });
+    const result = await env.ARCHIVE.put(key, body, putOptions);
+    if (result === null && onlyIf) return { ok: false, conflict: true, key };
     let putSize = Number(result?.size);
+    let serverConfirmed = result != null && Number.isFinite(putSize);
     if (!Number.isFinite(putSize) && typeof env.ARCHIVE.head === 'function') {
       const verify = await env.ARCHIVE.head(key);
       if (!verify) throw new Error(`R2 write did not persist (${key})`);
       putSize = Number(verify.size);
+      serverConfirmed = false;
     }
     if (Number.isFinite(putSize) && putSize !== bytes) {
       throw new Error(`R2 write size mismatch (${key} expected ${bytes}, got ${putSize})`);
@@ -79,10 +103,45 @@ export async function writeR2Json(env, key, value, metadata = {}) {
     const sampled = every > 0 && r2WriteReadbackCounter % every === 0;
     if (sampled) await verifyR2Json(env, key);
     console.log(`r2-put: key=${key} bodyBytes=${bytes} encoding=${encoding || 'none'} putSize=${Number.isFinite(putSize) ? putSize : 'none'} readback=${sampled ? 'ok' : 'skipped'}`);
+    return {
+      ok: true,
+      key,
+      bytes,
+      encoding: encoding || null,
+      etag: result?.etag == null ? (result?.httpEtag == null ? null : String(result.httpEtag)) : String(result.etag),
+      serverConfirmed,
+      size: Number.isFinite(putSize) ? putSize : null,
+    };
   } catch (error) {
     console.error(`r2-put-failed: key=${key} bodyBytes=${bytes}:`, String(error?.message || error));
     throw error;
   }
+}
+
+// Bounded optimistic read-modify-write for shared R2 JSON objects. `reduce`
+// receives the current value (or null) and returns `{ value }` to write or
+// `{ skip: true }` when the read already satisfies the operation. Objects
+// written before this helper still carry an ETag from R2/S3; minimal test
+// doubles without ETags keep the historical unconditional behaviour.
+export async function updateR2JsonWithCas(env, key, reduce, { metadata = {}, maxAttempts = 8 } = {}) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const current = await readR2JsonResult(env, key);
+    if (!current.ok) throw new Error(`R2 read failed (${current.key || key}): ${current.error}`);
+    const decision = await reduce(current.found ? current.value : null);
+    if (decision == null || decision.skip) {
+      return { ok: true, changed: false, value: current.found ? current.value : null, etag: current.etag || null };
+    }
+    const onlyIf = current.found
+      ? (current.etag ? { etagMatches: current.etag } : null)
+      : { etagDoesNotMatch: '*' };
+    const written = await writeR2Json(env, key, decision.value, metadata, { onlyIf });
+    if (written?.conflict) {
+      if (attempt + 1 < maxAttempts) await new Promise(resolve => setTimeout(resolve, 5 + attempt * 10));
+      continue;
+    }
+    return { ok: true, changed: true, value: decision.value, etag: written?.etag || null };
+  }
+  throw new Error(`R2 conditional update conflict (${key})`);
 }
 
 

@@ -13,8 +13,13 @@ function awsEncode(value) {
 
 function canonicalQuery(query = {}) {
   const pairs = Object.entries(query).map(([key, value]) => [awsEncode(key), awsEncode(value)]);
-  pairs.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+  pairs.sort((a, b) => codePointCompare(a[0], b[0]) || codePointCompare(a[1], b[1]));
   return pairs.map(([key, value]) => `${key}=${value}`).join('&');
+}
+
+// SigV4 canonical sorting is byte/code-point order, not locale collation.
+function codePointCompare(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function canonicalHeaderValue(value) {
@@ -80,6 +85,13 @@ function byteLength(value, encoder) {
   if (value instanceof ArrayBuffer) return value.byteLength;
   if (ArrayBuffer.isView(value)) return value.byteLength;
   return Number(value?.size) || 0;
+}
+
+function bodyBytes(value, encoder) {
+  if (typeof value === 'string') return encoder.encode(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return new Uint8Array(0);
 }
 
 async function responseError(operation, response) {
@@ -157,7 +169,7 @@ export function createS3ArchiveFacade(env) {
     }
     const canonicalHeaderEntries = Object.entries(requestHeaders)
       .map(([name, value]) => [name.toLowerCase(), canonicalHeaderValue(value)])
-      .sort((a, b) => a[0].localeCompare(b[0]));
+      .sort((a, b) => codePointCompare(a[0], b[0]));
     const canonicalHeaders = `${canonicalHeaderEntries.map(([name, value]) => `${name}:${value}`).join('\n')}\n`;
     const signedHeaders = canonicalHeaderEntries.map(([name]) => name).join(';');
     const canonicalRequest = [method, canonicalUri, sortedQuery, canonicalHeaders, signedHeaders, payloadHash].join('\n');
@@ -193,10 +205,19 @@ export function createS3ArchiveFacade(env) {
   return {
     async put(key, body, opts = {}) {
       const contentType = opts?.httpMetadata?.contentType || 'application/octet-stream';
-      const res = await request('PUT', key, { body, contentType, customMetadata: opts?.customMetadata });
+      const bytes = bodyBytes(body, encoder);
+      const extraHeaders = { 'content-md5': base64For(md5(bytes)) };
+      const onlyIf = opts?.onlyIf;
+      if (onlyIf && typeof onlyIf === 'object') {
+        if (onlyIf.etagMatches != null) extraHeaders['if-match'] = String(onlyIf.etagMatches);
+        if (onlyIf.etagDoesNotMatch != null) extraHeaders['if-none-match'] = String(onlyIf.etagDoesNotMatch);
+      }
+      const res = await request('PUT', key, { body, contentType, customMetadata: opts?.customMetadata, extraHeaders });
+      if (onlyIf && (res.status === 412 || res.status === 409)) return null;
       if (!res.ok) throw await responseError('put', res);
       const size = byteLength(body, encoder);
-      return { size };
+      const etag = res.headers?.get?.('etag') || null;
+      return { size, etag, serverConfirmed: true };
     },
     async get(key) {
       const res = await request('GET', key);
@@ -204,10 +225,13 @@ export function createS3ArchiveFacade(env) {
       if (!res.ok) throw await responseError('get', res);
       const buffer = await res.arrayBuffer();
       const bytes = new Uint8Array(buffer);
+      const etag = res.headers?.get?.('etag') || null;
       return {
         arrayBuffer: async () => buffer,
         json: async () => parseJsonBytes(bytes),
         size: bytes.byteLength,
+        etag,
+        httpEtag: etag,
       };
     },
     async head(key) {
@@ -215,7 +239,8 @@ export function createS3ArchiveFacade(env) {
       if (res.status === 404) return null;
       if (!res.ok) throw await responseError('head', res);
       const len = Number(res.headers.get('content-length') || 0);
-      return { size: len };
+      const etag = res.headers.get('etag') || null;
+      return { size: len, etag, httpEtag: etag };
     },
     async delete(keys) {
       const list = (Array.isArray(keys) ? keys : [keys]).map(key => String(key || '')).filter(Boolean);
