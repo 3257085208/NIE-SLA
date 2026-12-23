@@ -1665,10 +1665,12 @@ async function selectService(id, name, el) {
     } else {
       const isTemperature = b.dataset.metric === 'temp';
       const isGpu = b.dataset.metric === 'gpu';
+      const isSteal = b.dataset.metric === 'steal';
       const info = target?.agent_metrics?.vps_info || {};
       b.style.display = isHttp
         || (isTemperature && !hasTemperatureData(info))
         || (isGpu && !hasGpuData(info))
+        || (isSteal && !hasStealData(target?.agent_metrics, []))
         ? 'none'
         : '';
     }
@@ -1966,7 +1968,11 @@ function normalizeAgentMetricsPayload(data) {
   const temperatureSensors = Array.isArray(data.series.temperature_sensors) ? data.series.temperature_sensors : [];
   const history = dt.map((delta, index) => {
     const point = { ts: Number(t0 || 0) + Number(delta || 0) };
-    for (const field of fields) point[field] = Number(values?.[field]?.[index] || 0);
+    for (const field of fields) {
+      const raw = values?.[field]?.[index];
+      if (field === 'cpu_steal' && (raw === null || raw === undefined)) continue;
+      point[field] = Number(raw || 0);
+    }
     const sensors = temperatureSensors.flatMap((sensor) => {
       const id = String(sensor?.id || '').trim();
       const label = String(sensor?.label || '').trim();
@@ -2001,6 +2007,8 @@ function renderVPSInfo() {
   if (tempTab) tempTab.style.display = hasTemperatureData(info) ? '' : 'none';
   const gpuTab = document.querySelector('.metric-tab[data-metric="gpu"]');
   if (gpuTab) gpuTab.style.display = hasGpuData(info) ? '' : 'none';
+  const stealTab = document.querySelector('.metric-tab[data-metric="steal"]');
+  if (stealTab) stealTab.style.display = hasStealData(latest, m?.history) ? '' : 'none';
   const selectedTarget = (state.data?.targets || []).find(t => t.id === state.selectedId) || null;
   const uptimeSec = Number(m?.latest?.uptime_sec ?? selectedTarget?.machine_uptime_sec ?? 0);
   const net = latest.net || {};
@@ -2058,6 +2066,7 @@ function renderVPSInfo() {
   if (latest.process_count) networkItems.push(vpsItem('进程数', latest.process_count));
   networkItems.push(vpsItem('TCP / UDP', `${Number(net.tcp_conns || 0)} / ${Number(net.udp_conns || 0)}`));
   if (load.load1 != null) networkItems.push(vpsItem('负载', [load.load1, load.load5, load.load15].filter(v => v != null).map(v => Number(v).toFixed(2)).join(' / ')));
+  if (latest.cpu_steal_percent != null && Number.isFinite(Number(latest.cpu_steal_percent))) networkItems.push(vpsItem('Steal Time', `${Number(latest.cpu_steal_percent).toFixed(2)}%`));
   if (uptimeSec > 0) networkItems.push(vpsItem('运行时长', formatMachineUptime(uptimeSec)));
   if (latest.agent_version) networkItems.push(vpsItem('Agent', latest.agent_version));
   if (latest.updated_at) networkItems.push(vpsItem('更新', new Date(latest.updated_at).toLocaleString('zh-CN', { hour12: false })));
@@ -2719,7 +2728,7 @@ function initChart() {
                 if (v >= 1024) return `${context.dataset.label}: ${(v/1024).toFixed(1)} KB/s`;
                 return `${context.dataset.label}: ${v.toFixed(0)} B/s`;
               }
-              const u = m === 'cpu' || m === 'mem' || m === 'disk' ? '%' : (m === 'latency' || isProxyMetric(m)) ? ' ms' : '';
+              const u = m === 'cpu' || m === 'steal' || m === 'mem' || m === 'disk' ? '%' : (m === 'latency' || isProxyMetric(m)) ? ' ms' : '';
               return `${context.dataset.label}: ${v}${u}`;
             },
 
@@ -2926,14 +2935,22 @@ function clearMetricChart() {
   updateChartZoomButton();
 }
 
+function hasStealData(latest, history) {
+  if (latest?.cpu_steal_percent != null && Number.isFinite(Number(latest.cpu_steal_percent))) return true;
+  if (Array.isArray(history)) {
+    return history.some(point => point?.cpu_steal != null && Number.isFinite(Number(point.cpu_steal)));
+  }
+  return false;
+}
+
 function updateMetricsChart() {
 
   const m = state.targetMetrics;
   const metric = state.selectedMetric;
   const range = state.selectedMetricRange;
-  const labels = { cpu: 'CPU 使用率', mem: '内存使用率', disk: '磁盘使用率', load: '平均负载', proc: '进程数', net: '网络速度', conns: '连接数', diskio: '磁盘 I/O', temp: '温度', gpu: 'GPU' };
-  const units = { cpu: '%', mem: '%', disk: '%', load: '', proc: '', net: '', conns: '', diskio: '', temp: '°C', gpu: '%' };
-  const fields = { cpu: 'cpu', mem: 'mem', disk: 'disk', proc: 'process_count', net_rx: 'net_rx', net_tx: 'net_tx', tcp_conns: 'tcp_conns', udp_conns: 'udp_conns', disk_read: 'disk_read', disk_write: 'disk_write', temp: 'cpu_temp', gpu: 'gpu_util', cpu_temp: 'cpu_temp', gpu_temp: 'gpu_temp', gpu_util: 'gpu_util' };
+  const labels = { cpu: 'CPU 使用率', steal: 'CPU Steal', mem: '内存使用率', disk: '磁盘使用率', load: '平均负载', proc: '进程数', net: '网络速度', conns: '连接数', diskio: '磁盘 I/O', temp: '温度', gpu: 'GPU' };
+  const units = { cpu: '%', steal: '%', mem: '%', disk: '%', load: '', proc: '', net: '', conns: '', diskio: '', temp: '°C', gpu: '%' };
+  const fields = { cpu: 'cpu', steal: 'cpu_steal', mem: 'mem', disk: 'disk', proc: 'process_count', net_rx: 'net_rx', net_tx: 'net_tx', tcp_conns: 'tcp_conns', udp_conns: 'udp_conns', disk_read: 'disk_read', disk_write: 'disk_write', temp: 'cpu_temp', gpu: 'gpu_util', cpu_temp: 'cpu_temp', gpu_temp: 'gpu_temp', gpu_util: 'gpu_util' };
 
   const metricLabel = labels[metric] || metric;
   els.chartTitle.textContent = metricLabel;
@@ -2974,7 +2991,7 @@ function updateMetricsChart() {
     const latestTs = Math.floor(new Date(m.latest.updated_at || 0).getTime() / 1000) || Math.floor(Date.now() / 1000);
     const latestInfo = m.latest.vps_info || {};
     m.history = [{
-      ts: latestTs, cpu: m.latest.cpu_percent, mem: m.latest.memory?.percent || 0,
+      ts: latestTs, cpu: m.latest.cpu_percent, cpu_steal: m.latest.cpu_steal_percent, mem: m.latest.memory?.percent || 0,
       disk: m.latest.disk?.percent || 0, load1: m.latest.load?.load1 || 0,
       load5: m.latest.load?.load5 || 0, load15: m.latest.load?.load15 || 0,
       process_count: m.latest.process_count || 0,
@@ -3161,17 +3178,24 @@ function updateMetricsChart() {
   } else {
     const field = fields[metric];
     const unit = units[metric];
-    const points = history.map(p => ({ x: Number(p.ts), y: Number(p[field]) || 0 }));
+    const rawPoints = metric === 'steal'
+      ? history
+          .filter(p => p?.[field] != null && Number.isFinite(Number(p[field])))
+          .map(p => ({ x: Number(p.ts), y: Number(p[field]) }))
+      : history.map(p => ({ x: Number(p.ts), y: Number(p[field]) || 0 }));
+    const points = rawPoints;
     const vals = points.map(point => point.y);
-    const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
-    const { min, max } = minMax(vals);
-    const currentVal = metric === 'cpu' ? latest.cpu_percent : metric === 'mem' ? latest.memory?.percent : metric === 'disk' ? latest.disk?.percent : metric === 'load' ? latest.load?.load1 : metric === 'conns' ? (latest.net?.tcp_conns || 0) + (latest.net?.udp_conns || 0) : 0;
+    const avg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+    const { min, max } = vals.length ? minMax(vals) : { min: 0, max: 0 };
+    const currentVal = metric === 'cpu' ? latest.cpu_percent : metric === 'steal' ? latest.cpu_steal_percent : metric === 'mem' ? latest.memory?.percent : metric === 'disk' ? latest.disk?.percent : metric === 'load' ? latest.load?.load1 : metric === 'conns' ? (latest.net?.tcp_conns || 0) + (latest.net?.udp_conns || 0) : 0;
 
     // Batch statistics only cover the latest upload; summarize the plotted window.
-    els.chartMeta.textContent = `平均 ${avg.toFixed(1)}${unit} · 最小 ${min.toFixed(1)}${unit} · 最大 ${max.toFixed(1)}${unit} · ${history.length} 个采样点`;
+    els.chartMeta.textContent = vals.length
+      ? `平均 ${avg.toFixed(1)}${unit} · 最小 ${min.toFixed(1)}${unit} · 最大 ${max.toFixed(1)}${unit} · ${vals.length} 个采样点`
+      : '当前窗口暂无 Steal Time 采样点';
     els.chartAvg.textContent = `当前：${currentVal != null ? Number(currentVal).toFixed(1) + unit : '-'}`;
 
-    const color = metric === 'load' ? '#2ea3ff' : '#159754';
+    const color = metric === 'load' ? '#2ea3ff' : metric === 'steal' ? '#e67e22' : '#159754';
 
     if (!state.chart) return;
     const fill = history.length > 300 ? false : 'origin';
@@ -3196,7 +3220,7 @@ function updateMetricsChart() {
   }
   state.chart.options.scales.y.beginAtZero = metric !== 'load';
   state.chart.options.scales.y.grace = metric === 'load' ? '30%' : '18%';
-  if (metric === 'cpu' || metric === 'mem' || metric === 'disk') {
+  if (metric === 'cpu' || metric === 'steal' || metric === 'mem' || metric === 'disk') {
     state.chart.options.scales.y.max = 100;
     state.chart.options.scales.y.grace = 0;
   } else {
