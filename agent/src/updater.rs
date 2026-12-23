@@ -437,10 +437,14 @@ pub(super) fn clear_pending_update_marker() {
 #[cfg(target_os = "linux")]
 fn non_root_with_privileged_manager() -> bool {
     let privileged = matches!(
-        crate::env_compat("NIE_SLA_PRIVILEGED_UPDATER", "NSTATUS_PRIVILEGED_UPDATER", "")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
+        crate::env_compat(
+            "NIE_SLA_PRIVILEGED_UPDATER",
+            "NSTATUS_PRIVILEGED_UPDATER",
+            ""
+        )
+        .trim()
+        .to_ascii_lowercase()
+        .as_str(),
         "1" | "true" | "yes"
     );
     privileged && !crate::manager::is_root()
