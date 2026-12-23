@@ -314,7 +314,10 @@ export async function runDueTargets(env, options = {}) {
       previousById,
       targets: allTargets
         .map(target => ({ target, lastCheckedAt: lastPersistedCheckAt(target, d1Latest.get(String(target.id)), state.targets?.[String(target.id)]?.history_checked_at) }))
-        .filter(item => item.lastCheckedAt <= now - historyDueIntervalSec(item.target, env, previousById.get(item.target.id)))
+        .filter((item) => {
+          const intervalSec = historyDueIntervalSec(item.target, env, previousById.get(item.target.id));
+          return isHistoryProbeDue(item.lastCheckedAt, now, intervalSec);
+        })
         .sort((a, b) => a.lastCheckedAt - b.lastCheckedAt).slice(0, maxTargets).map(item => item.target),
     };
   };
@@ -366,6 +369,22 @@ export function historyDueIntervalSec(target, env = {}, previous = null) {
   return Math.max(base, healthy, region);
 }
 
+// Align >=5m cadence checks to the 5-minute bucket boundary so a probe that
+// completed at :42 in the previous bucket is still eligible when the next
+// cron fires at :39 five minutes later instead of slipping into the next bucket.
+export function isHistoryProbeDue(lastCheckedAt, now, intervalSec) {
+  const last = Number(lastCheckedAt || 0);
+  const current = Number(now || 0);
+  const interval = Number(intervalSec || 0);
+  if (!Number.isFinite(last) || last <= 0) return true;
+  if (interval >= BUCKET_SEC) {
+    const lastBucket = Math.floor(last / BUCKET_SEC) * BUCKET_SEC;
+    const dueBucket = Math.floor(current / BUCKET_SEC) * BUCKET_SEC;
+    return lastBucket <= dueBucket - interval;
+  }
+  return last <= current - interval;
+}
+
 export function fastStatusDueInterval(target, previous, now, baseIntervalSec, env = {}) {
   const base = clamp(Number(baseIntervalSec || 300), 60, 3600);
   let dueSec = base;
@@ -414,26 +433,27 @@ export async function runFastStatusTargets(env, options = {}) {
   try {
     const concurrency = clamp(Number(env.CONCURRENCY || 40), 1, 40);
     const checkedAt = nowSec();
-    const results = [];
-    for (const group of groupTargetsByRegion(targets)) {
+    const groupResults = await Promise.all(groupTargetsByRegion(targets).map(async (group) => {
       if (regionBatchEnabled(env) && group.region !== 'auto' && env.REGION_PROXY && ALLOWED_REGIONS.has(group.region)) {
         try {
           const alignedResults = alignRegionBatchResults(group.targets, await probeCurrentStatusTargetsViaRegionBatch(env, group.targets));
-          for (let index = 0; index < alignedResults.length; index += 1) {
+          return alignedResults.map((aligned, index) => {
             const target = group.targets[index];
-            results.push(buildFastStatusResult(target, previousById.get(target.id) || null, alignedResults[index], checkedAt));
-          }
-          continue;
+            return buildFastStatusResult(target, previousById.get(target.id) || null, aligned, checkedAt);
+          });
         } catch (error) {
           console.error('region batch fast-status failed, falling back per target:', String(error?.message || error));
         }
       }
+      const fallbackItems = [];
       for (let i = 0; i < group.targets.length; i += concurrency) {
         const chunk = group.targets.slice(i, i + concurrency);
         const settled = await Promise.allSettled(chunk.map((target) => runFastStatusTarget(env, target, previousById.get(target.id) || null)));
-        for (const item of settled) results.push(item.status === 'fulfilled' ? item.value : { ok: false, error: String(item.reason?.message || item.reason) });
+        for (const item of settled) fallbackItems.push(item.status === 'fulfilled' ? item.value : { ok: false, error: String(item.reason?.message || item.reason) });
       }
-    }
+      return fallbackItems;
+    }));
+    const results = groupResults.flat();
     const stateUpdates = results.map((item) => item.state_update).filter(Boolean);
     const response = {
       ok: true,
@@ -530,24 +550,25 @@ export async function runTargetBatch(env, targets, previousById = null, options 
     const state = await readR2State(env);
     previousById = buildPreviousStateMap(targets, state, await readLatestStatusMap(env, targets.map(target => target.id)));
   }
-  const out = [];
   const checkedAt = nowSec();
-  for (const group of groupTargetsByRegion(targets)) {
+  const groupResults = await Promise.all(groupTargetsByRegion(targets).map(async (group) => {
     if (regionBatchEnabled(env) && group.region !== 'auto' && env.REGION_PROXY && ALLOWED_REGIONS.has(group.region)) {
       try {
         const rawResults = await probeAndSaveTargetsViaRegionBatch(env, group.targets, previousById, checkedAt);
-        out.push(...alignRegionBatchResults(group.targets, rawResults));
-        continue;
+        return alignRegionBatchResults(group.targets, rawResults);
       } catch (error) {
         console.error('region batch probe failed, falling back per target:', String(error?.message || error));
       }
     }
+    const fallbackItems = [];
     for (let i = 0; i < group.targets.length; i += concurrency) {
       const chunk = group.targets.slice(i, i + concurrency);
       const settled = await Promise.allSettled(chunk.map(target => runSingleTarget(env, target, previousById.get(target.id) || null, options)));
-      for (const item of settled) out.push(item.status === 'fulfilled' ? item.value : { ok: false, error: String(item.reason?.message || item.reason) });
+      for (const item of settled) fallbackItems.push(item.status === 'fulfilled' ? item.value : { ok: false, error: String(item.reason?.message || item.reason) });
     }
-  }
+    return fallbackItems;
+  }));
+  const out = groupResults.flat();
   const stateUpdates = out.map(item => item.state_update).filter(Boolean);
   if (stateSync) {
     stateSync.add(stateUpdates);
