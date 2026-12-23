@@ -162,13 +162,16 @@ export function isPrivateHost(host) {
   // IPv4 literal check below, so strip them before any classification.
   while (hostname.endsWith('.')) hostname = hostname.slice(0, -1);
   if (!hostname) return true;
-  if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local') || hostname === '0.0.0.0') return true;
+  if (hostname === 'localhost' || hostname === 'metadata' || hostname.endsWith('.localhost') || hostname.endsWith('.local') || hostname.endsWith('.internal') || hostname.endsWith('.lan') || hostname === '0.0.0.0') return true;
 
   const v4mapped = hostname.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
   if (v4mapped) return isPrivateHost(v4mapped[1]);
 
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(hostname)) {
-    const parts = hostname.split('.').map((p) => Number(p));
+    const rawParts = hostname.split('.');
+    // Reject leading-zero octets (e.g. "012.0.0.1" is octal 10.0.0.1).
+    if (rawParts.some((p) => p.length > 1 && p.startsWith('0'))) return true;
+    const parts = rawParts.map((p) => Number(p));
     if (parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
     const [a, b] = parts;
     if (a === 10 || a === 127 || a === 0) return true;
@@ -190,10 +193,10 @@ export function isPrivateHost(host) {
     const groups = expandIpv6(hostname);
     if (!groups) return true;
     if (groups.every((part, index) => part === 0 || (index === 7 && part === 1))) return true;
-    if ((groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80) return true;
+    if ((groups[0] & 0xfe00) === 0xfc00 || (groups[0] & 0xffc0) === 0xfe80 || (groups[0] & 0xffc0) === 0xfec0) return true;
     if ((groups[0] & 0xff00) === 0xff00) return true;
     if (groups[0] === 0x0100 && groups.slice(1, 4).every(part => part === 0)) return true;
-    if (groups[0] === 0x2001 && groups[1] === 0x0db8) return true;
+    if (groups[0] === 0x2001 && (groups[1] === 0x0000 || groups[1] === 0x0db8)) return true;
     if (groups[0] === 0x2002) return true;
     if (groups[0] === 0x0064 && groups[1] === 0xff9b
       && (groups[2] === 1 || groups.slice(2, 6).every(part => part === 0))) return true;
@@ -403,7 +406,8 @@ export function normalizeTarget(input, allowPartial = false) {
 
   let targetHost = null, targetPort = null, url = null, method = null, expectedStatus = '';
   if (type === 'tcp') {
-    targetHost = String(input?.target_host || input?.host || '').trim();
+    const rawHost = String(input?.target_host || input?.host || '').trim();
+    targetHost = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1).trim() : rawHost;
     targetPort = Number(input?.target_port || input?.port || 0);
     if (!noPublicIp && !targetHost) throw new Error('TCP 目标必须填写主机，或选择“无公网 IP”');
     if (!noPublicIp && (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535)) throw new Error('目标端口必须在 1 到 65535 之间');
@@ -466,10 +470,11 @@ export function publicCachePrivacyVersion(env) {
   ].join('-');
 }
 
-export function statusCacheKey(url, env) {
+export function statusCacheKey(url, env, generation = null) {
   const cacheUrl = new URL(url.origin + url.pathname);
   cacheUrl.searchParams.set('days', String(clamp(Number(url.searchParams.get('days') || 30), 1, 90)));
   cacheUrl.searchParams.set('privacy', publicCachePrivacyVersion(env));
+  if (generation != null && String(generation).trim() !== '') cacheUrl.searchParams.set('gen', String(generation).trim());
   if (url.searchParams.get('lite') === '1') cacheUrl.searchParams.set('lite', '1');
   if (url.searchParams.get('fresh') === '1' || url.searchParams.get('cache') === '0') cacheUrl.searchParams.set('fresh', '1');
   return new Request(cacheUrl.toString(), { method: 'GET' });
@@ -540,7 +545,7 @@ export function publicError(error, statusCode = null) {
   if (!error) return null;
   const msg = String(error);
   if (statusCode) return `Unexpected HTTP ${Number(statusCode)}`;
-  if (/proxy request failed|cannot connect to the specified address/i.test(msg)) return '无法连接目标（端口未开放或防火墙拦截）';
+  if (/proxy request failed|cannot connect to the specified address/i.test(msg)) return '无法连接目标（端口未开放、防火墙拦截，或裸 IPv6 需改用灰云 AAAA 域名）';
   if (/timeout|timed out|abort/i.test(msg)) return '连接超时';
   if (/dns|resolve|nxdomain|name not found/i.test(msg)) return 'DNS error';
   if (/refused|reset|unreachable|network|connect|socket|econn/i.test(msg)) return '连接失败';

@@ -21,7 +21,8 @@ export async function getStatusCached(request, env, url, ctx = null) {
   const cacheUrl = new URL(url.origin + url.pathname);
   if (url.searchParams.has('days')) cacheUrl.searchParams.set('days', url.searchParams.get('days'));
   if (url.searchParams.get('lite') === '1') cacheUrl.searchParams.set('lite', '1');
-  const cacheKey = statusCacheKey(cacheUrl, env);
+  const generation = await readStatusSnapshotGeneration(env).catch(() => null);
+  const cacheKey = statusCacheKey(cacheUrl, env, generation);
   const cache = caches.default;
   const cached = await cache.match(cacheKey);
   if (cached) return withCacheState(cached, ttl, 'hit');
@@ -125,6 +126,7 @@ async function buildStatusPayload(env, url = null, options = {}) {
   for (const row of latestResult.results || []) latestMap[row.target_id] = row;
   const r2SummaryKeys = new Set(r2SummaryRows.map(row => `${row.target_id}|${row.day}`));
   const fallbackTargetIds = (targets.results || []).filter((target) => {
+    if (Number(target.no_public_ip || 0) === 1) return false;
     const id = String(target.id);
     const r2Target = r2State.targets?.[id];
     const newestAt = Math.max(Number(latestMap[id]?.checked_at || 0), Number(r2Target?.checked_at || 0));

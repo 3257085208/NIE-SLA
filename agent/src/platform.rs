@@ -764,7 +764,8 @@ fn temperature_sensors() -> Vec<TemperatureSensor> {
         }
     }
     sensors.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.label.cmp(&b.label)));
-    sensors.dedup_by(|a, b| a.id == b.id);
+    let mut seen_ids = std::collections::HashSet::new();
+    sensors.retain(|sensor| seen_ids.insert(sensor.id.clone()));
     sensors.truncate(16);
     sensors
 }

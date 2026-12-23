@@ -1244,7 +1244,11 @@ function targetStatus(status, target) {
 
 function targetHostText(target) {
   if (target.type === "http") return target.url || "";
-  return [target.target_host, target.target_port].filter(Boolean).join(":");
+  const rawHost = String(target.target_host || "").trim();
+  const host = rawHost && rawHost.includes(":") && !rawHost.startsWith("[") && target.target_port
+    ? `[${rawHost}]`
+    : rawHost;
+  return [host, target.target_port].filter(Boolean).join(":");
 }
 
 function isAgentOnline(status) {

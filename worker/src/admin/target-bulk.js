@@ -6,7 +6,7 @@ const BULK_TARGET_FIELDS = new Set([
   'alert_enabled', 'alert_expiry_days', 'alert_traffic_remaining_percent',
   'alert_traffic_remaining_gb',
 ]);
-const BILLING_CYCLES = new Set(['', 'hourly', 'monthly', 'yearly', 'lifetime', 'onetime']);
+const BILLING_CYCLES = new Set(['', 'hourly', 'monthly', 'quarterly', 'semiannually', 'yearly', 'annually', 'biennially', 'triennially', '5year', 'lifetime', 'onetime']);
 const TRAFFIC_MODES = new Set(['total', 'tx', 'rx', 'max']);
 
 export function normalizeLineType(value) {
@@ -65,16 +65,27 @@ export function normalizeBulkTargetUpdate(body) {
 }
 
 export async function applyBulkTargetColumns(env, ids, changes, now) {
-  const placeholders = ids.map(() => '?').join(',');
-  const rows = await env.DB.prepare(`SELECT * FROM targets WHERE id IN (${placeholders})`).bind(...ids).all();
-  const byId = new Map((rows.results || []).map(row => [String(row.id), row]));
+  const D1_MAX_BINDS = 90;
+  const byId = new Map();
+  for (let offset = 0; offset < ids.length; offset += D1_MAX_BINDS) {
+    const chunk = ids.slice(offset, offset + D1_MAX_BINDS);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = await env.DB.prepare(`SELECT * FROM targets WHERE id IN (${placeholders})`).bind(...chunk).all();
+    for (const row of rows.results || []) byId.set(String(row.id), row);
+  }
   const missing = ids.filter(id => !byId.has(id));
   if (missing.length) return { ...bulkError(`有 ${missing.length} 个目标不存在，请刷新后重试`), byId };
   if (ids.some(id => byId.get(id)?.type !== 'tcp')) return { ...bulkError('批量设置仅支持 VPS 目标'), byId };
 
   const columns = Object.keys(changes);
-  const updates = [env.DB.prepare(`UPDATE targets SET ${columns.map(column => `${column} = ?`).join(', ')}, updated_at = ? WHERE id IN (${placeholders})`)
-    .bind(...columns.map(column => changes[column]), now, ...ids)];
+  const targetChunkSize = Math.max(1, D1_MAX_BINDS - columns.length - 1);
+  const updates = [];
+  for (let offset = 0; offset < ids.length; offset += targetChunkSize) {
+    const chunk = ids.slice(offset, offset + targetChunkSize);
+    const placeholders = chunk.map(() => '?').join(',');
+    updates.push(env.DB.prepare(`UPDATE targets SET ${columns.map(column => `${column} = ?`).join(', ')}, updated_at = ? WHERE id IN (${placeholders})`)
+      .bind(...columns.map(column => changes[column]), now, ...chunk));
+  }
   const nodeColumnMap = {
     provider: 'provider', line_type: 'machine_type', expires_at: 'expires_at', price: 'price',
     currency: 'currency', billing_cycle: 'billing_cycle', traffic_enabled: 'traffic_enabled',
@@ -86,8 +97,13 @@ export async function applyBulkTargetColumns(env, ids, changes, now) {
   const nodeColumns = columns.filter(column => nodeColumnMap[column]);
   if (nodeColumns.length) {
     const emptyStringColumns = new Set(['provider', 'line_type', 'billing_cycle']);
-    updates.push(env.DB.prepare(`UPDATE nodes SET ${nodeColumns.map(column => `${nodeColumnMap[column]} = ?`).join(', ')}, updated_at = ? WHERE id IN (${placeholders})`)
-      .bind(...nodeColumns.map(column => changes[column] ?? (emptyStringColumns.has(column) ? '' : null)), now, ...ids));
+    const nodeChunkSize = Math.max(1, D1_MAX_BINDS - nodeColumns.length - 1);
+    for (let offset = 0; offset < ids.length; offset += nodeChunkSize) {
+      const chunk = ids.slice(offset, offset + nodeChunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      updates.push(env.DB.prepare(`UPDATE nodes SET ${nodeColumns.map(column => `${nodeColumnMap[column]} = ?`).join(', ')}, updated_at = ? WHERE id IN (${placeholders})`)
+        .bind(...nodeColumns.map(column => changes[column] ?? (emptyStringColumns.has(column) ? '' : null)), now, ...chunk));
+    }
   }
   await env.DB.batch(updates);
   return { ok: true, count: ids.length, byId };

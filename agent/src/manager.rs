@@ -289,6 +289,8 @@ pub(crate) fn run_update_watchdog(expected_version: &str) -> Result<()> {
         {
             let _ = fs::remove_file(UPDATE_CONFIRMATION);
             let _ = fs::remove_file(UPDATE_BACKUP);
+            #[cfg(target_os = "linux")]
+            crate::updater::clear_pending_update_marker();
             return Ok(());
         }
     }
@@ -540,7 +542,7 @@ fn ensure_manager_state_dir() -> Result<()> {
     Ok(())
 }
 
-fn is_root() -> bool {
+pub(super) fn is_root() -> bool {
     fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {

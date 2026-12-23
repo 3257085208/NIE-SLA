@@ -179,7 +179,9 @@ def probe(target):
     deadline = started + configured_timeout
     checked_at = int(time.time())
     try:
-        host = str(target["target_host"])
+        host = str(target["target_host"]).strip()
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
         port = int(target["target_port"])
         resolved = queue.Queue()
         threading.Thread(target=resolve_target, args=(host, port, resolved), daemon=True).start()

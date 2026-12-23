@@ -94,6 +94,40 @@ export async function consumeTurnstileToken(env, token) {
   }
 }
 
+const REJECTED_CACHE_MAX = 2000;
+const rejectedTokenCache = new Map();
+
+function rememberRejectedToken(key, expiresAt) {
+  if (rejectedTokenCache.size >= REJECTED_CACHE_MAX) {
+    const oldestKey = rejectedTokenCache.keys().next().value;
+    if (oldestKey !== undefined) rejectedTokenCache.delete(oldestKey);
+  }
+  rejectedTokenCache.set(key, expiresAt);
+}
+
+function isRejectedTokenCached(key, now) {
+  const expiresAt = rejectedTokenCache.get(key);
+  if (expiresAt == null) return false;
+  if (expiresAt <= now) {
+    rejectedTokenCache.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export async function isTurnstileTokenUsed(env, token) {
+  const normalized = String(token || '').trim();
+  if (!env?.DB || !normalized || normalized.length > MAX_TOKEN_LENGTH) return false;
+  const key = `${USED_TOKEN_PREFIX}${await sha256Hex(normalized)}`;
+  if (isRejectedTokenCached(key, nowSec())) return true;
+  try {
+    const existing = await env.DB.prepare('SELECT value FROM app_meta WHERE key = ?').bind(key).first();
+    return existing?.value != null;
+  } catch (_) {
+    return false;
+  }
+}
+
 export async function verifyTurnstileToken(env, token, options = {}) {
   const normalized = String(token || '').trim();
   if (!normalized) return { ok: false, reason: 'missing' };
@@ -103,24 +137,36 @@ export async function verifyTurnstileToken(env, token, options = {}) {
     try { secret = String(await getTurnstileSecret(env) || '').trim(); } catch (_) { secret = ''; }
   }
   if (!secret) return { ok: false, reason: 'not_configured' };
-  if (!await consumeTurnstileToken(env, normalized)) return { ok: false, reason: 'replayed' };
+  const tokenKey = `${USED_TOKEN_PREFIX}${await sha256Hex(normalized)}`;
+  // Read-only replay check avoids both re-calling siteverify on known-replayed
+  // tokens and writing D1 rows for arbitrary unauthenticated bogus tokens.
+  if (await isTurnstileTokenUsed(env, normalized)) return { ok: false, reason: 'replayed' };
   const remoteIp = String(options.remoteIp || '').trim().slice(0, 80);
   const payload = { secret, response: normalized };
   if (remoteIp) payload.remoteip = remoteIp;
   let response;
   let data = {};
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort('turnstile-timeout'), 8000);
   try {
     response = await fetch(SITEVERIFY_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: controller.signal,
     });
     data = await response.json().catch(() => ({}));
   } catch (error) {
     console.error('turnstile siteverify request failed:', String(error?.message || error));
     return { ok: false, reason: 'unavailable' };
+  } finally {
+    clearTimeout(timeout);
   }
-  if (!response?.ok || data?.success !== true) return { ok: false, reason: 'rejected' };
+  if (!response?.ok || data?.success !== true) {
+    rememberRejectedToken(tokenKey, nowSec() + USED_TOKEN_TTL_SEC);
+    return { ok: false, reason: 'rejected' };
+  }
+  if (!await consumeTurnstileToken(env, normalized)) return { ok: false, reason: 'replayed' };
   return { ok: true, reason: 'ok' };
 }
 

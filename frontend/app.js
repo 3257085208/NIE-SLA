@@ -202,9 +202,14 @@ if (els.pingLossStats) {
 }
 
 if (els.serviceSearch) {
+  let searchTimer = null;
   els.serviceSearch.addEventListener('input', () => {
     state.filteredText = els.serviceSearch.value.trim().toLowerCase();
-    if (state.data) renderGroups(state.data);
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      if (state.data) renderGroups(state.data);
+    }, 150);
   });
 }
 
@@ -454,6 +459,7 @@ function applyStatusStreamEvents(events) {
     return;
   }
   let changed = false;
+  const changedIds = new Set();
   for (const event of Array.isArray(events) ? events : []) {
     const target = state.data.targets.find(item => String(item?.id || '') === String(event?.target_id || ''));
     if (!target) continue;
@@ -474,17 +480,49 @@ function applyStatusStreamEvents(events) {
       last_recover_at: event.last_recover_at == null ? null : Number(event.last_recover_at),
       status_changed_at: event.status_changed_at == null ? target.status_changed_at : Number(event.status_changed_at),
     });
+    changedIds.add(String(target.id));
     changed = true;
   }
   if (changed) {
     state.data.now = new Date().toISOString();
-    render(state.data);
+    renderSummaryBanner(state.data);
+    renderIncidentLog(state.data);
+    if (!patchServiceRows(changedIds)) {
+      renderGroupsIfChanged(state.data);
+    } else {
+      state.lastGroupsRenderKey = statusGroupsRenderKey(state.data);
+    }
+    publishThemeStatus(state.data);
   }
 }
 
-function render(data) {
-  applyAppearance(data?.frontend?.appearance || { site_name: data.name });
+function patchServiceRows(changedIds) {
+  if (!els.groups || !document.body.classList.contains('groups-ready')) return false;
+  let patchedAny = false;
+  for (const targetId of changedIds) {
+    const target = state.data?.targets?.find(item => String(item?.id || '') === targetId);
+    if (!target) return false;
+    const row = els.groups.querySelector(`.service[data-id="${cssEscape(targetId)}"]`);
+    if (!row) return false;
+    const checked = targetHasStatus(target);
+    const isUp = targetIsUp(target);
+    const stale = checked && isUp && isTargetStale(target);
+    const status = checked ? (isUp ? (stale ? '数据延迟' : '运行正常') : '离线') : '待检查';
+    row.classList.toggle('down', checked && !isUp);
+    row.classList.toggle('degraded', checked && isUp && stale);
+    row.classList.toggle('unknown', !checked);
+    const statusEl = row.querySelector('.service-status');
+    if (statusEl && statusEl.textContent !== status) statusEl.textContent = status;
+    if (targetHasPublicLatency(target)) {
+      const latencyEl = row.querySelector('.service-latency');
+      if (latencyEl) latencyEl.innerHTML = serviceCloudflareLatencyHtml(target);
+    }
+    patchedAny = true;
+  }
+  return patchedAny;
+}
 
+function renderSummaryBanner(data) {
   const targets = data.targets || [];
   const checked = targets.filter(targetHasStatus);
   const stale = checked.filter(t => isTargetStale(t));
@@ -538,6 +576,11 @@ function render(data) {
       `<span>${escapeHtml(appearanceText(state.appearance.summary_updated, 0, fmtTime(Date.now() / 1000, 'short')))}</span>`,
     ].filter(Boolean).join('');
   }
+}
+
+function render(data) {
+  applyAppearance(data?.frontend?.appearance || { site_name: data.name });
+  renderSummaryBanner(data);
 
   renderIncidentLog(data);
   renderGroupsIfChanged(data);
@@ -878,30 +921,15 @@ function renderGroups(data) {
 
   const groups = groupByDimension(targets, state.groupByMode || 'group');
   if (visibleProxyServices.length) groups['代理'] = visibleProxyServices;
+  ensureGroupsEventDelegation();
   els.groups.innerHTML = Object.entries(groups)
     .map(([name, list], index) => renderGroup(name, list, days, summaries, index))
     .join('');
 
-  document.querySelectorAll('.group-head').forEach((head) => {
-    head.addEventListener('click', () => {
-      const group = head.closest('.group');
-      const toggle = group.querySelector('.group-toggle');
-      group.classList.toggle('collapsed');
-      if (toggle) toggle.textContent = group.classList.contains('collapsed') ? '+' : '−';
-    });
-  });
-
-  document.querySelectorAll('.service').forEach((element) => {
-    element.addEventListener('click', (event) => {
-      event.stopPropagation();
-      const nqButton = event.target.closest('.nq-report-btn');
-      if (nqButton) {
-        openNodeQualityReport(nqButton.dataset.nqTarget, nqButton.dataset.nqName || element.dataset.name, nqButton);
-        return;
-      }
-      selectService(element.dataset.id, element.dataset.name, element);
-    });
-  });
+  if (!document.body.classList.contains('groups-ready')) {
+    // Allow the initial entrance animation to play once; subsequent updates stay static.
+    setTimeout(() => document.body.classList.add('groups-ready'), 700);
+  }
 
   if (state.selectedKind === 'proxy' && state.selectedId) {
     const currentProxy = proxyServices.find(service => service.id === state.selectedId);
@@ -916,6 +944,34 @@ function renderGroups(data) {
       els.inlineChartPanel.hidden = true;
     }
   }
+}
+
+let groupsDelegationBound = false;
+function ensureGroupsEventDelegation() {
+  if (groupsDelegationBound || !els.groups) return;
+  groupsDelegationBound = true;
+  els.groups.addEventListener('click', (event) => {
+    const nqButton = event.target.closest('.nq-report-btn');
+    if (nqButton) {
+      event.stopPropagation();
+      const serviceEl = nqButton.closest('.service');
+      openNodeQualityReport(nqButton.dataset.nqTarget, nqButton.dataset.nqName || serviceEl?.dataset?.name, nqButton);
+      return;
+    }
+    const serviceEl = event.target.closest('.service');
+    if (serviceEl && els.groups.contains(serviceEl)) {
+      event.stopPropagation();
+      selectService(serviceEl.dataset.id, serviceEl.dataset.name, serviceEl);
+      return;
+    }
+    const head = event.target.closest('.group-head');
+    if (head && els.groups.contains(head)) {
+      const group = head.closest('.group');
+      const toggle = group?.querySelector('.group-toggle');
+      group?.classList.toggle('collapsed');
+      if (toggle) toggle.textContent = group.classList.contains('collapsed') ? '+' : '−';
+    }
+  });
 }
 
 function buildProxyServices(data) {
@@ -1579,6 +1635,7 @@ async function selectService(id, name, el) {
 
   state.selectedKind = 'target';
   state.selectedProxy = null;
+  state.selectedRange = 'day';
   renderProxyDetails([]);
   const hasLatency = targetHasPublicLatency(target);
   state.selectedMetric = hasLatency ? 'latency' : 'cpu';
@@ -1620,6 +1677,7 @@ async function selectService(id, name, el) {
   const metricRangeTabs = document.getElementById('metricRangeTabs');
   if (rangeTabs) rangeTabs.style.display = hasLatency ? '' : 'none';
   if (metricRangeTabs) metricRangeTabs.style.display = hasLatency ? 'none' : '';
+  document.querySelectorAll('.range-tab').forEach(b => b.classList.toggle('active', b.dataset.range === 'day'));
   document.querySelectorAll('.metric-range-tab').forEach(b => b.classList.remove('active'));
   document.querySelector('.metric-range-tab[data-range="1h"]')?.classList.add('active');
 
@@ -2225,15 +2283,21 @@ async function updatePingChart() {
     byTarget.set(targetId, arr);
   }
 
-  if (!state.chart) return;
-  const datasets = [];
-  let idx = 0;
   const targets = state.pingData.targets || [];
   const targetById = new Map(targets.map(target => [String(target.id), target]));
   const targetIds = [
     ...targets.map(target => String(target.id)),
     ...[...byTarget.keys()].filter(id => !targetById.has(String(id))),
   ];
+  const rawStats = Array.isArray(state.pingData.ping_stats) ? state.pingData.ping_stats : fallbackPingStats(pings);
+  const totalPings = rawStats.reduce((sum, item) => sum + Number(item.total || 0), 0);
+  const okPings = rawStats.reduce((sum, item) => sum + Number(item.ok || 0), 0);
+  els.chartAvg.textContent = `Ping 总数：${totalPings} · 成功：${okPings}`;
+  els.chartMeta.textContent = `最近 ${hours} 小时 · ${targetIds.length} 个目标`;
+  renderPingLossStats(rawStats, targetById, targetIds, pings);
+  if (!state.chart) return;
+  const datasets = [];
+  let idx = 0;
   for (const tid of targetIds) {
     const points = byTarget.get(tid) || [];
     const tgt = targetById.get(String(tid)) || {};
@@ -2272,16 +2336,9 @@ async function updatePingChart() {
     delete state.chart.options.scales.x.min;
     delete state.chart.options.scales.x.max;
   }
-  const rawStats = Array.isArray(state.pingData.ping_stats) ? state.pingData.ping_stats : fallbackPingStats(pings);
-  const totalPings = rawStats.reduce((sum, item) => sum + Number(item.total || 0), 0);
   tuneChartAnimation(totalPings);
   state.chart.update();
   updateChartZoomButton();
-
-  const okPings = rawStats.reduce((sum, item) => sum + Number(item.ok || 0), 0);
-  els.chartAvg.textContent = `Ping 总数：${totalPings} · 成功：${okPings}`;
-  els.chartMeta.textContent = `最近 ${hours} 小时 · ${targetIds.length} 个目标`;
-  renderPingLossStats(rawStats, targetById, targetIds, pings);
 }
 
 function fallbackPingStats(pings) {

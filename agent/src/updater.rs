@@ -428,7 +428,33 @@ pub(super) fn mark_update_pending(version: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn clear_pending_update_marker() {
+    if let Ok(path) = pending_marker_path() {
+        let _ = remove_file_durable(&path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn non_root_with_privileged_manager() -> bool {
+    let privileged = matches!(
+        crate::env_compat(
+            "NIE_SLA_PRIVILEGED_UPDATER",
+            "NSTATUS_PRIVILEGED_UPDATER",
+            ""
+        )
+        .trim()
+        .to_ascii_lowercase()
+        .as_str(),
+        "1" | "true" | "yes"
+    );
+    privileged && !crate::manager::is_root()
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn confirm_pending_update() -> Result<()> {
+    if non_root_with_privileged_manager() {
+        return Ok(());
+    }
     let path = pending_marker_path()?;
     if !path.exists() {
         return Ok(());
@@ -456,6 +482,9 @@ pub(super) fn confirm_pending_update() -> Result<()> {
 /// binary; the caller restarts into the restored executable.
 #[cfg(target_os = "linux")]
 pub(super) fn rollback_stale_pending_update() -> Result<bool> {
+    if non_root_with_privileged_manager() {
+        return Ok(false);
+    }
     let path = pending_marker_path()?;
     if !path.is_file() {
         return Ok(false);
@@ -469,7 +498,13 @@ pub(super) fn rollback_stale_pending_update() -> Result<bool> {
         let _ = remove_file_durable(&path);
         String::new()
     } else {
-        std::fs::read_to_string(&path).unwrap_or_default()
+        match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(false);
+            }
+            Err(_) => String::new(),
+        }
     };
     let recorded: u64 = serde_json::from_str::<serde_json::Value>(&raw)
         .ok()

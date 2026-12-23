@@ -737,8 +737,8 @@ export class TelemetryBuffer {
         if (newestReport?.state && !drainState(newestReport).latestStatePersisted) {
           try {
             const outcome = await this.persistLatestState(agentId, newestReport.state);
-            if (outcome?.persisted === true) {
-              drainState(newestReport).latestStatePersisted = true;
+            if (outcome?.persisted === true || outcome?.throttled === true) {
+              if (outcome?.persisted === true) drainState(newestReport).latestStatePersisted = true;
               await saveProgress(newestReport);
             } else {
               groupFailed = true;
@@ -800,8 +800,8 @@ export class TelemetryBuffer {
         if (latestItem?.state && !drainState(latestItem).latestStatePersisted) {
           try {
             const outcome = await this.persistLatestState(agentId, latestItem.state);
-            if (outcome?.persisted === true) {
-              drainState(latestItem).latestStatePersisted = true;
+            if (outcome?.persisted === true || outcome?.throttled === true) {
+              if (outcome?.persisted === true) drainState(latestItem).latestStatePersisted = true;
               await saveProgress(latestItem);
             } else {
               groupFailed = true;

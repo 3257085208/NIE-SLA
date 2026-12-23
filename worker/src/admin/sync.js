@@ -54,8 +54,18 @@ export async function syncEnvTargets(env, opts = {}) {
     }
   }
   if (['1', 'true', 'yes', 'replace'].includes(String(env.TARGETS_REPLACE || '').toLowerCase())) {
-    if (ids.length) { const marks = ids.map(() => '?').join(','); await env.DB.prepare(`UPDATE targets SET enabled = 0, updated_at = ? WHERE id NOT IN (${marks})`).bind(now, ...ids).run(); }
-    else await env.DB.prepare(`UPDATE targets SET enabled = 0, updated_at = ?`).bind(now).run();
+    if (ids.length) {
+      const keep = new Set(ids);
+      const existing = await env.DB.prepare(`SELECT id FROM targets WHERE enabled = 1`).all();
+      const toDisable = (existing.results || []).map(row => String(row.id)).filter(id => !keep.has(id));
+      for (let offset = 0; offset < toDisable.length; offset += 90) {
+        const chunk = toDisable.slice(offset, offset + 90);
+        const marks = chunk.map(() => '?').join(',');
+        await env.DB.prepare(`UPDATE targets SET enabled = 0, updated_at = ? WHERE id IN (${marks})`).bind(now, ...chunk).run();
+      }
+    } else {
+      await env.DB.prepare(`UPDATE targets SET enabled = 0, updated_at = ?`).bind(now).run();
+    }
   }
   await setMeta(env, 'targets_last_sync_at', String(now));
   await setMeta(env, 'targets_last_sync_count', String(ids.length));
