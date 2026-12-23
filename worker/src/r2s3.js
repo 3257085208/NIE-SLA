@@ -193,7 +193,9 @@ export function createS3ArchiveFacade(env) {
   return {
     async put(key, body, opts = {}) {
       const contentType = opts?.httpMetadata?.contentType || 'application/octet-stream';
-      const res = await request('PUT', key, { body, contentType, customMetadata: opts?.customMetadata });
+      const contentEncoding = opts?.httpMetadata?.contentEncoding;
+      const extraHeaders = contentEncoding ? { 'content-encoding': contentEncoding } : {};
+      const res = await request('PUT', key, { body, contentType, customMetadata: opts?.customMetadata, extraHeaders });
       if (!res.ok) throw await responseError('put', res);
       const size = byteLength(body, encoder);
       return { size };

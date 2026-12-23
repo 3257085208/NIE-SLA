@@ -252,7 +252,11 @@ fn terminal_task_status(error: &anyhow::Error) -> Option<u16> {
         cause
             .downcast_ref::<ureq::Error>()
             .and_then(|inner| match inner {
-                ureq::Error::StatusCode(code) => Some(*code),
+                ureq::Error::StatusCode(code)
+                    if (400..=499).contains(code) && *code != 408 && *code != 429 =>
+                {
+                    Some(*code)
+                }
                 _ => None,
             })
     })

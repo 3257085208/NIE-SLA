@@ -395,20 +395,36 @@ export async function getCheckBucketSummaries(env, startDay, options = {}) {
     // total); only today's live buckets still scan raw check_buckets.
     const today = dayFromSec(nowSec(), env);
     try {
-      const aggRows = await env.DB.prepare(
-        `SELECT target_id, day, total, ok_count, sum_latency_ms
-         FROM check_bucket_days
-         WHERE day >= ? AND day < ?
-         ORDER BY day ASC, target_id ASC`
-      ).bind(String(startDay), today).all();
-      for (const row of aggRows.results || []) {
-        byKey.set(`${row.target_id}|${row.day}`, {
-          target_id: row.target_id,
-          day: row.day,
-          total: Number(row.total || 0),
-          ok_count: Number(row.ok_count || 0),
-          sum_latency_ms: Number(row.sum_latency_ms || 0),
-        });
+      const targetFilter = Array.isArray(options?.targetIds)
+        ? [...new Set(options.targetIds.map(id => String(id || '').trim()).filter(Boolean))]
+        : [];
+      const chunks = targetFilter.length ? [] : [null];
+      for (let offset = 0; offset < targetFilter.length; offset += 90) {
+        chunks.push(targetFilter.slice(offset, offset + 90));
+      }
+      for (const chunk of chunks) {
+        const aggRows = chunk
+          ? await env.DB.prepare(
+            `SELECT target_id, day, total, ok_count, sum_latency_ms
+             FROM check_bucket_days
+             WHERE day >= ? AND day < ? AND target_id IN (${chunk.map(() => '?').join(',')})
+             ORDER BY day ASC, target_id ASC`
+          ).bind(String(startDay), today, ...chunk).all()
+          : await env.DB.prepare(
+            `SELECT target_id, day, total, ok_count, sum_latency_ms
+             FROM check_bucket_days
+             WHERE day >= ? AND day < ?
+             ORDER BY day ASC, target_id ASC`
+          ).bind(String(startDay), today).all();
+        for (const row of aggRows.results || []) {
+          byKey.set(`${row.target_id}|${row.day}`, {
+            target_id: row.target_id,
+            day: row.day,
+            total: Number(row.total || 0),
+            ok_count: Number(row.ok_count || 0),
+            sum_latency_ms: Number(row.sum_latency_ms || 0),
+          });
+        }
       }
     } catch (_) {}
     // Historical day-range plans are covered by check_bucket_days; the live

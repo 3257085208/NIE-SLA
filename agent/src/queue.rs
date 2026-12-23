@@ -139,12 +139,24 @@ pub(super) fn save_sample_queue(path: &Path, samples: &VecDeque<SamplePoint>) ->
             .with_context(|| format!("fsync sample queue {}", temp.display()))?;
         drop(file);
         #[cfg(target_os = "windows")]
-        if path.exists() {
-            fs::remove_file(path)
-                .with_context(|| format!("replace sample queue {}", path.display()))?;
+        let backup = path.with_extension("queue.bak");
+        #[cfg(target_os = "windows")]
+        let had_existing = path.exists();
+        #[cfg(target_os = "windows")]
+        if had_existing {
+            let _ = fs::remove_file(&backup);
+            fs::rename(path, &backup)
+                .with_context(|| format!("backup sample queue {}", path.display()))?;
         }
-        fs::rename(&temp, path)
-            .with_context(|| format!("commit sample queue {}", path.display()))?;
+        let rename_result = fs::rename(&temp, path)
+            .with_context(|| format!("commit sample queue {}", path.display()));
+        #[cfg(target_os = "windows")]
+        if rename_result.is_err() && had_existing {
+            let _ = fs::rename(&backup, path);
+        } else if had_existing {
+            let _ = fs::remove_file(&backup);
+        }
+        rename_result?;
         sync_queue_parent(parent)?;
         Ok(())
     })();

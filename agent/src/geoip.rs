@@ -98,7 +98,7 @@ fn write_last_success(cfg: &Config, timestamp: u64) -> Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or_else(|| anyhow!("GeoIP refresh state has no parent directory"))?;
+        .unwrap_or_else(|| std::path::Path::new("."));
     fs::create_dir_all(parent)?;
     let temporary = parent.join(format!(".{GEOIP_STATE_FILE}.tmp-{}", std::process::id()));
     if fs::symlink_metadata(&temporary)

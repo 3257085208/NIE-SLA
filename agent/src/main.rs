@@ -463,13 +463,16 @@ fn run() -> Result<()> {
     // loop would never reach a later rollback check and the node would stay
     // dead until manual intervention.
     #[cfg(target_os = "linux")]
-    match rollback_stale_pending_update() {
-        Ok(true) => {
-            eprintln!("{{\"ok\":true,\"update_rollback\":\"restored previous agent binary\"}}");
-            restart_after_update(&std::env::current_exe().unwrap_or_default())?;
+    {
+        let exe_before_rollback = std::env::current_exe().unwrap_or_default();
+        match rollback_stale_pending_update() {
+            Ok(true) => {
+                eprintln!("{{\"ok\":true,\"update_rollback\":\"restored previous agent binary\"}}");
+                restart_after_update(&exe_before_rollback)?;
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("stale Agent update rollback failed: {error:#}"),
         }
-        Ok(false) => {}
-        Err(error) => eprintln!("stale Agent update rollback failed: {error:#}"),
     }
     let cfg = Config::parse()?;
     if cfg.token.is_empty() {
@@ -481,11 +484,14 @@ fn run() -> Result<()> {
     // Earliest liveness marker: the privileged Manager restarts the telemetry
     // service when this file goes stale, so it must exist before any of the
     // initialization steps below can wedge.
-    if let Err(error) = write_telemetry_progress(&cfg) {
-        eprintln!(
-            "{{\"ok\":false,\"telemetry_progress_write_error\":{}}}",
-            serde_json::to_string(&error.to_string()).unwrap_or_else(|_| "\"write failed\"".into())
-        );
+    if !cfg.task_runner_only {
+        if let Err(error) = write_telemetry_progress(&cfg) {
+            eprintln!(
+                "{{\"ok\":false,\"telemetry_progress_write_error\":{}}}",
+                serde_json::to_string(&error.to_string())
+                    .unwrap_or_else(|_| "\"write failed\"".into())
+            );
+        }
     }
 
     let http = HttpClient::new();
@@ -2748,7 +2754,7 @@ fn auth_header(token: &str) -> String {
 }
 
 fn http_error(method: &str, url: &str, err: ureq::Error) -> anyhow::Error {
-    anyhow!("HTTP {} failed for {}: {}", method, url, err)
+    anyhow::Error::new(err).context(format!("HTTP {} failed for {}", method, url))
 }
 
 // API responses are normally small JSON documents. Bound the read so a

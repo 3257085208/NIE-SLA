@@ -35,12 +35,24 @@ function forwardedHeaders(source) {
   return headers;
 }
 
+function appendVary(headers, value) {
+  const existing = String(headers.get('Vary') || '')
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (!existing.some(item => item.toLowerCase() === value.toLowerCase())) existing.push(value);
+  headers.set('Vary', existing.join(', '));
+}
+
 function withCors(response, request) {
+  if (response?.status === 101 || response?.webSocket) return response;
   const headers = forwardedHeaders(response.headers);
   const origin = request.headers.get('Origin');
-  if (origin && origin === new URL(request.url).origin) headers.set('Access-Control-Allow-Origin', origin);
+  const upstreamAcao = String(response.headers.get('Access-Control-Allow-Origin') || '').trim();
+  if (upstreamAcao === '*') headers.set('Access-Control-Allow-Origin', '*');
+  else if (origin && origin === new URL(request.url).origin) headers.set('Access-Control-Allow-Origin', origin);
   else headers.delete('Access-Control-Allow-Origin');
-  headers.set('Vary', 'Origin');
+  appendVary(headers, 'Origin');
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

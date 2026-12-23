@@ -67,10 +67,13 @@ export async function createPingTarget(request, env) {
   const name = String(body?.name || '').trim().slice(0, 120);
   const rawTarget = String(body?.target || '').trim();
   if (!name || !rawTarget) return { ok: false, error: '名称和目标不能为空' };
-  const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM ping_targets').first().catch(() => null);
-  if (Number(count?.count || 0) >= MAX_PING_TARGETS) throw new ApiError(400, `Ping 目标最多 ${MAX_PING_TARGETS} 个`);
   const { target } = normalizePingTarget(rawTarget);
   const id = sanitizeAgentId(body?.id || name);
+  const existing = await env.DB.prepare('SELECT id FROM ping_targets WHERE id = ?').bind(id).first().catch(() => null);
+  if (!existing) {
+    const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM ping_targets').first().catch(() => null);
+    if (Number(count?.count || 0) >= MAX_PING_TARGETS) throw new ApiError(400, `Ping 目标最多 ${MAX_PING_TARGETS} 个`);
+  }
   const color = normalizeChartColor(body?.color, '#159754');
   if (body?.color !== undefined && !/^#[0-9a-f]{6}$/i.test(String(body.color).trim())) throw new ApiError(400, '颜色必须是 #RRGGBB 格式');
   const expectedStatus = normalizePingExpectedStatus(body?.expected_status) ?? null;

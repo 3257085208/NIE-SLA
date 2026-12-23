@@ -25,7 +25,7 @@ const LATENCY_SCRIPT_VERSION = 9;
 // Per-isolate throttle for the retention cleanup that used to run on every
 // accepted result batch.
 const lastLatencyCleanup = new Map();
-const LATENCY_SCRIPT_SHA256 = '40d5a0daa1b8d6820b0ff5826d8f648acdb037ae7fb1b9fddd85f979f8ad65f1';
+const LATENCY_SCRIPT_SHA256 = '35faf19e7c87d773d1dfa939b145998bd5f047ed510f2f9e08938c4ab7fff984';
 const LATENCY_INSTALLER_SHA256 = '042366693544c75a9974c82f2556c208350e6edca59c282c5c4aba27d37118ab';
 const INSTALL_TICKET_PREFIX = 'nsi_';
 const INSTALL_TICKET_BYTES = 24;

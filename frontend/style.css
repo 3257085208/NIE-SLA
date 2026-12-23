@@ -867,34 +867,29 @@ body:not(.is-loaded) .footer {
 .system-banner {
   position: relative;
   overflow: hidden;
-  transform: translateZ(0);
-  transition: background-color .35s var(--ease), box-shadow .35s var(--ease), transform .35s var(--ease);
-}
-
-.system-banner::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  transform: translateX(-120%);
-  background: linear-gradient(90deg, transparent, rgba(255,255,255,.18), transparent);
-  animation: bannerSheen 5.8s var(--ease) infinite;
-  pointer-events: none;
+  transition: background-color .28s var(--ease), border-color .28s var(--ease);
 }
 
 .group {
   opacity: 0;
   transform: translateY(12px);
-  animation: groupIn .58s var(--ease) forwards;
+  animation: groupIn .42s var(--ease) forwards;
   animation-delay: var(--delay, 0ms);
-  transition: box-shadow .28s var(--ease), border-color .28s var(--ease);
+  transition: border-color .22s var(--ease);
+}
+
+body.groups-ready .group {
+  opacity: 1;
+  transform: none;
+  animation: none;
 }
 
 .group:hover {
-  box-shadow: var(--shadow-hover);
+  border-color: var(--green-line);
 }
 
 .group-head {
-  transition: background-color .25s var(--ease);
+  transition: background-color .2s var(--ease);
 }
 
 .group-head:hover {
@@ -902,7 +897,7 @@ body:not(.is-loaded) .footer {
 }
 
 .group-toggle {
-  transition: transform .28s var(--ease), background-color .28s var(--ease), color .28s var(--ease);
+  transition: transform .22s var(--ease), background-color .22s var(--ease), color .22s var(--ease);
 }
 
 .group.collapsed .group-toggle {
@@ -910,48 +905,50 @@ body:not(.is-loaded) .footer {
 }
 
 .service {
-  transition: color .22s var(--ease), opacity .22s var(--ease);
+  transition: color .18s var(--ease), background-color .18s var(--ease);
 }
 
 .service-status,
 .service-latency,
 .service-sla-value {
-  transition: color .22s var(--ease), opacity .22s var(--ease);
+  transition: color .18s var(--ease);
 }
 
 .daybar {
   transform-origin: bottom;
-  animation: barIn .42s var(--ease) both;
-  animation-delay: calc(var(--i, 0) * 8ms);
-  will-change: transform;
-  transition: filter .2s var(--ease);
+  animation: barIn .32s var(--ease) both;
+  animation-delay: calc(var(--i, 0) * 6ms);
+}
+
+body.groups-ready .daybar {
+  animation: none;
 }
 
 .daybar:hover {
-  filter: saturate(1.12);
+  opacity: .84;
 }
 
 .inline-chart-panel {
-  animation: chartDrop .38s var(--ease) both;
+  animation: chartDrop .28s var(--ease) both;
 }
 
 .chart-card {
-  transition: box-shadow .28s var(--ease), border-color .28s var(--ease);
+  transition: border-color .22s var(--ease);
 }
 
 .chart-card:hover {
-  box-shadow: var(--shadow-hover);
+  border-color: var(--green-line);
 }
 
 .range-tab {
   position: relative;
-  transition: color .22s var(--ease), opacity .22s var(--ease);
+  transition: color .18s var(--ease), opacity .18s var(--ease);
 }
 
 .small-btn,
 .search-input,
 .check-card {
-  transition: border-color .22s var(--ease), box-shadow .22s var(--ease), background-color .22s var(--ease);
+  transition: border-color .18s var(--ease), background-color .18s var(--ease);
 }
 
 .small-btn:hover {
@@ -960,7 +957,7 @@ body:not(.is-loaded) .footer {
 }
 
 .check-card {
-  animation: checkIn .32s var(--ease) both;
+  animation: checkIn .24s var(--ease) both;
 }
 
 .check-card:hover {

@@ -93,7 +93,8 @@ async function probeHttp(target, cf) {
 async function probeTcp(target, cf) {
   if (isPrivateHost(target.target_host)) return { ok: false, latency_ms: null, status_code: null, error: 'Private host — agent monitored', cf_colo: cf.colo || null, skipped: true };
   const timeoutMs = clamp(Number(target.timeout_ms || DEFAULT_TIMEOUT_MS), 500, 30000);
-  const host = target.target_host;
+  const rawHost = String(target.target_host || '').trim();
+  const host = rawHost.startsWith('[') && rawHost.endsWith(']') ? rawHost.slice(1, -1) : rawHost;
   const port = Number(target.target_port);
   const started = Date.now();
   let socket;

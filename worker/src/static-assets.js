@@ -8,28 +8,42 @@ const PRIVATE_STATIC_PATHS = new Set(['/release-build-id.txt', '/build-provenanc
 const ADMIN_HTML_PATH = '/admin.html';
 const ADMIN_CANDIDATE = /^\/[A-Za-z0-9][A-Za-z0-9_-]{2,63}\/?$/;
 
+function normalizeStaticPathname(rawPathname) {
+  let decoded = String(rawPathname || '/');
+  try { decoded = decodeURIComponent(decoded); } catch (_) { return null; }
+  return decoded.replace(/\/{2,}/g, '/');
+}
+
 export async function routeStaticAssets(request, env) {
   if (!env?.ASSETS || !['GET', 'HEAD'].includes(request.method)) return null;
   const url = new URL(request.url);
-  const pathname = url.pathname;
-  if (PRIVATE_STATIC_PATHS.has(pathname)) {
+  const rawPathname = url.pathname;
+  const pathname = normalizeStaticPathname(rawPathname);
+  if (pathname == null) {
     return new Response('Not Found', { status: 404, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' } });
   }
-  const candidateProbe = pathname === ADMIN_HTML_PATH || pathname === DEFAULT_ADMIN_PATH
-    || pathname === `${DEFAULT_ADMIN_PATH}/` || ADMIN_CANDIDATE.test(pathname);
+  const lowerPathname = pathname.toLowerCase();
+  if (lowerPathname === '/favicon.ico') {
+    const iconUrl = new URL(request.url);
+    iconUrl.pathname = '/favicon.svg';
+    iconUrl.search = '';
+    const iconRes = await env.ASSETS.fetch(new Request(iconUrl, request));
+    if (iconRes.status !== 404) return iconRes;
+  }
+  if (PRIVATE_STATIC_PATHS.has(lowerPathname)) {
+    return new Response('Not Found', { status: 404, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' } });
+  }
+  const legacyAdminMatch = isLegacyAdminPath(lowerPathname);
+  const candidateProbe = legacyAdminMatch || ADMIN_CANDIDATE.test(pathname);
   // Candidate single-segment paths need a cheap edge rate limit so an
   // anonymous scanner cannot use response/status differences to enumerate a
   // hidden admin path at high rate before API rate limiting runs.
   if (candidateProbe && !await rateLimitByIp(request, env, 60, 60, { bestEffort: true, keyPrefix: 'admin-path-probe' })) {
     return new Response('Not Found', { status: 404, headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' } });
   }
-  const shouldResolveAdminPath = pathname === ADMIN_HTML_PATH
-    || pathname === DEFAULT_ADMIN_PATH
-    || pathname === `${DEFAULT_ADMIN_PATH}/`
-    || ADMIN_CANDIDATE.test(pathname);
+  const shouldResolveAdminPath = legacyAdminMatch || ADMIN_CANDIDATE.test(pathname);
 
-  if (shouldResolveAdminPath && pathname !== ADMIN_HTML_PATH
-    && pathname !== DEFAULT_ADMIN_PATH && pathname !== `${DEFAULT_ADMIN_PATH}/`) {
+  if (shouldResolveAdminPath && !legacyAdminMatch) {
     const assetResponse = await env.ASSETS.fetch(request);
     if (assetResponse.status !== 404) return assetResponse;
   }
@@ -43,7 +57,7 @@ export async function routeStaticAssets(request, env) {
       return Response.redirect(url.toString(), 308);
     }
     if (pathname === adminPath) return adminAssetResponse(request, env);
-    if (adminPath !== DEFAULT_ADMIN_PATH && isLegacyAdminPath(pathname)) {
+    if (adminPath !== DEFAULT_ADMIN_PATH && legacyAdminMatch) {
       return new Response('Not Found', {
         status: 404,
         headers: { 'cache-control': 'no-store', 'content-type': 'text/plain; charset=utf-8' },
@@ -55,9 +69,10 @@ export async function routeStaticAssets(request, env) {
 }
 
 function isLegacyAdminPath(pathname) {
-  return pathname === DEFAULT_ADMIN_PATH
-    || pathname === `${DEFAULT_ADMIN_PATH}/`
-    || pathname === ADMIN_HTML_PATH;
+  const lower = String(pathname || '').toLowerCase();
+  return lower === DEFAULT_ADMIN_PATH
+    || lower === `${DEFAULT_ADMIN_PATH}/`
+    || lower === ADMIN_HTML_PATH;
 }
 
 async function adminAssetResponse(request, env) {

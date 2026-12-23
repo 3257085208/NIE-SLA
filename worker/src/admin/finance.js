@@ -1,6 +1,6 @@
 import { nowSec } from '../utils.js';
 
-const CYCLE_MONTHS = { monthly: 1, quarterly: 3, semiannually: 6, annually: 12, biennially: 24, triennially: 36, '5year': 60 };
+const CYCLE_MONTHS = { monthly: 1, quarterly: 3, semiannually: 6, yearly: 12, annually: 12, biennially: 24, triennially: 36, '5year': 60 };
 
 export function cycleMonths(cycle) {
   return CYCLE_MONTHS[String(cycle || '').toLowerCase()] || null;
@@ -24,7 +24,7 @@ export function financeSummary(rows, rates = {}, now = nowSec()) {
     const currency = String(row.currency || 'CNY').toUpperCase();
     const rate = currency === 'CNY' ? 1 : Number(rates[currency]);
     if (!Number.isFinite(rate) || rate <= 0) continue;
-    const monthlyCny = monthlySource * rate;
+    const monthlyCny = currency === 'CNY' ? monthlySource : (monthlySource / rate);
     totalMonthlyCny += monthlyCny;
     counted += 1;
     const expiresAt = Number(row.expires_at || 0);

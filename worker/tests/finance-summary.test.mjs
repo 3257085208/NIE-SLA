@@ -3,9 +3,11 @@ import { cycleMonths, monthlyCost, financeSummary } from '../src/admin/finance.j
 
 assert.equal(cycleMonths('monthly'), 1);
 assert.equal(cycleMonths('ANNUALLY'), 12);
+assert.equal(cycleMonths('yearly'), 12);
 assert.equal(cycleMonths('5year'), 60);
 assert.equal(cycleMonths('unknown'), null);
 assert.equal(monthlyCost(120, 'annually'), 10);
+assert.equal(monthlyCost(120, 'yearly'), 10);
 assert.equal(monthlyCost(100, 'quarterly'), 33.33);
 assert.equal(monthlyCost('bad', 'monthly'), null);
 
@@ -15,7 +17,7 @@ const summary = financeSummary([
   { id: 'usd', name: 'USD VPS', price: 12, billing_cycle: 'monthly', currency: 'USD', expires_at: now + 40 * 86400 },
   { id: 'invalid-cycle', name: 'Invalid', price: 99, billing_cycle: 'weekly', currency: 'CNY', expires_at: now + 5 * 86400 },
   { id: 'unknown-currency', name: 'Unknown currency', price: 99, billing_cycle: 'monthly', currency: 'ABC', expires_at: now + 5 * 86400 },
-], { USD: 7.2 }, now);
+], { CNY: 1, USD: 1 / 7.2 }, now);
 
 assert.equal(summary.counted, 2);
 assert.equal(summary.monthly_total_cny, 96.4);

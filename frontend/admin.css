@@ -62,11 +62,10 @@ body {
   align-items: center;
   gap: 16px;
   padding: 0 18px;
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.98);
   border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
-  backdrop-filter: blur(10px);
 }
 .brand {
   display: inline-flex;
@@ -150,9 +149,8 @@ body {
   width: 236px;
   height: 100vh;
   padding: 18px 14px 14px;
-  background: rgba(255, 255, 255, 0.94);
+  background: rgba(255, 255, 255, 0.98);
   border-right: 1px solid var(--line);
-  backdrop-filter: blur(10px);
 }
 .sidebar-head {
   margin-bottom: 12px;
@@ -210,9 +208,8 @@ body {
   align-items: center;
   gap: 12px;
   padding: 12px 22px;
-  background: rgba(255, 255, 255, 0.9);
+  background: rgba(255, 255, 255, 0.98);
   border-bottom: 1px solid var(--line);
-  backdrop-filter: blur(10px);
 }
 .content-title {
   color: var(--ink);

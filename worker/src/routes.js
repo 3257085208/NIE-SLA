@@ -763,35 +763,14 @@ function archiveYesterdayLocal(env) {
 }
 
 async function clearStatusCaches(url, env, ctx = null) {
-  // Drop the R2 status snapshot as well: an edge-cache miss would otherwise
-  // still serve the previous target order/state for up to the snapshot's
-  // freshness window (~150s). Rebuild it in the background right away so the
-  // next request finds a fresh snapshot instead of paying the full rebuild
-  // cost (and timing out the admin dashboard under concurrency).
+  // Bump the shared status generation so edge-cache keys roll forward in O(1)
+  // without issuing 360 Cache API delete() subrequests (Workers Free limit: 50).
   const snapshotKey = String(env?.STATUS_SNAPSHOT_KEY || 'status/status.json').replace(/^\/+/, '');
   try { await bumpStatusSnapshotGeneration(env); } catch (_) {}
   try { await env?.ARCHIVE?.delete?.(snapshotKey); } catch (_) {}
   if (ctx?.waitUntil) {
     try { ctx.waitUntil(writeStatusSnapshot(env, { force: true }).catch(() => {})); } catch (_) {}
   }
-  if (!globalThis.caches?.default) return;
-  // statusCacheKey() accepts any clamped day count and distinguishes lite and
-  // anonymous fresh/cache=0 variants. Clearing only four day values left a
-  // deleted or disabled target readable from the remaining cache keys.
-  const variants = [];
-  for (let days = 1; days <= 90; days += 1) {
-    for (const lite of [false, true]) {
-      for (const fresh of [false, true]) {
-        const cacheUrl = new URL(`${url.origin}/api/status`);
-        cacheUrl.searchParams.set('days', String(days));
-        cacheUrl.searchParams.set('privacy', publicCachePrivacyVersion(env));
-        if (lite) cacheUrl.searchParams.set('lite', '1');
-        if (fresh) cacheUrl.searchParams.set('fresh', '1');
-        variants.push(caches.default.delete(new Request(cacheUrl.toString(), { method: 'GET' })));
-      }
-    }
-  }
-  await Promise.all(variants);
 }
 
 
